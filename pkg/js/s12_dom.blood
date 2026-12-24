@@ -2447,21 +2447,35 @@ priv fn s12_make_dom_rect(
 
 priv fn s12_node_scroll_offset(vm: Vm, dom: html.Arena, nid: html.NodeId) -> (f64, f64) {
     if nid.index() >= dom.nodes.len() { return (0.0, 0.0) }
-    if dom.tag_of(nid) == .Some("html") && dom.nodes[nid.index()].parent == .Some(html.ROOT_NODE) {
+    let tag_lw = std.text.ascii_lower_str(dom.tag_of(nid) ?? "")
+    let is_quirks = match dom.doctype_name {
+        .Some(dn) if html.eq_ignore_ascii_case(dn, "html") => false
+        _ => true
+    }
+    if (tag_lw == "html" && dom.nodes[nid.index()].parent == .Some(html.ROOT_NODE)) || (tag_lw == "body" && is_quirks) {
         return (vm.scroll_x, vm.scroll_y)
     }
-    if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
-        let sx = match vm.heap.get_own_prop(ep, "scrollLeft") {
-            .Some(.Number(n)) => n
-            _ => 0.0
+    let sx = match vm.el_scroll_left.lookup(nid.raw) {
+        .Some(n) => n
+        .None => match vm.node_extra_props.lookup(nid.raw) {
+            .Some(ep) => match vm.heap.get_own_prop(ep, "scrollLeft") {
+                .Some(.Number(n)) => n
+                _ => 0.0
+            }
+            .None => 0.0
         }
-        let sy = match vm.heap.get_own_prop(ep, "scrollTop") {
-            .Some(.Number(n)) => n
-            _ => 0.0
-        }
-        return (sx, sy)
     }
-    (0.0, 0.0)
+    let sy = match vm.el_scroll_top.lookup(nid.raw) {
+        .Some(n) => n
+        .None => match vm.node_extra_props.lookup(nid.raw) {
+            .Some(ep) => match vm.heap.get_own_prop(ep, "scrollTop") {
+                .Some(.Number(n)) => n
+                _ => 0.0
+            }
+            .None => 0.0
+        }
+    }
+    (sx, sy)
 }
 
 priv fn s12_parse_translate_xy(raw_tf: str) -> (f64, f64) {
@@ -2573,11 +2587,10 @@ priv fn s12_element_client_rect(
         return (0.0, 0.0, 0.0, 0.0)
     }
     let m = dom_compute_element_metrics_mut(mut vm, dom, nid)
-    let scroll_dx = vm.scroll_x
-    let scroll_dy = vm.scroll_y
+    // `m.x` / `m.y` from `layout.compute_element_boxes_with_scroll` already include
+    // viewport scroll, ancestor element scroll offsets, `position: fixed`, and `position: sticky`.
     let tf_dx = 0.0
     let tf_dy = 0.0
-    let is_fixed = false
     let root = dom_get_root_node(vm, dom, nid, true)
     let rules = collect_document_css_rules_for_root(vm, dom, root)
     let cur: Option<html.NodeId> = .Some(nid)
@@ -2592,16 +2605,6 @@ priv fn s12_element_client_rect(
                 tf_dx += dx
                 tf_dy += dy
             }
-            let pos = compute_element_css_prop_inner(vm, dom, cn, .None, "position", rules, 0)
-            if pos == "fixed" { is_fixed = true }
-            if cn != nid {
-                let is_root_el = dom.tag_of(cn) == .Some("html") && dom.nodes[cn.index()].parent == .Some(html.ROOT_NODE)
-                if !is_root_el {
-                    let (sx, sy) = s12_node_scroll_offset(vm, dom, cn)
-                    scroll_dx += sx
-                    scroll_dy += sy
-                }
-            }
         }
         if dom.nodes[cn.index()].parent is .Some(p) {
             cur = .Some(p)
@@ -2611,11 +2614,10 @@ priv fn s12_element_client_rect(
             cur = .None
         }
     }
-    let vx = m.x.to_f64() + tf_dx - (if is_fixed { 0.0 } else { scroll_dx })
-    let vy = m.y.to_f64() + tf_dy - (if is_fixed { 0.0 } else { scroll_dy })
-    let z = s12_element_zoom(vm, dom, nid)
-    let w = m.width.to_f64() * z
-    let h = m.height.to_f64() * z
+    let vx = m.x.to_f64() + tf_dx - vm.scroll_x
+    let vy = m.y.to_f64() + tf_dy - vm.scroll_y
+    let w = m.width.to_f64()
+    let h = m.height.to_f64()
     (vx, vy, w, h)
 }
 
@@ -3874,7 +3876,12 @@ priv fn call_s12_wave2_native(
         let ny = if native_id == NAT_S12_EL_SCROLL_BY { cur_y + dy } else { dy }
         let cx = if std.f64.is_nan(nx) || nx < 0.0 { 0.0 } else { nx }
         let cy = if std.f64.is_nan(ny) || ny < 0.0 { 0.0 } else { ny }
-        let is_root_el = dom.tag_of(nid) == .Some("html") && dom.nodes[nid.index()].parent == .Some(html.ROOT_NODE)
+        let tag_lw = std.text.ascii_lower_str(dom.tag_of(nid) ?? "")
+        let is_quirks = match dom.doctype_name {
+            .Some(dn) if html.eq_ignore_ascii_case(dn, "html") => false
+            _ => true
+        }
+        let is_root_el = (tag_lw == "html" && dom.nodes[nid.index()].parent == .Some(html.ROOT_NODE)) || (tag_lw == "body" && is_quirks)
         if is_root_el {
             vm.scroll_x = cx
             vm.scroll_y = cy
@@ -3891,6 +3898,8 @@ priv fn call_s12_wave2_native(
                     fresh
                 }
             }
+            vm.el_scroll_left.insert(nid.raw, cx)
+            vm.el_scroll_top.insert(nid.raw, cy)
             vm.heap.set_prop(ep, "scrollLeft", .Number(cx))
             vm.heap.set_prop(ep, "scrollTop", .Number(cy))
         }
@@ -4885,9 +4894,12 @@ priv fn s12_schedule_iframe_load(
         || vm.heap.get_own_prop(ep, "srcdoc").is_some()
     let raw_src = (dom.get_element_attr(iframe_nid, "src") ?? "").trim()
     if !force && !raw_src.is_empty() && !has_srcdoc {
-        let lw = std.text.ascii_lower_str(raw_src)
-        if lw.starts_with("data:") || lw.starts_with("blob:") {
-            iframe_maybe_load_data_url(mut vm, mut dom, iframe_nid, raw_src)
+        if iframe_maybe_load_data_url(mut vm, mut dom, iframe_nid, raw_src) {
+            return
+        }
+        let lw_src = std.text.ascii_lower_str(raw_src)
+        if lw_src != "about:blank" {
+            vm.heap.set_prop(ep, "\0iframe_load_scheduled", .Bool(false))
             return
         }
     }

@@ -7666,7 +7666,7 @@ priv fn dom_attrs_set_simple(
     } else if eff == "type" && dom.tag_of(nid) == .Some("input") {
         opaque_ranges_disconnect_for_el(mut vm, nid)
     } else if eff == "src" && dom.tag_of(nid) == .Some("iframe") {
-        iframe_maybe_load_data_url(mut vm, mut dom, nid, val)
+        let _ = iframe_maybe_load_data_url(mut vm, mut dom, nid, val)
     }
     notify_mutation_full(mut vm, dom, "attributes", nid, [], [], .None, .None, .Some(mut_local), mut_ns, old_val)
 }
@@ -12466,7 +12466,12 @@ priv fn call_phase12_native(
             return .Some(.Undefined)
         }
         if !has_dom || nid.index() >= dom.nodes.len() { return .Some(.Undefined) }
-        let is_html = std.text.ascii_lower_str(dom.tag_of(nid) ?? "") == "html"
+        let tag_lw = std.text.ascii_lower_str(dom.tag_of(nid) ?? "")
+        let is_quirks = match dom.doctype_name {
+            .Some(dn) if html.eq_ignore_ascii_case(dn, "html") => false
+            _ => true
+        }
+        let is_html = tag_lw == "html" || (tag_lw == "body" && is_quirks)
         let cur_x = if is_html { vm.scroll_x } else { vm.el_scroll_left.lookup(nid.raw) ?? 0.0 }
         let cur_y = if is_html { vm.scroll_y } else { vm.el_scroll_top.lookup(nid.raw) ?? 0.0 }
         let dx = 0.0
@@ -35616,9 +35621,6 @@ priv fn css_ua_revert_value(
         if (prop == "margin-left" || prop == "margin-right") && tg == "blockquote" {
             return "40px"
         }
-        if prop == "margin-top" || prop == "margin-right" || prop == "margin-bottom" || prop == "margin-left" {
-            if tg == "body" { return "8px" }
-        }
     }
     if is_inherited_css_property(prop) {
         if pseudo_opt.is_some() {
@@ -39475,30 +39477,7 @@ priv fn ce_upgrade_subtree(
         if cur.index() >= dom.nodes.len() { continue }
         ce_upgrade_node(mut vm, mut dom, cur, fire_connected)?
         if fire_connected && cur.index() < dom.nodes.len() && dom.tag_of(cur) == .Some("iframe") && dom_is_shadow_connected(vm, dom, cur) {
-            let ep = ce_ensure_extra_props(mut vm, cur)
-            let already_sched = match vm.heap.get_own_prop(ep, "\0iframe_load_sched") {
-                .Some(.Bool(true)) => true
-                _ => false
-            }
-            if !already_sched {
-                vm.heap.set_prop(ep, "\0iframe_load_sched", .Bool(true))
-                let _ = dom_get_or_create_iframe_ctx(mut vm, mut dom, cur)
-                let holder = vm.heap.alloc_object_with_proto(.None)
-                vm.heap.set_prop(holder, "\0nid", .Number(cur.raw.to_f64()))
-                let cb_fid = vm.heap.alloc_bound_native_fn(NAT_IFRAME_DATA_LOAD_TIMER, "", .Some(.Object(holder)))
-                let tid = vm.next_timer_id
-                vm.next_timer_id += 1
-                let order = vm.timer_seq
-                vm.timer_seq += 1
-                vm.timers.push(TimerTask {
-                    id: tid
-                    delay_ms: 0
-                    order
-                    callback: .Function(cb_fid)
-                    interval_ms: .None
-                    fire_at_ms: vm.now_ms
-                })
-            }
+            s12_schedule_iframe_load(mut vm, mut dom, cur, false)
         }
         if cur.index() < dom.nodes.len() {
             // Traverse shadow root if present
@@ -41041,15 +41020,24 @@ priv fn call_s6_webapi_native(
                 let k = if args.is_empty() { "" } else { css_prop_name(args[0].to_display(vm.heap)) }
                 let found_v = ""
                 for (dk, dv) in cur_pairs {
-                    if dk == k { found_v = dv.clone() }
-                    else if css_shorthand_covers_prop(dk, k) && css_is_wide_keyword(std.text.ascii_lower_str(dv.trim())) {
-                        found_v = std.text.ascii_lower_str(dv.trim())
+                    let (clean_v, _) = strip_css_important(dv)
+                    if dk == k { found_v = clean_v }
+                    else if css_shorthand_covers_prop(dk, k) && css_is_wide_keyword(std.text.ascii_lower_str(clean_v.trim())) {
+                        found_v = std.text.ascii_lower_str(clean_v.trim())
                     }
                 }
                 return .Some(.Str(vm.heap.alloc_str(found_v)))
             }
             if native_id == NAT_CSS_RULE_STYLE_GET_PRIO {
-                return .Some(.Str(vm.heap.alloc_str("")))
+                let k = if args.is_empty() { "" } else { css_prop_name(args[0].to_display(vm.heap)) }
+                let found_prio = ""
+                for (dk, dv) in cur_pairs {
+                    if dk == k {
+                        let (_, is_imp) = strip_css_important(dv)
+                        found_prio = if is_imp { "important" } else { "" }
+                    }
+                }
+                return .Some(.Str(vm.heap.alloc_str(found_prio)))
             }
             if native_id == NAT_CSS_RULE_STYLE_ITEM {
                 let idx = if args.is_empty() { 0u64 } else { js_to_uint32(to_number_vm(mut vm, args[0], mut dom, has_dom)?).to_u64() }
@@ -41067,20 +41055,24 @@ priv fn call_s6_webapi_native(
                 let prio = if args.len() >= 3 && !(args[2] is .Null) && !(args[2] is .Undefined) {
                     std.text.ascii_lower_str(args[2].to_display(vm.heap).trim())
                 } else { "" }
+                if !prio.is_empty() && prio != "important" {
+                    return .Some(.Undefined)
+                }
                 if is_pt && (!css_is_position_try_prop(k_raw) || prio == "important" || v_raw.contains("!important")) {
                     return .Some(.Undefined)
                 }
+                let stored_v = if prio == "important" && !v_raw.is_empty() { "$v_raw !important" } else { v_raw.clone() }
                 let replaced = false
                 for (dk, dv) in cur_pairs {
                     if dk == k_raw {
-                        if !v_raw.is_empty() { next_pairs.push((dk.clone(), v_raw.clone())) }
+                        if !stored_v.is_empty() { next_pairs.push((dk.clone(), stored_v.clone())) }
                         replaced = true
                     } else {
                         next_pairs.push((dk.clone(), dv.clone()))
                     }
                 }
-                if !replaced && !k_raw.is_empty() && !v_raw.is_empty() {
-                    next_pairs.push((k_raw.clone(), v_raw.clone()))
+                if !replaced && !k_raw.is_empty() && !stored_v.is_empty() {
+                    next_pairs.push((k_raw.clone(), stored_v))
                 }
             } else if native_id == NAT_CSS_RULE_STYLE_REM_PROP {
                 let k_raw = if args.is_empty() { "" } else { css_prop_name(args[0].to_display(vm.heap)) }
@@ -43231,15 +43223,15 @@ priv fn iframe_maybe_load_data_url(
     mut dom: html.Arena,
     iframe_nid: html.NodeId,
     raw_src: str,
-) {
+) -> bool {
     let trimmed = raw_src.trim()
     let lw = std.text.ascii_lower_str(trimmed)
     if lw.starts_with("blob:") {
         if vm.heap.get_own_prop(vm.global_obj, "\0blob_urls") is .Some(.Object(store)) {
             if vm.heap.get_own_prop(store, trimmed) is .Some(.Str(bsid)) {
                 let btext = vm.heap.get_str(bsid)
-                let .Some((doc_oid, win_oid)) = dom_get_or_create_iframe_ctx(mut vm, mut dom, iframe_nid) else { return }
-                let .Some(doc_nid) = is_js_document_obj(vm, doc_oid) else { return }
+                let .Some((doc_oid, win_oid)) = dom_get_or_create_iframe_ctx(mut vm, mut dom, iframe_nid) else { return false }
+                let .Some(doc_nid) = is_js_document_obj(vm, doc_oid) else { return false }
                 let old_kids = dom.children_ids(doc_nid)
                 for ok in old_kids { let _ = dom.remove_child(doc_nid, ok) }
                 let parsed = html.parse_html(btext)
@@ -43264,9 +43256,10 @@ priv fn iframe_maybe_load_data_url(
                     interval_ms: .None
                     fire_at_ms: vm.now_ms
                 })
+                return true
             }
         }
-        return
+        return false
     }
     if !lw.starts_with("data:") {
         // Reload local fixture iframe on `iframe.src = ...` (e.g. `iframe.src = iframe.src`)
@@ -43295,8 +43288,8 @@ priv fn iframe_maybe_load_data_url(
                             .Some(.Str(usid)) => vm.heap.get_str(usid)
                             _ => trimmed.clone()
                         }
-                        let .Some((doc_oid, win_oid)) = dom_get_or_create_iframe_ctx(mut vm, mut dom, iframe_nid) else { return }
-                        let .Some(doc_nid) = is_js_document_obj(vm, doc_oid) else { return }
+                        let .Some((doc_oid, win_oid)) = dom_get_or_create_iframe_ctx(mut vm, mut dom, iframe_nid) else { return false }
+                        let .Some(doc_nid) = is_js_document_obj(vm, doc_oid) else { return false }
                         let old_kids = dom.children_ids(doc_nid)
                         for ok in old_kids { let _ = dom.remove_child(doc_nid, ok) }
                         let parsed = html.parse_html(html_txt)
@@ -43324,21 +43317,22 @@ priv fn iframe_maybe_load_data_url(
                             interval_ms: .None
                             fire_at_ms: vm.now_ms
                         })
+                        return true
                     }
                 }
             }
         }
-        return
+        return false
     }
-    let .Some((doc_oid, win_oid)) = dom_get_or_create_iframe_ctx(mut vm, mut dom, iframe_nid) else { return }
-    let .Some(doc_nid) = is_js_document_obj(vm, doc_oid) else { return }
+    let .Some((doc_oid, win_oid)) = dom_get_or_create_iframe_ctx(mut vm, mut dom, iframe_nid) else { return false }
+    let .Some(doc_nid) = is_js_document_obj(vm, doc_oid) else { return false }
     let without_frag = if (try trimmed.find("#")).ok() is .Some(hi) {
         let v: view str = trimmed[0..hi]
         v.to_owned()
     } else {
         trimmed.clone()
     }
-    let .Some(comma_i) = (try without_frag.find(",")).ok() else { return }
+    let .Some(comma_i) = (try without_frag.find(",")).ok() else { return false }
     let meta_v: view str = without_frag[5..comma_i]
     let meta = meta_v.to_owned()
     let body_raw_v: view str = without_frag[(comma_i + 1)..without_frag.len()]
@@ -43375,6 +43369,7 @@ priv fn iframe_maybe_load_data_url(
         interval_ms: .None
         fire_at_ms: vm.now_ms
     })
+    true
 }
 
 priv fn enqueue_javascript_url_if_valid(mut vm: Vm, raw_href: str) {
@@ -44165,6 +44160,7 @@ priv fn css_sync_sheet_or_dom(mut vm: Vm, mut dom: html.Arena, has_dom: bool, sh
         let snid = html.NodeId { raw: nf.to_u32() }
         if snid.index() < dom.nodes.len() {
             dom_set_text_content_simple(mut dom, snid, joined)
+            vm.heap.set_prop(sheet_oid, "\0cached_css_text", .Str(vm.heap.alloc_str(joined)))
         }
     } else if vm.heap.get_own_prop(sheet_oid, "\0is_css_stylesheet") == .Some(.Bool(true)) {
         vm.heap.set_prop(sheet_oid, "\0css_text", .Str(vm.heap.alloc_str(joined)))
