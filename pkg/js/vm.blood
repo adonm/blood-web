@@ -168,9 +168,15 @@ priv struct TimerTask {
     delay_ms: u64
     order: u64
     callback: Value
+    code: Option<str> = .None
+    args: Vec<Value> = []
     cancelled: bool = false
     interval_ms: Option<u64> = .None
     fire_at_ms: u64 = 0
+    nesting_level: u32 = 0
+    owner_iframe_raw: Option<u32> = .None
+    owner_global: Option<ObjId> = .None
+    fire_count: u32 = 0
 }
 
 @derive(Copy)
@@ -291,9 +297,11 @@ pub struct Vm {
     priv timers: Vec<TimerTask> = []
     priv next_timer_id: u64 = 1
     priv timer_seq: u64 = 0
+    priv timer_nesting_level: u32 = 0
     priv raf_tasks: Vec<RafTask> = []
     priv next_raf_id: u64 = 1
     priv dom_mutation_epoch: u64 = 0
+    priv streams_installed: bool = false
     priv canvas_mutation_epoch: u64 = 0
     pub now_ms: u64 = 0
     pub load_dispatched: bool = false
@@ -2855,7 +2863,11 @@ pub fn Vm.collect_garbage(mut vm: Vm) -> GcStats {
         }
     }
     for t in vm.timers {
-        if !t.cancelled { roots.push(t.callback) }
+        if !t.cancelled {
+            roots.push(t.callback)
+            for a in t.args { roots.push(a) }
+            if t.owner_global is .Some(og) { roots.push(.Object(og)) }
+        }
     }
     for r in vm.raf_tasks {
         if !r.cancelled { roots.push(r.callback) }
@@ -3329,6 +3341,20 @@ pub fn Vm.has_pending_work(vm: Vm) -> bool {
         if !r.cancelled { return true }
     }
     false
+}
+
+/// Return the milliseconds remaining until the earliest active timer fires (or 0 if due/none).
+pub fn Vm.next_timer_delay_ms(vm: Vm) -> u64 {
+    let best: Option<u64> = .None
+    for t in vm.timers {
+        if t.cancelled { continue }
+        let rem = if t.fire_at_ms > vm.now_ms { t.fire_at_ms - vm.now_ms } else { 0u64 }
+        best = match best {
+            .None => .Some(rem)
+            .Some(cur) => .Some(std.num.min(cur, rem))
+        }
+    }
+    best ?? 0u64
 }
 
 /// Advance the live event loop to `now_ms` (offline `Fetch.Offline` layer), firing due timers,
@@ -4392,10 +4418,10 @@ priv fn construct_value_with_new_target(
         return construct_headers(mut vm, args)
     }
     if nat == NAT_REQUEST_CTOR {
-        return construct_request(mut vm, args)?
+        return construct_request_v2(mut vm, args, mut dom, has_dom)?
     }
     if nat == NAT_RESPONSE_CTOR {
-        return construct_response(mut vm, args)
+        return construct_response_v2(mut vm, args, mut dom, has_dom)?
     }
     if nat == NAT_ABORT_CONTROLLER_CTOR {
         return construct_abort_controller(mut vm)
@@ -5337,6 +5363,9 @@ priv fn eval_in_op(
     match rhs {
         .Object(oid) => {
             if oid == vm.global_obj {
+                if !vm.streams_installed && is_streams_global_name(key) {
+                    ensure_web_streams_installed(mut vm, mut dom, has_dom)
+                }
                 let gidx = vm.global_env.raw.to_u64()
                 let is_lex = gidx < vm.heap.envs.len() && vm.heap.envs[gidx].lexical_bindings.contains(key)
                 if !is_lex && vm.heap.env_get(vm.global_env, key).is_some() { return true }
@@ -5761,6 +5790,9 @@ priv fn exec_fallible_op(
         .LoadVar(ni) => {
             let name = vm.chunks[cid].names[ni.to_u64()].clone()
             let eff_global_obj = realm_global_of_env(vm, cur_env) ?? vm.global_obj
+            if !vm.streams_installed && eff_global_obj == vm.global_obj && is_streams_global_name(name) {
+                ensure_web_streams_installed(mut vm, mut dom, has_dom)
+            }
             match env_resolve_for_read_strict(mut vm, cur_env, name, vm.chunks[cid].is_strict, mut dom, has_dom)? {
                 .Some((.Uninitialized, _)) => {
                     fail ExecError.JsThrow(make_realm_js_error(mut vm, realm_global_of_env(vm, cur_env), "ReferenceError", "Cannot access '$name' before initialization"))
@@ -5786,6 +5818,9 @@ priv fn exec_fallible_op(
         .LoadCallIdent(ni) => {
             let name = vm.chunks[cid].names[ni.to_u64()].clone()
             let eff_global_obj = realm_global_of_env(vm, cur_env) ?? vm.global_obj
+            if !vm.streams_installed && eff_global_obj == vm.global_obj && is_streams_global_name(name) {
+                ensure_web_streams_installed(mut vm, mut dom, has_dom)
+            }
             match env_resolve_for_read(mut vm, cur_env, name, mut dom, has_dom)? {
                 .Some((.Uninitialized, _)) => {
                     fail ExecError.JsThrow(make_realm_js_error(mut vm, realm_global_of_env(vm, cur_env), "ReferenceError", "Cannot access '$name' before initialization"))
@@ -5811,6 +5846,9 @@ priv fn exec_fallible_op(
         .TypeOfVar(ni) => {
             let name = vm.chunks[cid].names[ni.to_u64()].clone()
             let eff_global_obj = realm_global_of_env(vm, cur_env) ?? vm.global_obj
+            if !vm.streams_installed && eff_global_obj == vm.global_obj && is_streams_global_name(name) {
+                ensure_web_streams_installed(mut vm, mut dom, has_dom)
+            }
             match env_resolve_for_read(mut vm, cur_env, name, mut dom, has_dom)? {
                 .Some((.Uninitialized, _)) => {
                     fail ExecError.JsThrow(make_realm_js_error(mut vm, realm_global_of_env(vm, cur_env), "ReferenceError", "Cannot access '$name' before initialization"))
@@ -9066,6 +9104,12 @@ priv fn run_chunk_from(
                 return .Returned(ret_val)
             }
             .LoadVar(ni) => {
+                if !vm.streams_installed {
+                    let sname = vm.chunks[cid].names[ni.to_u64()].clone()
+                    if is_streams_global_name(sname) {
+                        ensure_web_streams_installed(mut vm, mut dom, has_dom)
+                    }
+                }
                 if vm.chunks[cid].ic_target_shape[op_pc] == cur_env.raw
                     && vm.chunks[cid].ic_epoch[op_pc] == vm.heap.env_epoch
                 {
@@ -12326,6 +12370,9 @@ priv fn get_member(
     match obj {
         .Object(id) => {
             if id == vm.global_obj {
+                if !vm.streams_installed && is_streams_global_name(prop) {
+                    ensure_web_streams_installed(mut vm, mut dom, has_dom)
+                }
                 if vm.heap.env_get(vm.global_env, prop) is .Some(v) {
                     return v
                 }
@@ -15577,6 +15624,9 @@ priv fn call_native(
         return vm.heap.functions[fid.raw.to_u64()].bound_data ?? receiver
     }
     if native_id == NAT_OBJECT_GET_OWN_PROP_NAMES {
+        if !args.is_empty() && args[0] is .Object(goid) && goid == vm.global_obj && !vm.streams_installed {
+            ensure_web_streams_installed(mut vm, mut dom, has_dom)
+        }
         let delegate_web_ext = if !args.is_empty() {
             match args[0] {
                 .Proxy(_) => true
@@ -17029,42 +17079,99 @@ priv fn call_native(
         vm.microtasks.push(.Callback(args[0]))
         return .Undefined
     }
-    if native_id == NAT_SET_TIMEOUT {
-        if args.is_empty() || !(args[0] is .Function(_)) {
-            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "setTimeout requires a callback function"))
+    if native_id == NAT_SET_TIMEOUT || native_id == NAT_SET_INTERVAL {
+        let is_interval = native_id == NAT_SET_INTERVAL
+        if args.is_empty() {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", if is_interval { "setInterval requires at least 1 argument" } else { "setTimeout requires at least 1 argument" }))
         }
-        let delay_ms = if args.len() < 2 { 0u64 } else { clamp_nonneg_int(args[1].to_number(vm.heap), 1_000_000_000) }
+        // Check detached iframe window receiver (HTML spec: detached browsing context timer does not fire)
+        let owner_iframe_raw: Option<u32> = if receiver is .Object(roid) {
+            if vm.heap.get_own_prop(roid, "\0owner_iframe_raw") is .Some(.Number(raw_f)) {
+                .Some(raw_f.to_u32())
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        let owner_global: Option<ObjId> = if receiver is .Object(roid) && vm.realm_envs.contains(roid.raw) {
+            .Some(roid)
+        } else {
+            .None
+        }
+        let is_fn = args[0] is .Function(_) || is_callable_proxy(vm, args[0])
+        let code_opt: Option<str> = if is_fn {
+            .None
+        } else {
+            // Convert non-function handler via WebIDL DOMString (may synchronously schedule other timers!)
+            .Some(to_string_vm(mut vm, args[0], mut dom, has_dom)?)
+        }
+        let delay_raw: f64 = if args.len() < 2 || args[1] is .Undefined {
+            0.0
+        } else {
+            to_number_vm(mut vm, args[1], mut dom, has_dom)?
+        }
+        // WebIDL `long` conversion (signed 32-bit ToInt32, then clamp negative to 0)
+        let delay_i32: i32 = if !std.f64.is_finite(delay_raw) || delay_raw == 0.0 {
+            0i32
+        } else {
+            let t = std.f64.trunc(delay_raw)
+            let rem = t % 4294967296.0
+            let pos = if rem < 0.0 { rem + 4294967296.0 } else { rem }
+            let u = pos.to_u64() & 0xFFFFFFFFu64
+            if u >= 2147483648u64 { (u.to_i64() - 4294967296i64).to_i32() } else { u.to_i32() }
+        }
+        let delay_ms: u64 = if delay_i32 < 0i32 { 0u64 } else { delay_i32.to_u64() }
+        let next_nest = vm.timer_nesting_level + 1
+        if next_nest > 5 && delay_ms < 4 {
+            delay_ms = 4
+        }
+        let extra_args: Vec<Value> = []
+        if is_fn && args.len() > 2 {
+            for ai in 2..args.len() { extra_args.push(args[ai]) }
+        }
         let id = vm.next_timer_id
         vm.next_timer_id += 1
+        // If receiver is an already-detached iframe, return id without scheduling callback
+        if has_dom && owner_iframe_raw is .Some(if_raw) {
+            let if_nid = html.NodeId { raw: if_raw }
+            let root = dom_get_root_node(vm, dom, if_nid, true)
+            if !dom_is_document_node(vm, dom, root) {
+                return .Number(id.to_f64())
+            }
+        }
         let order = vm.timer_seq
         vm.timer_seq += 1
         let fire_at_ms = vm.now_ms + delay_ms
-        vm.timers.push(TimerTask { id, delay_ms, order, callback: args[0], interval_ms: .None, fire_at_ms })
+        let iv_opt: Option<u64> = if is_interval { .Some(delay_ms) } else { .None }
+        vm.timers.push(TimerTask {
+            id
+            delay_ms
+            order
+            callback: if is_fn { args[0] } else { .Undefined }
+            code: move code_opt
+            args: move extra_args
+            interval_ms: iv_opt
+            fire_at_ms
+            nesting_level: next_nest
+            owner_iframe_raw
+            owner_global
+        })
         return .Number(id.to_f64())
     }
     if native_id == NAT_CLEAR_TIMEOUT || native_id == NAT_CLEAR_INTERVAL {
-        if !args.is_empty() {
-            let target_id = clamp_nonneg_int(args[0].to_number(vm.heap), 1_000_000_000)
-            for i in 0..vm.timers.len() {
-                if vm.timers[i].id == target_id {
-                    vm.timers[i].cancelled = true
+        if !args.is_empty() && !(args[0] is .Undefined) {
+            let n = to_number_vm(mut vm, args[0], mut dom, has_dom)?
+            if std.f64.is_finite(n) && n >= 1.0 {
+                let target_id = std.f64.trunc(n).to_u64()
+                for i in 0..vm.timers.len() {
+                    if vm.timers[i].id == target_id {
+                        vm.timers[i].cancelled = true
+                    }
                 }
             }
         }
         return .Undefined
-    }
-    if native_id == NAT_SET_INTERVAL {
-        if args.is_empty() || !(args[0] is .Function(_)) {
-            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "setInterval requires a callback function"))
-        }
-        let delay_ms = if args.len() < 2 { 0u64 } else { clamp_nonneg_int(args[1].to_number(vm.heap), 1_000_000_000) }
-        let id = vm.next_timer_id
-        vm.next_timer_id += 1
-        let order = vm.timer_seq
-        vm.timer_seq += 1
-        let fire_at_ms = vm.now_ms + delay_ms
-        vm.timers.push(TimerTask { id, delay_ms, order, callback: args[0], interval_ms: .Some(delay_ms), fire_at_ms })
-        return .Number(id.to_f64())
     }
     if native_id == NAT_REQUEST_ANIMATION_FRAME {
         if args.is_empty() || !(args[0] is .Function(_)) {

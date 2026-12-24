@@ -1735,18 +1735,10 @@ priv fn make_response_object(
     let guard_sid = vm.heap.alloc_str("response")
     vm.heap.set_prop(headers_oid, "\0guard", .Str(guard_sid))
     filter_forbidden_response_headers(mut vm.heap, headers_oid)
-    let res_oid = vm.heap.alloc_object_with_proto(.Some(vm.response_proto))
-    let ok = status >= 200 && status <= 299
-    let st_sid = vm.heap.alloc_str(status_text)
-    let url_sid = vm.heap.alloc_str(url)
-    let body_sid = vm.heap.alloc_str(body)
-    vm.heap.set_prop(res_oid, "status", .Number(status.to_f64()))
-    vm.heap.set_prop(res_oid, "statusText", .Str(st_sid))
-    vm.heap.set_prop(res_oid, "ok", .Bool(ok))
-    vm.heap.set_prop(res_oid, "url", .Str(url_sid))
-    vm.heap.set_prop(res_oid, "headers", .Object(headers_oid))
-    vm.heap.set_prop(res_oid, "bodyUsed", .Bool(false))
-    vm.heap.set_prop(res_oid, "\0body", .Str(body_sid))
+    let res_oid = make_response_object_v2(mut vm, "default", status, status_text, url, false, headers_oid)
+    if !body.is_empty() {
+        fetch_set_body_bytes(mut vm, res_oid, std.bytes.of_str(body))
+    }
     res_oid
 }
 
@@ -2061,10 +2053,12 @@ priv fn clone_seen_key(tag: u64, raw: u32) -> u64 {
     tag * 4294967296 + raw.to_u64()
 }
 
-priv fn structured_clone_val(
+priv fn structured_clone_val_ext(
     mut vm: Vm,
     val: Value,
     mut seen: Map<u64, Value>,
+    transfer_bufs: Set<u32>,
+    target_realm: Option<ObjId>,
     depth: u32,
 ) -> Value fails { ExecError } {
     if depth > 128 {
@@ -2073,7 +2067,7 @@ priv fn structured_clone_val(
     match val {
         .Undefined | .Null | .Bool(_) | .Number(_) | .Str(_) | .BigInt(_) => val
         .Function(_) | .Symbol(_) | .Promise(_) | .WeakMap(_) | .WeakSet(_) | .Generator(_) | .Proxy(_) | .Uninitialized => {
-            fail ExecError.JsThrow(make_js_error(mut vm.heap, "DataCloneError", "Value could not be cloned"))
+            fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Value could not be cloned"))
         }
         .DomNode(_) | .DomClassList(_) | .DomStyle(_) | .DomDataset(_) => {
             fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "DOM node could not be cloned"))
@@ -2089,19 +2083,124 @@ priv fn structured_clone_val(
                 {
                     fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "URL / URLSearchParams could not be cloned"))
                 }
+                // Boxed primitives: Boolean, String, Number, BigInt (Symbol object throws DataCloneError)
+                if vm.heap.get_own_prop(oid, "\0prim") is .Some(pv) {
+                    if pv is .Symbol(_) {
+                        fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Symbol object could not be cloned"))
+                    }
+                    let boxed = box_primitive_object_in_realm(mut vm, pv, target_realm)
+                    seen.insert(sk, boxed)
+                    return boxed
+                }
+                // Date
                 if vm.heap.objects[idx].date_ms is .Some(ms) {
-                    let cloned_oid = vm.heap.alloc_object_with_proto(.Some(vm.date_proto))
+                    let dproto = match realm_intrinsic_proto_val(vm, target_realm, "Date", .Object(vm.date_proto)) {
+                        .Object(p) => p
+                        _ => vm.date_proto
+                    }
+                    let cloned_oid = vm.heap.alloc_object_with_proto(.Some(dproto))
                     vm.heap.objects[cloned_oid.raw.to_u64()].date_ms = .Some(ms)
                     seen.insert(sk, .Object(cloned_oid))
                     return .Object(cloned_oid)
                 }
+                // DataView
+                if vm.heap.objects[idx].data_view is .Some(dvid) {
+                    let dvidx = dvid.raw.to_u64()
+                    if dvidx < vm.heap.data_views.len() && vm.heap.data_views[dvidx].alive {
+                        let dv = vm.heap.data_views[dvidx]
+                        let bidx_dv = dv.buffer.raw.to_u64()
+                        if bidx_dv >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx_dv].alive || vm.heap.array_buffers[bidx_dv].detached {
+                            fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Cannot clone DataView with detached buffer"))
+                        }
+                        let blen_dv = vm.heap.array_buffers[bidx_dv].bytes.len()
+                        if dv.byte_offset > blen_dv || (!dv.is_auto_length && dv.byte_offset + dv.byte_length > blen_dv) {
+                            fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Cannot clone out-of-bounds DataView"))
+                        }
+                        let cloned_buf_v = structured_clone_val_ext(mut vm, .ArrayBuffer(dv.buffer), mut seen, transfer_bufs, target_realm, depth + 1)?
+                        let .ArrayBuffer(cbid) = cloned_buf_v else {
+                            fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Failed to clone DataView buffer"))
+                        }
+                        let new_dvid = vm.heap.alloc_data_view(cbid, dv.byte_offset, dv.byte_length, dv.is_auto_length)
+                        let dv_proto = match realm_intrinsic_proto_val(vm, target_realm, "DataView", .Object(vm.data_view_proto)) {
+                            .Object(p) => p
+                            _ => vm.data_view_proto
+                        }
+                        let cloned_oid = vm.heap.alloc_object_with_proto(.Some(dv_proto))
+                        vm.heap.objects[cloned_oid.raw.to_u64()].data_view = .Some(new_dvid)
+                        seen.insert(sk, .Object(cloned_oid))
+                        return .Object(cloned_oid)
+                    }
+                }
+                // CryptoKey
+                if vm.heap.get_own_prop(oid, "\0ck_tag") is .Some(.Bool(true)) {
+                    let cloned_oid = clone_crypto_key_for_sc(mut vm, oid)
+                    seen.insert(sk, .Object(cloned_oid))
+                    return .Object(cloned_oid)
+                }
+                // Blob & File
+                if is_blob_obj(vm, oid) {
+                    let bytes = blob_extract_bytes(vm, oid)
+                    let mime = (vm.heap.get_own_prop(oid, "\0blob_type") ?? .Str(vm.heap.alloc_str(""))).to_display(vm.heap)
+                    let cloned_oid = if is_file_obj(vm, oid) {
+                        let fname = (vm.heap.get_own_prop(oid, "\0file_name") ?? .Str(vm.heap.alloc_str(""))).to_display(vm.heap)
+                        let lmod = match vm.heap.get_own_prop(oid, "\0file_last_mod") {
+                            .Some(.Number(n)) => n
+                            _ => 0.0
+                        }
+                        make_file_object(mut vm, move bytes, fname, mime, lmod)
+                    } else {
+                        make_blob_object(mut vm, move bytes, mime)
+                    }
+                    seen.insert(sk, .Object(cloned_oid))
+                    return .Object(cloned_oid)
+                }
+                // Error & built-in Error subtypes + DOMException
+                let obj_proto = vm.heap.objects[idx].proto
+                let is_err_proto = obj_proto == .Some(vm.error_proto)
+                    || obj_proto == .Some(vm.type_error_proto)
+                    || obj_proto == .Some(vm.syntax_error_proto)
+                    || obj_proto == .Some(vm.range_error_proto)
+                    || obj_proto == .Some(vm.reference_error_proto)
+                    || obj_proto == .Some(vm.uri_error_proto)
+                    || obj_proto == .Some(vm.eval_error_proto)
+                    || obj_proto == .Some(vm.aggregate_error_proto)
+                    || obj_proto == .Some(vm.dom_exception_proto)
+                if is_err_proto {
+                    let cloned_oid = vm.heap.alloc_object_with_proto(obj_proto)
+                    seen.insert(sk, .Object(cloned_oid))
+                    if vm.heap.get_own_prop(oid, "name") is .Some(nv) {
+                        vm.heap.set_prop(cloned_oid, "name", .Str(vm.heap.alloc_str(nv.to_display(vm.heap))))
+                        vm.heap.set_prop_meta(cloned_oid, "name", PropMeta { writable: true, enumerable: false, configurable: true })
+                    }
+                    if vm.heap.get_own_prop(oid, "message") is .Some(mv) {
+                        vm.heap.set_prop(cloned_oid, "message", .Str(vm.heap.alloc_str(mv.to_display(vm.heap))))
+                        vm.heap.set_prop_meta(cloned_oid, "message", PropMeta { writable: true, enumerable: false, configurable: true })
+                    }
+                    if vm.heap.get_own_prop(oid, "code") is .Some(cv) && obj_proto == .Some(vm.dom_exception_proto) {
+                        vm.heap.set_prop(cloned_oid, "code", cv)
+                    }
+                    if vm.heap.get_own_prop(oid, "cause") is .Some(cause_v) {
+                        let cc = structured_clone_val_ext(mut vm, cause_v, mut seen, transfer_bufs, target_realm, depth + 1)?
+                        vm.heap.set_prop(cloned_oid, "cause", cc)
+                        vm.heap.set_prop_meta(cloned_oid, "cause", PropMeta { writable: true, enumerable: false, configurable: true })
+                    }
+                    return .Object(cloned_oid)
+                }
             }
-            let cloned_oid = vm.heap.alloc_object()
+            let oproto = match realm_intrinsic_proto_val(vm, target_realm, "Object", .Object(vm.object_proto)) {
+                .Object(p) => p
+                _ => vm.object_proto
+            }
+            let cloned_oid = vm.heap.alloc_object_with_proto(.Some(oproto))
             seen.insert(sk, .Object(cloned_oid))
             let keys = vm.heap.object_keys(oid)
             for k in keys {
+                if k.starts_with("\0") { continue }
+                if vm.heap.get_prop_meta(oid, k) is .Some(m) {
+                    if !m.enumerable { continue }
+                }
                 let prop_v = vm.heap.get_own_prop(oid, k) ?? .Undefined
-                let cloned_v = structured_clone_val(mut vm, prop_v, mut seen, depth + 1)?
+                let cloned_v = structured_clone_val_ext(mut vm, prop_v, mut seen, transfer_bufs, target_realm, depth + 1)?
                 vm.heap.set_prop(cloned_oid, k, cloned_v)
             }
             .Object(cloned_oid)
@@ -2110,12 +2209,60 @@ priv fn structured_clone_val(
             let sk = clone_seen_key(2, aid.raw)
             if seen.lookup(sk) is .Some(existing) { return existing }
             let cloned_aid = vm.heap.alloc_array()
+            if target_realm.is_some() {
+                if realm_intrinsic_proto_val(vm, target_realm, "Array", .Object(vm.array_proto)) is .Object(ap) {
+                    if ap != vm.array_proto {
+                        vm.heap.arrays[cloned_aid.raw.to_u64()].custom_proto = .Some(ap)
+                    }
+                }
+            }
             seen.insert(sk, .Array(cloned_aid))
-            let len = vm.heap.array_len(aid)
-            for i in 0..len {
-                let item = vm.heap.array_get(aid, i)
-                let cloned_item = structured_clone_val(mut vm, item, mut seen, depth + 1)?
-                let _ = vm.heap.array_push(cloned_aid, cloned_item)
+            let aidx = aid.raw.to_u64()
+            if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
+                let vlen = vm.heap.arrays[aidx].virtual_len
+                let dense_len = vm.heap.arrays[aidx].items.len()
+                for i in 0..dense_len {
+                    let item = vm.heap.arrays[aidx].items[i]
+                    if item is .Uninitialized {
+                        let _ = vm.heap.array_push(cloned_aid, .Uninitialized)
+                    } else {
+                        let cloned_item = structured_clone_val_ext(mut vm, item, mut seen, transfer_bufs, target_realm, depth + 1)?
+                        let _ = vm.heap.array_push(cloned_aid, cloned_item)
+                    }
+                }
+                if vlen is .Some(vl) {
+                    vm.heap.arrays[cloned_aid.raw.to_u64()].virtual_len = .Some(vl)
+                }
+                let sp_pairs: Vec<(u64, Value)> = []
+                if vm.heap.arrays[aidx].sparse is .Some(sp) {
+                    let keys = sp.keys_view()
+                    for k in keys {
+                        if sp.lookup(k) is .Some(sv) { sp_pairs.push((k, sv)) }
+                    }
+                }
+                if !sp_pairs.is_empty() {
+                    let c_sp: Map<u64, Value> = Map.new()
+                    for (k, sv) in sp_pairs {
+                        let csv = structured_clone_val_ext(mut vm, sv, mut seen, transfer_bufs, target_realm, depth + 1)?
+                        c_sp.insert(k, csv)
+                    }
+                    vm.heap.arrays[cloned_aid.raw.to_u64()].sparse = .Some(move c_sp)
+                }
+                if vm.heap.arrays[aidx].extra_props is .Some(ep) {
+                    let c_ep = vm.heap.alloc_object()
+                    let ekeys = vm.heap.object_keys(ep)
+                    for ek in ekeys {
+                        if ek.starts_with("\0") { continue }
+                        if vm.heap.get_prop_meta(ep, ek) is .Some(m) {
+                            if !m.enumerable { continue }
+                        }
+                        if vm.heap.get_own_prop(ep, ek) is .Some(ev) {
+                            let cev = structured_clone_val_ext(mut vm, ev, mut seen, transfer_bufs, target_realm, depth + 1)?
+                            vm.heap.set_prop(c_ep, ek, cev)
+                        }
+                    }
+                    vm.heap.arrays[cloned_aid.raw.to_u64()].extra_props = .Some(c_ep)
+                }
             }
             .Array(cloned_aid)
         }
@@ -2128,8 +2275,8 @@ priv fn structured_clone_val(
             if midx < vm.heap.maps.len() && vm.heap.maps[midx].alive {
                 let entries = vm.heap.maps[midx].entries.clone()
                 for e in entries {
-                    let ck = structured_clone_val(mut vm, e.key, mut seen, depth + 1)?
-                    let cv = structured_clone_val(mut vm, e.value, mut seen, depth + 1)?
+                    let ck = structured_clone_val_ext(mut vm, e.key, mut seen, transfer_bufs, target_realm, depth + 1)?
+                    let cv = structured_clone_val_ext(mut vm, e.value, mut seen, transfer_bufs, target_realm, depth + 1)?
                     map_set_entry(mut vm, cloned_mid, ck, cv)
                 }
             }
@@ -2144,39 +2291,84 @@ priv fn structured_clone_val(
             if sidx < vm.heap.sets.len() && vm.heap.sets[sidx].alive {
                 let items = vm.heap.sets[sidx].items.clone()
                 for item in items {
-                    let ci = structured_clone_val(mut vm, item, mut seen, depth + 1)?
+                    let ci = structured_clone_val_ext(mut vm, item, mut seen, transfer_bufs, target_realm, depth + 1)?
                     set_add_item(mut vm, cloned_sid, ci)
                 }
             }
             .Set(cloned_sid)
         }
         .RegExp(rid) => {
+            let sk = clone_seen_key(5, rid.raw)
+            if seen.lookup(sk) is .Some(existing) { return existing }
             let ridx = rid.raw.to_u64()
             if ridx < vm.heap.regexps.len() && vm.heap.regexps[ridx].alive {
                 let pat = vm.heap.regexps[ridx].pattern.clone()
                 let flg = vm.heap.regexps[ridx].flags.clone()
-                let cloned_rid = compile_js_regexp(mut vm, pat, flg)?
+                let cloned_rid = compile_js_regexp_v2(mut vm, pat, flg)?
+                if target_realm.is_some() {
+                    if realm_intrinsic_proto_val(vm, target_realm, "RegExp", .Object(vm.regexp_proto)) is .Object(rp) {
+                        if rp != vm.regexp_proto {
+                            vm.heap.regexps[cloned_rid.raw.to_u64()].custom_proto = .Some(rp)
+                        }
+                    }
+                }
+                seen.insert(sk, .RegExp(cloned_rid))
                 return .RegExp(cloned_rid)
             }
             .Undefined
         }
         .ArrayBuffer(bid) => {
+            let sk = clone_seen_key(6, bid.raw)
+            if seen.lookup(sk) is .Some(existing) { return existing }
             let bidx = bid.raw.to_u64()
-            let bytes: Vec<u8> = if bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].alive {
-                vm.heap.array_buffers[bidx].bytes.clone()
-            } else {
-                []
+            if bidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx].alive || vm.heap.array_buffers[bidx].detached {
+                fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Cannot clone detached ArrayBuffer"))
             }
-            .ArrayBuffer(vm.heap.alloc_array_buffer_with(move bytes))
+            let resizable = vm.heap.array_buffers[bidx].resizable
+            let max_bl = vm.heap.array_buffers[bidx].max_byte_length
+            let orig_cp = vm.heap.array_buffers[bidx].custom_proto
+            let bytes = vm.heap.array_buffers[bidx].bytes.clone()
+            let cbid = vm.heap.alloc_array_buffer_with(move bytes)
+            vm.heap.array_buffers[cbid.raw.to_u64()].resizable = resizable
+            vm.heap.array_buffers[cbid.raw.to_u64()].max_byte_length = max_bl
+            vm.heap.array_buffers[cbid.raw.to_u64()].custom_proto = orig_cp
+            seen.insert(sk, .ArrayBuffer(cbid))
+            .ArrayBuffer(cbid)
         }
         .Uint8Array(uid) => {
-            let len = vm.heap.uint8_len(uid)
-            let bytes: Vec<u8> = Vec.with_capacity(len)
-            for i in 0..len { bytes.push(vm.heap.uint8_get(uid, i) ?? 0u8) }
-            let buf = vm.heap.alloc_array_buffer_with(move bytes)
-            .Uint8Array(vm.heap.alloc_uint8_array(buf, 0, len))
+            let sk = clone_seen_key(7, uid.raw)
+            if seen.lookup(sk) is .Some(existing) { return existing }
+            let uidx = uid.raw.to_u64()
+            if uidx >= vm.heap.uint8_arrays.len() || !vm.heap.uint8_arrays[uidx].alive {
+                fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Invalid TypedArray"))
+            }
+            let u = vm.heap.uint8_arrays[uidx]
+            let bidx_u = u.buffer.raw.to_u64()
+            if bidx_u >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx_u].alive || vm.heap.array_buffers[bidx_u].detached {
+                fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Cannot clone TypedArray with detached buffer"))
+            }
+            let blen_u = vm.heap.array_buffers[bidx_u].bytes.len()
+            if u.byte_offset > blen_u || (!u.is_auto_length && u.byte_offset + u.length * u.kind.byte_size() > blen_u) {
+                fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Cannot clone out-of-bounds TypedArray"))
+            }
+            let cloned_buf_v = structured_clone_val_ext(mut vm, .ArrayBuffer(u.buffer), mut seen, transfer_bufs, target_realm, depth + 1)?
+            let .ArrayBuffer(cbid) = cloned_buf_v else {
+                fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Failed to clone TypedArray buffer"))
+            }
+            let cuid = vm.heap.alloc_typed_array(cbid, u.byte_offset, u.length, u.kind, u.is_auto_length)
+            seen.insert(sk, .Uint8Array(cuid))
+            .Uint8Array(cuid)
         }
     }
+}
+
+priv fn structured_clone_val(
+    mut vm: Vm,
+    val: Value,
+    mut seen: Map<u64, Value>,
+    depth: u32,
+) -> Value fails { ExecError } {
+    structured_clone_val_ext(mut vm, val, mut seen, Set.new(), .None, depth)?
 }
 
 // =========================================================================
@@ -2831,7 +3023,7 @@ priv fn call_ext_native(
         return .Some(.Undefined)
     }
     if native_id == NAT_REQUEST_CTOR {
-        return .Some(construct_request(mut vm, args)?)
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to construct 'Request': Please use the 'new' operator, this DOM object constructor cannot be called as a function."))
     }
     if native_id == NAT_REQUEST_TEXT || native_id == NAT_RESPONSE_TEXT {
         let pid = vm.heap.alloc_promise()
@@ -2881,7 +3073,7 @@ priv fn call_ext_native(
         return .Some(.Undefined)
     }
     if native_id == NAT_RESPONSE_CTOR {
-        return .Some(construct_response(mut vm, args))
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to construct 'Response': Please use the 'new' operator, this DOM object constructor cannot be called as a function."))
     }
     if native_id == NAT_RESPONSE_CLONE {
         if receiver is .Object(oid) {
@@ -3012,9 +3204,51 @@ priv fn call_ext_native(
         return .Some(do_atob(mut vm, args, mut dom, has_dom)?)
     }
     if native_id == NAT_STRUCTURED_CLONE {
-        let v = if args.is_empty() { Value.Undefined } else { args[0] }
+        if args.is_empty() {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "structuredClone requires at least 1 argument"))
+        }
+        let v = args[0]
+        let target_realm: Option<ObjId> = if receiver is .Object(roid) && vm.realm_envs.contains(roid.raw) {
+            .Some(roid)
+        } else {
+            .None
+        }
+        let transfer_bufs: Set<u32> = Set.new()
+        let transfer_list: Vec<BufferId> = []
+        if args.len() >= 2 && !(args[1] is .Undefined) && !(args[1] is .Null) {
+            if !is_js_object_like(args[1]) {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "structuredClone options must be an object"))
+            }
+            let tv = get_member(mut vm, args[1], "transfer", mut dom, has_dom)?
+            if !(tv is .Undefined) {
+                let items = iterable_to_values(mut vm, tv, mut dom, has_dom)?
+                for item in items {
+                    let .ArrayBuffer(bid) = item else {
+                        fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Transfer list item is not transferable"))
+                    }
+                    if transfer_bufs.contains(bid.raw) {
+                        fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Duplicate value in transfer list"))
+                    }
+                    let bidx = bid.raw.to_u64()
+                    if bidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx].alive || vm.heap.array_buffers[bidx].detached {
+                        fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Cannot transfer detached ArrayBuffer"))
+                    }
+                    let _ = transfer_bufs.insert(bid.raw)
+                    transfer_list.push(bid)
+                }
+            }
+        }
         let seen: Map<u64, Value> = Map.new()
-        return .Some(structured_clone_val(mut vm, v, mut seen, 0)?)
+        let cloned = structured_clone_val_ext(mut vm, v, mut seen, transfer_bufs, target_realm, 0)?
+        // Detach all transferred ArrayBuffers after successful clone
+        for bid in transfer_list {
+            let bidx = bid.raw.to_u64()
+            if bidx < vm.heap.array_buffers.len() && vm.heap.array_buffers[bidx].alive {
+                vm.heap.array_buffers[bidx].detached = true
+                vm.heap.array_buffers[bidx].bytes.clear()
+            }
+        }
+        return .Some(cloned)
     }
     if native_id == NAT_MUTATION_OBSERVER_CTOR {
         return .Some(construct_mutation_observer(mut vm, args)?)
