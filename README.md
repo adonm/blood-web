@@ -17,7 +17,7 @@ Pure-Blood (zero `unsafe`, zero FFI) modular web-platform engine workspace: 10 c
 | `pkg/js` | `js` | `[]` | ES2025 bytecode VM, GC heap, built-ins, DOM/CSSOM/Web APIs engine |
 | `pkg/browser` | `browser` | `[.Clock, .Fs, .Stdio]` | Embeddable headless browser (HTML/CSS/Layout/JS/Paint/Storage/IPC, `@import`, `<base>`, `<meta refresh>`, `view-source:`, PDF viewer) |
 
-## Conformance & Performance (`v0.7.3`, Blood `0.0.21`)
+## Conformance & Performance (`v0.7.4`, Blood `0.0.22`)
 
 - **HTML5 (`html5lib-tests`, all 57 `.dat` files):** `1,792 / 1,792` (**100.00%**) at `125.6 MB/s`
 - **WHATWG URL (`urltestdata.json`):** `987 / 987` (**100.00%**)
@@ -32,23 +32,35 @@ Pure-Blood (zero `unsafe`, zero FFI) modular web-platform engine workspace: 10 c
 Import any individual package directly from this workspace via `--path`:
 
 ```sh
-blood pkg add github:adonm/blood-web@v0.7.3 --path pkg/html
-blood pkg add github:adonm/blood-web@v0.7.3 --path pkg/css
-blood pkg add github:adonm/blood-web@v0.7.3 --path pkg/layout
-blood pkg add github:adonm/blood-web@v0.7.3 --path pkg/paint
-blood pkg add github:adonm/blood-web@v0.7.3 --path pkg/js
-blood pkg add github:adonm/blood-web@v0.7.3 --path pkg/browser --caps Clock,Fs,Stdio
+blood pkg add github:adonm/blood-web@v0.7.4 --path pkg/html
+blood pkg add github:adonm/blood-web@v0.7.4 --path pkg/css
+blood pkg add github:adonm/blood-web@v0.7.4 --path pkg/layout
+blood pkg add github:adonm/blood-web@v0.7.4 --path pkg/paint
+blood pkg add github:adonm/blood-web@v0.7.4 --path pkg/js
+blood pkg add github:adonm/blood-web@v0.7.4 --path pkg/browser --caps Clock,Fs,Stdio
 ```
 
 ## Development
 
-Requires Blood `0.0.21` and Clang 16+:
+Requires Blood `0.0.22` and Clang 16+ (or `mise` with the repo's `mise.toml`):
 
 ```sh
 blood pkg fetch
-blood check --all-errors
+BLOOD_DAEMON=1 blood check --all-errors
 blood lint pkg
-blood test pkg/html pkg/css pkg/layout pkg/paint pkg/webidl pkg/web-cap pkg/web-storage pkg/browser-ipc pkg/js pkg/browser
+# Fast VM lane for all 8 pure (caps: []) packages (437 tests; skips LLVM codegen)
+BLOOD_TEST_VM=1 blood test pkg/html pkg/css pkg/layout pkg/paint pkg/webidl pkg/web-cap pkg/browser-ipc pkg/js
+# Native lane for I/O packages (.Clock/.Fs/.Stdio, 47 tests)
+BLOOD_JOBS=2 blood test pkg/web-storage pkg/browser
+```
+
+Or with `mise`:
+
+```sh
+mise run check
+mise run lint
+mise run test-fast   # 8 pure packages on Blood VM lane (BLOOD_TEST_VM=1)
+mise run test        # full 10-package suite (VM pure + native I/O)
 ```
 
 ## License
