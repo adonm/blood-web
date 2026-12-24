@@ -17,7 +17,7 @@ Pure-Blood (zero `unsafe`, zero FFI) modular web-platform engine workspace: 10 c
 | `pkg/js` | `js` | `[]` | ES2025 bytecode VM, GC heap, built-ins, DOM/CSSOM/Web APIs engine |
 | `pkg/browser` | `browser` | `[.Clock, .Fs, .Stdio]` | Embeddable headless browser (HTML/CSS/Layout/JS/Paint/Storage/IPC, `@import`, `<base>`, `<meta refresh>`, `view-source:`, PDF viewer) |
 
-## Conformance & Performance (`v0.7.2`, Blood `0.0.21`)
+## Conformance & Performance (`v0.7.3`, Blood `0.0.21`)
 
 - **HTML5 (`html5lib-tests`, all 57 `.dat` files):** `1,792 / 1,792` (**100.00%**) at `125.6 MB/s`
 - **WHATWG URL (`urltestdata.json`):** `987 / 987` (**100.00%**)
@@ -32,12 +32,12 @@ Pure-Blood (zero `unsafe`, zero FFI) modular web-platform engine workspace: 10 c
 Import any individual package directly from this workspace via `--path`:
 
 ```sh
-blood pkg add github:adonm/blood-web@v0.7.2 --path pkg/html
-blood pkg add github:adonm/blood-web@v0.7.2 --path pkg/css
-blood pkg add github:adonm/blood-web@v0.7.2 --path pkg/layout
-blood pkg add github:adonm/blood-web@v0.7.2 --path pkg/paint
-blood pkg add github:adonm/blood-web@v0.7.2 --path pkg/js
-blood pkg add github:adonm/blood-web@v0.7.2 --path pkg/browser --caps Clock,Fs,Stdio
+blood pkg add github:adonm/blood-web@v0.7.3 --path pkg/html
+blood pkg add github:adonm/blood-web@v0.7.3 --path pkg/css
+blood pkg add github:adonm/blood-web@v0.7.3 --path pkg/layout
+blood pkg add github:adonm/blood-web@v0.7.3 --path pkg/paint
+blood pkg add github:adonm/blood-web@v0.7.3 --path pkg/js
+blood pkg add github:adonm/blood-web@v0.7.3 --path pkg/browser --caps Clock,Fs,Stdio
 ```
 
 ## Development
