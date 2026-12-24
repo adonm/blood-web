@@ -17,14 +17,15 @@ Pure-Blood (zero `unsafe`, zero FFI) modular web-platform engine workspace: 10 c
 | `pkg/js` | `js` | `[]` | ES2025 bytecode VM, GC heap, built-ins, DOM/CSSOM/Web APIs engine |
 | `pkg/browser` | `browser` | `[.Clock, .Fs, .Stdio]` | Embeddable headless browser (HTML/CSS/Layout/JS/Paint/Storage/IPC, `@import`, `<base>`, `<meta refresh>`, `view-source:`, PDF viewer) |
 
-## Conformance & Performance
+## Conformance & Performance (`v0.7.0`, Blood `0.0.21`)
 
-- **HTML5:** `100%` html5lib (`1,792/1,792`)
-- **CSS Selectors & Cascade:** `100%` WPT CSS (`227/227`)
-- **Flexbox Layout:** `94.8%` WPT Flexbox
-- **JavaScript (ES2025):** `99.74%` Test262-25k
-- **Web Platform Tests:** `94.1%` WPT Expanded subtests
-- **Speedups:** `2.27x` CSS style resolution, `2.41x` Paint display-list pipeline
+- **HTML5 (`html5lib-tests`, all 57 `.dat` files):** `1,792 / 1,792` (**100.00%**) at `125.6 MB/s`
+- **WHATWG URL (`urltestdata.json`):** `987 / 987` (**100.00%**)
+- **CSS Selectors & Cascade (`WPT css/`):** `227 / 227` (**100.00%**), `679/679` subtests
+- **DOM (`WPT dom/`):** `165 / 169` (**97.6%**), `11,168 / 11,172` (**99.96%**) subtests
+- **Web Platform Tests (`WPT Expanded`, 1,145 files):** `1,034 / 1,145` (**90.3%**) files, `87,277 / 87,967` (**99.2%**) subtests (`css-flexbox` `357/368 = 97.0%` / `99.9%` subtests, `css-grid` `75/80 = 93.8%`, `dom/ranges` `62/65 = 95.4%` / `99.96%` subtests, `url/core` `9/9 = 100%`)
+- **JavaScript (`TC39 Test262`):** `2,415 / 2,415` (**100.00%**) 2k · `10,491 / 10,500` (**99.91%**) 10k · `24,984 / 25,000` (**99.94%**) 25k · `40,702 / 40,839` (**99.67%**) full non-Intl/non-AnnexB ES2025
+- **Performance:** `4.12×` sustained JS VM throughput (`47.2×` Map/Set, `3.43×` JSON), `2.27×` CSS stylesheet parse (`0.77 ms` / 1,000 rules), `2.41×` Paint display-list build (`75.1 µs` / 1,500 blocks), `484/484` workspace unit tests (`0` lint, `0` `unsafe`)
 
 ## Usage
 
