@@ -253,6 +253,7 @@ pub struct Chunk {
     pub self_name: str = ""
     pub source_text: str = ""
     pub is_arrow: bool = false
+    pub is_method: bool = false
     pub is_async: bool = false
     pub is_generator: bool = false
     pub is_strict: bool = false
@@ -473,6 +474,7 @@ priv struct ClassField {
     computed_key: Option<ExprId> = .None
     init: Option<ExprId>
     is_static: bool
+    order: u32 = 0
 }
 
 priv struct SwitchCase {
@@ -491,7 +493,7 @@ priv enum Expr {
     Ident(str)
     ArrayLit(Vec<ArrayItem>)
     ObjectLit(Vec<ObjEntry>)
-    FnExpr { name: str, params: Vec<Param>, body: Vec<StmtId>, is_arrow: bool, is_async: bool, is_generator: bool = false, source_text: str = "" }
+    FnExpr { name: str, params: Vec<Param>, body: Vec<StmtId>, is_arrow: bool, is_async: bool, is_generator: bool = false, is_method: bool = false, source_text: str = "" }
     ClassExpr {
         name: str
         class_id: u32
@@ -501,6 +503,7 @@ priv enum Expr {
         methods: Vec<ClassMethod>
         fields: Vec<ClassField>
         static_blocks: Vec<Vec<StmtId>>
+        static_block_orders: Vec<u32> = []
         decorators: Vec<ExprId> = []
         source_text: str = ""
     }
@@ -566,6 +569,7 @@ priv enum Stmt {
         methods: Vec<ClassMethod>
         fields: Vec<ClassField>
         static_blocks: Vec<Vec<StmtId>>
+        static_block_orders: Vec<u32> = []
         decorators: Vec<ExprId> = []
         source_text: str = ""
     }
@@ -770,6 +774,8 @@ priv fn is_unicode_id_start(cp: u32) -> bool {
     if cp >= 0x104A0 && cp <= 0x104A9 { return false }
     if cp >= 0x1D7CE && cp <= 0x1D7FF { return false }
     if cp >= 0x1F000 && cp <= 0x1FFFF { return false }
+    if cp >= 0xFDD0 && cp <= 0xFDEF { return false }
+    if (cp & 0xFFFFu32) >= 0xFFFEu32 { return false }
     if cp > 0x10FFFF { return false }
     true
 }
@@ -1073,6 +1079,7 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
     let saw_bare_k = false
     let prev_can_quant = false
     let class_prev_atom: u8 = 0 // 0=none, 1=char, 2=class_escape, 3=dash_after_char, 4=dash_after_class_escape
+    let class_prev_cp: u32 = 0
 
     while i < n {
         let b = pattern.byte(i)
@@ -1098,6 +1105,8 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
                             fail Error.Syntax("Invalid Unicode escape in RegExp")
                         }
                         if class_prev_atom == 4 { fail Error.Syntax("Invalid character class range") }
+                        if class_prev_atom == 3 && code < class_prev_cp { fail Error.Syntax("Range out of order in character class") }
+                        class_prev_cp = code
                         class_prev_atom = if class_prev_atom == 3 { 0 } else { 1 }
                         i = ui + 1
                         continue
@@ -1107,9 +1116,39 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
                     {
                         fail Error.Syntax("Invalid Unicode escape in RegExp")
                     }
+                    let code4 = (hex_val(pattern.byte(i + 2)) << 12u32) | (hex_val(pattern.byte(i + 3)) << 8u32)
+                        | (hex_val(pattern.byte(i + 4)) << 4u32) | hex_val(pattern.byte(i + 5))
                     if class_prev_atom == 4 { fail Error.Syntax("Invalid character class range") }
+                    if class_prev_atom == 3 && code4 < class_prev_cp { fail Error.Syntax("Range out of order in character class") }
+                    class_prev_cp = code4
                     class_prev_atom = if class_prev_atom == 3 { 0 } else { 1 }
                     i += 6
+                    continue
+                }
+                if unicode_mode && nxt == 'x' {
+                    if i + 4 > n || !is_hex_digit(pattern.byte(i + 2)) || !is_hex_digit(pattern.byte(i + 3)) {
+                        fail Error.Syntax("Invalid hex escape in Unicode RegExp character class")
+                    }
+                    let code2 = (hex_val(pattern.byte(i + 2)) << 4u32) | hex_val(pattern.byte(i + 3))
+                    if class_prev_atom == 4 { fail Error.Syntax("Invalid character class range") }
+                    if class_prev_atom == 3 && code2 < class_prev_cp { fail Error.Syntax("Range out of order in character class") }
+                    class_prev_cp = code2
+                    class_prev_atom = if class_prev_atom == 3 { 0 } else { 1 }
+                    i += 4
+                    continue
+                }
+                if unicode_mode && nxt == 'c' {
+                    if i + 2 >= n { fail Error.Syntax("Invalid control escape in Unicode RegExp character class") }
+                    let cb = pattern.byte(i + 2)
+                    if !((cb >= 'a' && cb <= 'z') || (cb >= 'A' && cb <= 'Z')) {
+                        fail Error.Syntax("Invalid control escape in Unicode RegExp character class")
+                    }
+                    let ccode = (cb & 31u8).to_u32()
+                    if class_prev_atom == 4 { fail Error.Syntax("Invalid character class range") }
+                    if class_prev_atom == 3 && ccode < class_prev_cp { fail Error.Syntax("Range out of order in character class") }
+                    class_prev_cp = ccode
+                    class_prev_atom = if class_prev_atom == 3 { 0 } else { 1 }
+                    i += 3
                     continue
                 }
                 if unicode_mode && (nxt >= '1' && nxt <= '9') {
@@ -1161,17 +1200,50 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
                     i = qi
                     continue
                 }
-                if unicode_mode && (nxt == 'd' || nxt == 'D' || nxt == 's' || nxt == 'S' || nxt == 'w' || nxt == 'W') {
-                    if class_prev_atom == 3 || class_prev_atom == 4 {
+                if nxt == 'd' || nxt == 'D' || nxt == 's' || nxt == 'S' || nxt == 'w' || nxt == 'W' {
+                    if unicode_mode && (class_prev_atom == 3 || class_prev_atom == 4) {
                         fail Error.Syntax("Invalid character class range")
                     }
                     class_prev_atom = 2
                     i += 2
                     continue
                 }
+                let esc_cp: u32 = if nxt == 'b' { 8u32 }
+                    else if nxt == 't' { 9u32 }
+                    else if nxt == 'n' { 10u32 }
+                    else if nxt == 'v' { 11u32 }
+                    else if nxt == 'f' { 12u32 }
+                    else if nxt == 'r' { 13u32 }
+                    else if nxt == '0' { 0u32 }
+                    else {
+                        if unicode_mode {
+                            let ok_syn = nxt == '^' || nxt == '$' || nxt == '\\' || nxt == '.' || nxt == '*'
+                                || nxt == '+' || nxt == '?' || nxt == '(' || nxt == ')' || nxt == '['
+                                || nxt == ']' || nxt == '{' || nxt == '}' || nxt == '|' || nxt == '/'
+                                || nxt == '-'
+                            let ok_v_punct = seen_v && (nxt == '&' || nxt == '!' || nxt == '#' || nxt == '%'
+                                || nxt == ',' || nxt == ':' || nxt == ';' || nxt == '<' || nxt == '='
+                                || nxt == '>' || nxt == '@' || nxt == '`' || nxt == '~')
+                            if !ok_syn && !ok_v_punct {
+                                fail Error.Syntax("Invalid escape in Unicode RegExp character class")
+                            }
+                        }
+                        let dec_e = std.text.decode_char(pattern, i + 1)
+                        let cp_e: u32 = dec_e.c
+                        i += 1 + dec_e.len
+                        if class_prev_atom == 4 { fail Error.Syntax("Invalid character class range") }
+                        if class_prev_atom == 3 && cp_e < class_prev_cp { fail Error.Syntax("Range out of order in character class") }
+                        class_prev_cp = cp_e
+                        class_prev_atom = if class_prev_atom == 3 { 0 } else { 1 }
+                        continue
+                    }
                 if class_prev_atom == 4 {
                     fail Error.Syntax("Invalid character class range")
                 }
+                if class_prev_atom == 3 && esc_cp < class_prev_cp {
+                    fail Error.Syntax("Range out of order in character class")
+                }
+                class_prev_cp = esc_cp
                 class_prev_atom = if class_prev_atom == 3 { 0 } else { 1 }
                 i += 2
                 continue
@@ -1219,15 +1291,15 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
             {
                 fail Error.Syntax("Invalid double punctuator in unicodeSets character class")
             }
-            if b == '-' && unicode_mode {
+            if b == '-' {
                 if seen_v && class_prev_atom == 0 {
                     fail Error.Syntax("Invalid unescaped '-' in unicodeSets character class")
                 }
-                if class_prev_atom == 2 {
+                if class_prev_atom == 2 && unicode_mode {
                     class_prev_atom = 4
                     i += 1
                     continue
-                } else if class_prev_atom == 1 {
+                } else if class_prev_atom == 1 && i + 1 < n && pattern.byte(i + 1) != ']' {
                     class_prev_atom = 3
                     i += 1
                     continue
@@ -1236,8 +1308,13 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
             if class_prev_atom == 4 {
                 fail Error.Syntax("Invalid character class range")
             }
-            class_prev_atom = if class_prev_atom == 3 { 0 } else { 1 }
             let dec = std.text.decode_char(pattern, i)
+            let cp_cur: u32 = dec.c
+            if class_prev_atom == 3 && cp_cur < class_prev_cp {
+                fail Error.Syntax("Range out of order in character class")
+            }
+            class_prev_cp = cp_cur
+            class_prev_atom = if class_prev_atom == 3 { 0 } else { 1 }
             i += dec.len
             continue
         }
@@ -1271,6 +1348,24 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
                 }
                 prev_can_quant = true
                 i += 6
+                continue
+            }
+            if unicode_mode && nxt == 'x' {
+                if i + 4 > n || !is_hex_digit(pattern.byte(i + 2)) || !is_hex_digit(pattern.byte(i + 3)) {
+                    fail Error.Syntax("Invalid hex escape in Unicode RegExp")
+                }
+                prev_can_quant = true
+                i += 4
+                continue
+            }
+            if unicode_mode && nxt == 'c' {
+                if i + 2 >= n { fail Error.Syntax("Invalid control escape in Unicode RegExp") }
+                let cb = pattern.byte(i + 2)
+                if !((cb >= 'a' && cb <= 'z') || (cb >= 'A' && cb <= 'Z')) {
+                    fail Error.Syntax("Invalid control escape in Unicode RegExp")
+                }
+                prev_can_quant = true
+                i += 3
                 continue
             }
             if unicode_mode && nxt == '0' && i + 2 < n && is_digit(pattern.byte(i + 2)) {
@@ -1326,6 +1421,17 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
                 prev_can_quant = true
                 i += 2
                 continue
+            }
+            if unicode_mode {
+                let ok_atom = nxt == 'f' || nxt == 'n' || nxt == 'r' || nxt == 't' || nxt == 'v'
+                    || nxt == 'd' || nxt == 'D' || nxt == 's' || nxt == 'S' || nxt == 'w' || nxt == 'W'
+                    || nxt == '0'
+                    || nxt == '^' || nxt == '$' || nxt == '\\' || nxt == '.' || nxt == '*'
+                    || nxt == '+' || nxt == '?' || nxt == '(' || nxt == ')' || nxt == '['
+                    || nxt == ']' || nxt == '{' || nxt == '}' || nxt == '|' || nxt == '/'
+                if !ok_atom {
+                    fail Error.Syntax("Invalid escape in Unicode RegExp")
+                }
             }
             let dec = std.text.decode_char(pattern, i + 1)
             prev_can_quant = true
@@ -1492,17 +1598,30 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
         if b == '{' {
             let qi = i + 1
             let d1: u32 = 0
-            while qi < n && is_digit(pattern.byte(qi)) { qi += 1; d1 += 1 }
+            let min_q: u64 = 0
+            while qi < n && is_digit(pattern.byte(qi)) {
+                if min_q < 1000000000000 { min_q = min_q * 10 + (pattern.byte(qi) - '0').to_u64() }
+                qi += 1
+                d1 += 1
+            }
             let is_quant = false
+            let has_max = false
+            let max_q: u64 = 0
             if d1 > 0 && qi < n {
                 if pattern.byte(qi) == '}' {
                     is_quant = true
                     qi += 1
                 } else if pattern.byte(qi) == ',' {
                     qi += 1
-                    while qi < n && is_digit(pattern.byte(qi)) { qi += 1 }
+                    let d2: u32 = 0
+                    while qi < n && is_digit(pattern.byte(qi)) {
+                        if max_q < 1000000000000 { max_q = max_q * 10 + (pattern.byte(qi) - '0').to_u64() }
+                        qi += 1
+                        d2 += 1
+                    }
                     if qi < n && pattern.byte(qi) == '}' {
                         is_quant = true
+                        has_max = d2 > 0
                         qi += 1
                     }
                 }
@@ -1510,6 +1629,9 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
             if is_quant {
                 if !prev_can_quant {
                     fail Error.Syntax("Nothing to repeat")
+                }
+                if has_max && min_q > max_q {
+                    fail Error.Syntax("Numbers out of order in {} quantifier")
                 }
                 prev_can_quant = false
                 i = qi
@@ -1519,6 +1641,9 @@ priv fn validate_js_regexp(pattern: str, flags: str) -> () fails { Error } {
             if unicode_mode {
                 fail Error.Syntax("Lone quantifier bracket in Unicode RegExp")
             }
+        }
+        if unicode_mode && (b == ']' || b == '}') {
+            fail Error.Syntax("Lone bracket in Unicode RegExp")
         }
         let dec = std.text.decode_char(pattern, i)
         prev_can_quant = true
@@ -3136,7 +3261,46 @@ priv struct ParsedClass {
     methods: Vec<ClassMethod>
     fields: Vec<ClassField>
     static_blocks: Vec<Vec<StmtId>>
+    static_block_orders: Vec<u32> = []
     source_text: str = ""
+}
+
+priv fn check_dup_labels_stmt(ast: AstArena, sid: StmtId, active: Vec<str>) -> () fails { Error } {
+    match ast.stmts[sid.raw.to_u64()] {
+        .Labeled { label, body } => {
+            if active.contains(label) {
+                fail Error.Syntax("Label '$label' has already been declared")
+            }
+            let next_active = active.clone()
+            next_active.push(label.clone())
+            check_dup_labels_stmt(ast, body, next_active)?
+        }
+        .Block(stmts) => {
+            for s in stmts { check_dup_labels_stmt(ast, s, active)? }
+        }
+        .If { then_branch, else_branch, .. } => {
+            check_dup_labels_stmt(ast, then_branch, active)?
+            if else_branch is .Some(eb) { check_dup_labels_stmt(ast, eb, active)? }
+        }
+        .While { body, .. } | .DoWhile { body, .. } | .For { body, .. } | .ForIn { body, .. } | .ForOf { body, .. } | .With { body, .. } => {
+            check_dup_labels_stmt(ast, body, active)?
+        }
+        .Switch { cases, .. } => {
+            for c in cases {
+                for s in c.stmts { check_dup_labels_stmt(ast, s, active)? }
+            }
+        }
+        .Try { try_body, catch_body, finally_body, .. } => {
+            for s in try_body { check_dup_labels_stmt(ast, s, active)? }
+            if catch_body is .Some(cb) {
+                for s in cb { check_dup_labels_stmt(ast, s, active)? }
+            }
+            if finally_body is .Some(fb) {
+                for s in fb { check_dup_labels_stmt(ast, s, active)? }
+            }
+        }
+        _ => {}
+    }
 }
 
 priv fn is_class_modifier_followed_by_name(p: Parser) -> bool {
@@ -3219,6 +3383,8 @@ priv fn parse_class_parts(mut p: Parser, mut ast: AstArena, require_name: bool, 
     let methods: Vec<ClassMethod> = []
     let fields: Vec<ClassField> = []
     let static_blocks: Vec<Vec<StmtId>> = []
+    let static_block_orders: Vec<u32> = []
+    let static_seq: u32 = 0
     while peek(p) != .RBrace && peek(p) != .Eof {
         if peek(p) == .Semi { let _ = bump(mut p); continue }
         let member_decs: Vec<ExprId> = if peek(p) == .At {
@@ -3251,7 +3417,12 @@ priv fn parse_class_parts(mut p: Parser, mut ast: AstArena, require_name: bool, 
             p.allow_super_prop = prev_sp
             p.in_field_init = prev_fi
             p.in_static_block = prev_sb
+            for s_item in sb {
+                check_dup_labels_stmt(ast, s_item, [])?
+            }
             static_blocks.push(move sb)
+            static_block_orders.push(static_seq)
+            static_seq += 1
             continue
         }
         let is_static = false
@@ -3298,6 +3469,7 @@ priv fn parse_class_parts(mut p: Parser, mut ast: AstArena, require_name: bool, 
             mname = match bump(mut p) {
                 .Ident(k) | .PrivateIdent(k) | .Str(k) => k
                 .Number(n) => format_js_number(n)
+                .BigInt(raw) => bigint_raw_to_prop_key(raw)
                 _ => fail Error.Syntax("expected class member name")
             }
             if m_has_oct {
@@ -3409,11 +3581,19 @@ priv fn parse_class_parts(mut p: Parser, mut ast: AstArena, require_name: bool, 
                 .None
             }
             expect_semi(mut p)?
+            let f_order: u32 = if is_static {
+                let o = static_seq
+                static_seq += 1
+                o
+            } else {
+                0u32
+            }
             fields.push(ClassField {
                 name: move mname
                 computed_key
                 init
                 is_static
+                order: f_order
             })
         }
     }
@@ -3470,6 +3650,7 @@ priv fn parse_class_parts(mut p: Parser, mut ast: AstArena, require_name: bool, 
         methods: move methods
         fields: move fields
         static_blocks: move static_blocks
+        static_block_orders: move static_block_orders
         source_text: move cls_src
     }
 }
@@ -3781,6 +3962,7 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
             methods: move cls.methods
             fields: move cls.fields
             static_blocks: move cls.static_blocks
+            static_block_orders: move cls.static_block_orders
             decorators: move decs
             source_text: move cls.source_text
         })
@@ -3930,6 +4112,7 @@ priv fn parse_stmt(mut p: Parser, mut ast: AstArena) -> StmtId fails { Error } {
                 methods: move cls.methods
                 fields: move cls.fields
                 static_blocks: move cls.static_blocks
+                static_block_orders: move cls.static_block_orders
                 source_text: move cls.source_text
             })
         }
@@ -5321,6 +5504,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                 methods: move cls.methods
                 fields: move cls.fields
                 static_blocks: move cls.static_blocks
+                static_block_orders: move cls.static_block_orders
                 decorators: move decs
                 source_text: move cls.source_text
             })
@@ -5346,6 +5530,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                     methods: move cls.methods
                     fields: move cls.fields
                     static_blocks: move cls.static_blocks
+                    static_block_orders: move cls.static_block_orders
                     source_text: move cls.source_text
                 })
             } else if !had_esc && s == "super" {
@@ -5477,6 +5662,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                             is_arrow: false
                             is_async: false
                             is_generator: false
+                            is_method: true
                             source_text: move m_src
                         })
                         entries.push(.Computed { key_expr, val })
@@ -5507,6 +5693,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                         key = match bump(mut p) {
                             .Ident(k) | .Str(k) => k
                             .Number(n) => format_js_number(n)
+                            .BigInt(raw) => bigint_raw_to_prop_key(raw)
                             _ => fail Error.Syntax("expected getter property name")
                         }
                         if kh_oct && p.in_strict {
@@ -5544,6 +5731,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                         is_arrow: false
                         is_async: false
                         is_generator: false
+                        is_method: true
                         source_text: move m_src
                     })
                     if comp_key is .Some(ke) {
@@ -5571,6 +5759,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                         key = match bump(mut p) {
                             .Ident(k) | .Str(k) => k
                             .Number(n) => format_js_number(n)
+                            .BigInt(raw) => bigint_raw_to_prop_key(raw)
                             _ => fail Error.Syntax("expected setter property name")
                         }
                         if kh_oct && p.in_strict {
@@ -5608,6 +5797,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                         is_arrow: false
                         is_async: false
                         is_generator: false
+                        is_method: true
                         source_text: move m_src
                     })
                     if comp_key is .Some(ke) {
@@ -5619,7 +5809,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                     continue
                 }
                 let method_async = false
-                if peek_kw(p, "async") && is_accessor_mod {
+                if peek_kw(p, "async") && is_accessor_mod && peek_line(p) == peek_line_at(p, 1) {
                     let _ = bump(mut p)
                     method_async = true
                 }
@@ -5666,6 +5856,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                         is_arrow: false
                         is_async: method_async
                         is_generator: method_gen
+                        is_method: true
                         source_text: move m_src
                     })
                     entries.push(.Computed { key_expr, val })
@@ -5721,6 +5912,7 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                         is_arrow: false
                         is_async: method_async
                         is_generator: method_gen
+                        is_method: true
                         source_text: move m_src
                     })
                     entries.push(.Prop { key: move key, val })
@@ -5743,7 +5935,12 @@ priv fn parse_primary(mut p: Parser, mut ast: AstArena) -> ExprId fails { Error 
                         fail Error.Syntax("'arguments' is not allowed in class field initializer")
                     }
                     let val = ast.add_expr(.Ident(key.clone()))
-                    entries.push(.Prop { key: move key, val })
+                    if key == "__proto__" {
+                        let key_expr = ast.add_expr(.Str("__proto__"))
+                        entries.push(.Computed { key_expr, val })
+                    } else {
+                        entries.push(.Prop { key: move key, val })
+                    }
                 } else {
                     fail Error.Syntax("expected `:` after object property key")
                 }
@@ -6097,7 +6294,7 @@ priv fn compile_default_expr(
     } else {
         .None
     }
-    if inferred is .Some(vname) && ast.exprs[def_e.raw.to_u64()] is .FnExpr { name, params, body, is_arrow, is_async, is_generator, source_text } && name.is_empty() {
+    if inferred is .Some(vname) && ast.exprs[def_e.raw.to_u64()] is .FnExpr { name, params, body, is_arrow, is_async, is_generator, is_method, source_text } && name.is_empty() {
         let cid = compile_stmts_to_chunk(
             vname,
             "",
@@ -6113,11 +6310,12 @@ priv fn compile_default_expr(
             mut chunks,
             mut heap,
         )?
+        chunks[cid.to_u64()].is_method = is_method
         chunks[cid.to_u64()].source_text = source_text.clone()
         let _ = comp.chunk.emit(.MakeClosure(cid))
         return
     }
-    if inferred is .Some(vname) && ast.exprs[def_e.raw.to_u64()] is .ClassExpr { name, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, decorators, source_text } && name.is_empty() {
+    if inferred is .Some(vname) && ast.exprs[def_e.raw.to_u64()] is .ClassExpr { name, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text } && name.is_empty() {
         compile_class_common(
             mut comp,
             vname,
@@ -6129,6 +6327,7 @@ priv fn compile_default_expr(
             methods,
             fields,
             static_blocks,
+            static_block_orders,
             decorators,
             source_text,
             ast,
@@ -6920,35 +7119,11 @@ priv fn can_use_fast_frame(
     true
 }
 
-priv fn for_let_can_use_flat_locals(
+priv fn stmts_and_exprs_allow_flat_locals(
     ast: AstArena,
-    init: Option<StmtId>,
-    cond: Option<ExprId>,
-    update: Option<ExprId>,
-    body: StmtId,
+    mut work_stmts: Vec<StmtId>,
+    mut work_exprs: Vec<ExprId>,
 ) -> bool {
-    if init is .Some(init_sid) {
-        if ast.stmts[init_sid.raw.to_u64()] is .VarDecl { decls, .. } {
-            for d in decls {
-                if ast.pats[d.pat.raw.to_u64()] is .Ident(nm) {
-                    if nm == "eval" || nm == "arguments" || nm == "this" || nm.starts_with("\0") {
-                        return false
-                    }
-                } else {
-                    return false
-                }
-            }
-        } else {
-            return false
-        }
-    } else {
-        return false
-    }
-    let work_stmts: Vec<StmtId> = [body]
-    if init is .Some(isid) { work_stmts.push(isid) }
-    let work_exprs: Vec<ExprId> = []
-    if cond is .Some(ce) { work_exprs.push(ce) }
-    if update is .Some(ue) { work_exprs.push(ue) }
     while !work_stmts.is_empty() || !work_exprs.is_empty() {
         if work_stmts.try_pop() is .Some(sid) {
             match ast.stmts[sid.raw.to_u64()] {
@@ -7058,6 +7233,68 @@ priv fn for_let_can_use_flat_locals(
         }
     }
     true
+}
+
+priv fn block_can_use_flat_locals(ast: AstArena, stmts: Vec<StmtId>) -> bool {
+    let has_lex = false
+    for sid in stmts {
+        match ast.stmts[sid.raw.to_u64()] {
+            .VarDecl { kind, decls } => {
+                if kind == .Using || kind == .AwaitUsing { return false }
+                if is_lex_var_kind(kind) {
+                    has_lex = true
+                    for d in decls {
+                        if ast.pats[d.pat.raw.to_u64()] is .Ident(nm) {
+                            if nm == "eval" || nm == "arguments" || nm == "this" || nm.starts_with("\0") {
+                                return false
+                            }
+                        } else {
+                            return false
+                        }
+                    }
+                }
+            }
+            .FnDecl { .. } | .ClassDecl { .. } | .With { .. }
+            | .ImportDecl { .. } | .ExportDecl { .. } | .ExportDefault { .. } => return false
+            _ => {}
+        }
+    }
+    if !has_lex { return false }
+    let work_stmts: Vec<StmtId> = stmts.clone()
+    let work_exprs: Vec<ExprId> = []
+    stmts_and_exprs_allow_flat_locals(ast, mut work_stmts, mut work_exprs)
+}
+
+priv fn for_let_can_use_flat_locals(
+    ast: AstArena,
+    init: Option<StmtId>,
+    cond: Option<ExprId>,
+    update: Option<ExprId>,
+    body: StmtId,
+) -> bool {
+    if init is .Some(init_sid) {
+        if ast.stmts[init_sid.raw.to_u64()] is .VarDecl { decls, .. } {
+            for d in decls {
+                if ast.pats[d.pat.raw.to_u64()] is .Ident(nm) {
+                    if nm == "eval" || nm == "arguments" || nm == "this" || nm.starts_with("\0") {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            }
+        } else {
+            return false
+        }
+    } else {
+        return false
+    }
+    let work_stmts: Vec<StmtId> = [body]
+    if init is .Some(isid) { work_stmts.push(isid) }
+    let work_exprs: Vec<ExprId> = []
+    if cond is .Some(ce) { work_exprs.push(ce) }
+    if update is .Some(ue) { work_exprs.push(ue) }
+    stmts_and_exprs_allow_flat_locals(ast, mut work_stmts, mut work_exprs)
 }
 
 priv fn compile_stmts_to_chunk(
@@ -7288,16 +7525,22 @@ priv fn compile_fields_init_chunk(
             let resolved = resolve_prop_name(inner_scopes, f.name)?
             let fni = fcomp.chunk.add_name(resolved)
             match f.init {
-                .Some(ie) => compile_expr(mut fcomp, ie, ast, mut chunks, mut heap)?
+                .Some(ie) => {
+                    if ast.exprs[ie.raw.to_u64()] is .FnExpr { name: fn_nm, params, body, is_arrow, is_async, is_generator, is_method, source_text } && fn_nm.is_empty() {
+                        let cid = compile_stmts_to_chunk(f.name, "", is_arrow, is_async, is_generator, true, params, body, false, inner_scopes, ast, mut chunks, mut heap)?
+                        chunks[cid.to_u64()].is_method = is_method
+                        chunks[cid.to_u64()].source_text = source_text.clone()
+                        let _ = fcomp.chunk.emit(.MakeClosure(cid))
+                    } else if ast.exprs[ie.raw.to_u64()] is .ClassExpr { name: cls_nm, class_id: cid_c, super_expr, ctor_params, ctor_body, methods, fields: cf, static_blocks: csb, static_block_orders: csbo, decorators, source_text } && cls_nm.is_empty() {
+                        compile_class_common(mut fcomp, f.name, false, cid_c, super_expr, ctor_params, ctor_body, methods, cf, csb, csbo, decorators, source_text, ast, mut chunks, mut heap)?
+                    } else {
+                        compile_expr(mut fcomp, ie, ast, mut chunks, mut heap)?
+                    }
+                }
                 .None => { let _ = fcomp.chunk.emit(.Undefined) }
             }
-            if f.name.starts_with("#") {
-                let _ = fcomp.chunk.emit(.SetPropInit(fni))
-                let _ = fcomp.chunk.emit(.Pop)
-            } else {
-                let _ = fcomp.chunk.emit(.SetProp(fni))
-                let _ = fcomp.chunk.emit(.Pop)
-            }
+            let _ = fcomp.chunk.emit(.SetPropInit(fni))
+            let _ = fcomp.chunk.emit(.Pop)
         }
     }
     let _ = fcomp.chunk.emit(.Undefined)
@@ -7318,6 +7561,7 @@ priv fn compile_class_common(
     methods: Vec<ClassMethod>,
     fields: Vec<ClassField>,
     static_blocks: Vec<Vec<StmtId>>,
+    static_block_orders: Vec<u32>,
     decorators: Vec<ExprId>,
     source_text: str,
     ast: AstArena,
@@ -7339,7 +7583,6 @@ priv fn compile_class_common(
     }
     let has_inner_name = bind_inner_name && !name.is_empty()
     let has_decorators = !decorators.is_empty()
-    let needs_temp_env = has_computed_field || has_decorators || has_inner_name || has_inst_priv_method
     let priv_names: Vec<str> = []
     for f in fields {
         if f.name.starts_with("#") && !priv_names.contains(f.name) {
@@ -7351,6 +7594,8 @@ priv fn compile_class_common(
             priv_names.push(m.name.clone())
         }
     }
+    let has_any_priv = !priv_names.is_empty()
+    let needs_temp_env = has_computed_field || has_decorators || has_inner_name || has_inst_priv_method || has_any_priv
     let inner_scopes = comp.priv_scopes.clone()
     if !priv_names.is_empty() {
         inner_scopes.push(ClassPrivScope { class_id, names: move priv_names })
@@ -7442,6 +7687,11 @@ priv fn compile_class_common(
         let cls_bind_ni = comp.chunk.add_name(name)
         let _ = comp.chunk.emit(.DefineConst(cls_bind_ni))
     }
+    if has_any_priv {
+        let _ = comp.chunk.emit(.Dup)
+        let pcni = comp.chunk.add_name("\0priv_ctor:$class_id")
+        let _ = comp.chunk.emit(.DefineLet(pcni))
+    }
     if has_inst_priv_method {
         let _ = comp.chunk.emit(.Dup)
         let pni = comp.chunk.add_name("prototype")
@@ -7524,37 +7774,49 @@ priv fn compile_class_common(
         }
     }
 
-    if !static_fields.is_empty() {
-        let sinit_cid = compile_fields_init_chunk(
-            "<static-fields:$ctor_name>",
-            class_id,
-            static_fields,
-            false,
-            inner_scopes,
-            ast,
-            mut chunks,
-            mut heap,
-        )?
-        let _ = comp.chunk.emit(.RunStaticFields(sinit_cid))
-    }
-
-    for sb in static_blocks {
-        let sbcid = compile_stmts_to_chunk(
-            "<static-block:$ctor_name>",
-            "",
-            false,
-            false,
-            false,
-            true,
-            [],
-            sb,
-            false,
-            inner_scopes,
-            ast,
-            mut chunks,
-            mut heap,
-        )?
-        let _ = comp.chunk.emit(.RunStaticFields(sbcid))
+    let sf_i: u64 = 0
+    let sb_i: u64 = 0
+    while sf_i < static_fields.len() || sb_i < static_blocks.len() {
+        let take_field = if sf_i < static_fields.len() && sb_i < static_blocks.len() {
+            let f_ord = static_fields[sf_i].1.order
+            let b_ord = if sb_i < static_block_orders.len() { static_block_orders[sb_i] } else { 4294967295u32 }
+            f_ord <= b_ord
+        } else {
+            sf_i < static_fields.len()
+        }
+        if take_field {
+            let one_field: Vec<(u64, ClassField)> = [static_fields[sf_i].clone()]
+            let sinit_cid = compile_fields_init_chunk(
+                "<static-fields:$ctor_name>",
+                class_id,
+                one_field,
+                false,
+                inner_scopes,
+                ast,
+                mut chunks,
+                mut heap,
+            )?
+            let _ = comp.chunk.emit(.RunStaticFields(sinit_cid))
+            sf_i += 1
+        } else {
+            let sbcid = compile_stmts_to_chunk(
+                "<static-block:$ctor_name>",
+                "",
+                false,
+                false,
+                false,
+                true,
+                [],
+                static_blocks[sb_i],
+                false,
+                inner_scopes,
+                ast,
+                mut chunks,
+                mut heap,
+            )?
+            let _ = comp.chunk.emit(.RunStaticFields(sbcid))
+            sb_i += 1
+        }
     }
 
     if has_decorators {
@@ -7582,11 +7844,22 @@ priv fn compile_stmt_list(
     mut chunks: Vec<Chunk>,
     mut heap: Heap,
 ) -> () fails { Error } {
+    compile_stmt_list_with_flat(mut comp, stmts, comp.is_fast_frame, ast, mut chunks, mut heap)?
+}
+
+priv fn compile_stmt_list_with_flat(
+    mut comp: Compiler,
+    stmts: Vec<StmtId>,
+    use_flat_locals: bool,
+    ast: AstArena,
+    mut chunks: Vec<Chunk>,
+    mut heap: Heap,
+) -> () fails { Error } {
     let has_using = false
     let has_await_using = false
     let pushed_shadow = false
     // Pre-bind lexical declarations (let/const/using/await using/class) in TDZ before hoisting/execution.
-    if comp.is_fast_frame {
+    if use_flat_locals {
         let top_idx = comp.local_scopes.len() - 1
         for sid in stmts {
             if ast.stmts[sid.raw.to_u64()] is .VarDecl { kind, decls } {
@@ -7720,6 +7993,20 @@ priv fn compile_stmt_list(
             }
         }
         compile_stmt(mut comp, sid, ast, mut chunks, mut heap)?
+        if use_flat_locals && !comp.local_scopes.is_empty() {
+            if ast.stmts[sid.raw.to_u64()] is .VarDecl { kind, decls } {
+                if is_lex_var_kind(kind) {
+                    let top_i = comp.local_scopes.len() - 1
+                    for d in decls {
+                        if ast.pats[d.pat.raw.to_u64()] is .Ident(nm) {
+                            if comp.local_scopes[top_i].bindings.lookup(nm) is .Some(.Slot(slot, is_c, _)) {
+                                comp.local_scopes[top_i].bindings.insert(nm.clone(), .Slot(slot, is_c, true))
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     if has_using {
         let _ = comp.dispose_scope_stack.try_pop()
@@ -8040,7 +8327,7 @@ priv fn compile_stmt_labeled(
                         } else {
                             .None
                         }
-                        if inferred_fn_name is .Some(vname) && ast.exprs[eid.raw.to_u64()] is .FnExpr { name, params, body, is_arrow, is_async, is_generator, source_text } && name.is_empty() {
+                        if inferred_fn_name is .Some(vname) && ast.exprs[eid.raw.to_u64()] is .FnExpr { name, params, body, is_arrow, is_async, is_generator, is_method, source_text } && name.is_empty() {
                             let cid = compile_stmts_to_chunk(
                                 vname,
                                 "",
@@ -8056,9 +8343,10 @@ priv fn compile_stmt_labeled(
                                 mut chunks,
                                 mut heap,
                             )?
+                            chunks[cid.to_u64()].is_method = is_method
                             chunks[cid.to_u64()].source_text = source_text.clone()
                             let _ = comp.chunk.emit(.MakeClosure(cid))
-                        } else if inferred_fn_name is .Some(vname) && ast.exprs[eid.raw.to_u64()] is .ClassExpr { name, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, decorators, source_text } && name.is_empty() {
+                        } else if inferred_fn_name is .Some(vname) && ast.exprs[eid.raw.to_u64()] is .ClassExpr { name, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text } && name.is_empty() {
                             compile_class_common(
                                 mut comp,
                                 vname,
@@ -8070,6 +8358,7 @@ priv fn compile_stmt_labeled(
                                 methods,
                                 fields,
                                 static_blocks,
+                                static_block_orders,
                                 decorators,
                                 source_text,
                                 ast,
@@ -8121,7 +8410,7 @@ priv fn compile_stmt_labeled(
                 let _ = comp.chunk.emit(.DefineLet(ni))
             }
         }
-        .ClassDecl { name, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, decorators, source_text } => {
+        .ClassDecl { name, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text } => {
             compile_class_common(
                 mut comp,
                 name,
@@ -8133,6 +8422,7 @@ priv fn compile_stmt_labeled(
                 methods,
                 fields,
                 static_blocks,
+                static_block_orders,
                 decorators,
                 source_text,
                 ast,
@@ -8241,9 +8531,14 @@ priv fn compile_stmt_labeled(
         .Block(stmts) => {
             validate_scope_decls(ast, stmts, comp.chunk.is_strict, false, false, [], false)?
             if block_needs_env(ast, stmts) {
-                if comp.is_fast_frame {
+                let use_flat_block = comp.is_fast_frame
+                    || (comp.with_depth == 0
+                        && !comp.chunk.is_async
+                        && !comp.chunk.is_generator
+                        && block_can_use_flat_locals(ast, stmts))
+                if use_flat_block {
                     comp.local_scopes.push(LocalScope {})
-                    compile_stmt_list(mut comp, stmts, ast, mut chunks, mut heap)?
+                    compile_stmt_list_with_flat(mut comp, stmts, true, ast, mut chunks, mut heap)?
                     let _ = comp.local_scopes.try_pop()
                 } else {
                     let _ = comp.chunk.emit(.PushEnv)
@@ -9780,16 +10075,29 @@ priv fn compile_expr(
             }
         }
         .ObjectLit(entries) => {
+            let seen_proto_colon = false
+            for e in entries {
+                if e is .Prop { key, val } && key == "__proto__" {
+                    let is_method_fn = ast.exprs[val.raw.to_u64()] is .FnExpr { is_method: true, .. }
+                    if !is_method_fn {
+                        if seen_proto_colon {
+                            fail Error.Syntax("Duplicate __proto__ fields are not allowed in object literals")
+                        }
+                        seen_proto_colon = true
+                    }
+                }
+            }
             let _ = comp.chunk.emit(.NewObject)
             for e in entries {
                 match e {
                     .Prop { key, val } => {
-                        if key != "__proto__" && ast.exprs[val.raw.to_u64()] is .FnExpr { name: fn_nm, params, body, is_arrow, is_async, is_generator, source_text } && fn_nm.is_empty() {
+                        if key != "__proto__" && ast.exprs[val.raw.to_u64()] is .FnExpr { name: fn_nm, params, body, is_arrow, is_async, is_generator, is_method, source_text } && fn_nm.is_empty() {
                             let cid = compile_stmts_to_chunk(key, "", is_arrow, is_async, is_generator, comp.chunk.is_strict, params, body, false, comp.priv_scopes, ast, mut chunks, mut heap)?
+                            chunks[cid.to_u64()].is_method = is_method
                             chunks[cid.to_u64()].source_text = source_text.clone()
                             let _ = comp.chunk.emit(.MakeClosure(cid))
-                        } else if key != "__proto__" && ast.exprs[val.raw.to_u64()] is .ClassExpr { name: cls_nm, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, decorators, source_text } && cls_nm.is_empty() {
-                            compile_class_common(mut comp, key, false, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, decorators, source_text, ast, mut chunks, mut heap)?
+                        } else if key != "__proto__" && ast.exprs[val.raw.to_u64()] is .ClassExpr { name: cls_nm, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text } && cls_nm.is_empty() {
+                            compile_class_common(mut comp, key, false, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text, ast, mut chunks, mut heap)?
                         } else {
                             compile_expr(mut comp, val, ast, mut chunks, mut heap)?
                         }
@@ -9834,7 +10142,7 @@ priv fn compile_expr(
                 }
             }
         }
-        .FnExpr { name, params, body, is_arrow, is_async, is_generator, source_text } => {
+        .FnExpr { name, params, body, is_arrow, is_async, is_generator, is_method, source_text } => {
             let cid = compile_stmts_to_chunk(
                 name,
                 name,
@@ -9850,13 +10158,14 @@ priv fn compile_expr(
                 mut chunks,
                 mut heap,
             )?
+            chunks[cid.to_u64()].is_method = is_method
             chunks[cid.to_u64()].source_text = source_text.clone()
             if is_arrow && chunks[cid.to_u64()].uses_arguments {
                 comp.chunk.uses_arguments = true
             }
             let _ = comp.chunk.emit(.MakeClosure(cid))
         }
-        .ClassExpr { name, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, decorators, source_text } => {
+        .ClassExpr { name, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text } => {
             compile_class_common(
                 mut comp,
                 name,
@@ -9868,6 +10177,7 @@ priv fn compile_expr(
                 methods,
                 fields,
                 static_blocks,
+                static_block_orders,
                 decorators,
                 source_text,
                 ast,
@@ -10318,12 +10628,13 @@ priv fn compile_expr(
                         } else {
                             comp.chunk.emit(.JumpIfTrueKeep(0))
                         }
-                        if !paren_lhs && ast.exprs[value.raw.to_u64()] is .FnExpr { name: fn_nm, params, body, is_arrow, is_async, is_generator, source_text } && fn_nm.is_empty() {
+                        if !paren_lhs && ast.exprs[value.raw.to_u64()] is .FnExpr { name: fn_nm, params, body, is_arrow, is_async, is_generator, is_method, source_text } && fn_nm.is_empty() {
                             let cid = compile_stmts_to_chunk(name, "", is_arrow, is_async, is_generator, comp.chunk.is_strict, params, body, false, comp.priv_scopes, ast, mut chunks, mut heap)?
+                            chunks[cid.to_u64()].is_method = is_method
                             chunks[cid.to_u64()].source_text = source_text.clone()
                             let _ = comp.chunk.emit(.MakeClosure(cid))
-                        } else if !paren_lhs && ast.exprs[value.raw.to_u64()] is .ClassExpr { name: cls_nm, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, decorators, source_text } && cls_nm.is_empty() {
-                            compile_class_common(mut comp, name, false, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, decorators, source_text, ast, mut chunks, mut heap)?
+                        } else if !paren_lhs && ast.exprs[value.raw.to_u64()] is .ClassExpr { name: cls_nm, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text } && cls_nm.is_empty() {
+                            compile_class_common(mut comp, name, false, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text, ast, mut chunks, mut heap)?
                         } else {
                             compile_expr(mut comp, value, ast, mut chunks, mut heap)?
                         }
@@ -10341,12 +10652,13 @@ priv fn compile_expr(
                             let ni = comp.chunk.add_name(name)
                             let _ = comp.chunk.emit(.ResolveWithRef(ni))
                         }
-                        if !paren_lhs && ast.exprs[value.raw.to_u64()] is .FnExpr { name: fn_nm, params, body, is_arrow, is_async, is_generator, source_text } && fn_nm.is_empty() {
+                        if !paren_lhs && ast.exprs[value.raw.to_u64()] is .FnExpr { name: fn_nm, params, body, is_arrow, is_async, is_generator, is_method, source_text } && fn_nm.is_empty() {
                             let cid = compile_stmts_to_chunk(name, "", is_arrow, is_async, is_generator, comp.chunk.is_strict, params, body, false, comp.priv_scopes, ast, mut chunks, mut heap)?
+                            chunks[cid.to_u64()].is_method = is_method
                             chunks[cid.to_u64()].source_text = source_text.clone()
                             let _ = comp.chunk.emit(.MakeClosure(cid))
-                        } else if !paren_lhs && ast.exprs[value.raw.to_u64()] is .ClassExpr { name: cls_nm, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, decorators, source_text } && cls_nm.is_empty() {
-                            compile_class_common(mut comp, name, false, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, decorators, source_text, ast, mut chunks, mut heap)?
+                        } else if !paren_lhs && ast.exprs[value.raw.to_u64()] is .ClassExpr { name: cls_nm, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text } && cls_nm.is_empty() {
+                            compile_class_common(mut comp, name, false, class_id, super_expr, ctor_params, ctor_body, methods, fields, static_blocks, static_block_orders, decorators, source_text, ast, mut chunks, mut heap)?
                         } else {
                             compile_expr(mut comp, value, ast, mut chunks, mut heap)?
                         }
