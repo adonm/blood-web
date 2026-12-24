@@ -291,7 +291,8 @@ pub struct Vm {
     priv next_raf_id: u64 = 1
     priv dom_mutation_epoch: u64 = 0
     priv canvas_mutation_epoch: u64 = 0
-    priv now_ms: u64 = 0
+    pub now_ms: u64 = 0
+    pub load_dispatched: bool = false
     priv test_rendered_fired: bool = false
     priv dom_listeners: Vec<DomListener> = []
     priv async_frames: Vec<AsyncFrame> = []
@@ -751,7 +752,7 @@ priv fn init_dom_protos(
 
     let dom_ifaces: Vec<(str, u32, ObjId)> = [
         ("Element", NAT_DOM_ILLEGAL_CTOR, element_proto),
-        ("HTMLElement", NAT_DOM_ILLEGAL_CTOR, html_element_proto),
+        ("HTMLElement", NAT_HTML_ELEMENT_CTOR, html_element_proto),
         ("SVGElement", NAT_DOM_ILLEGAL_CTOR, svg_element_proto),
         ("MathMLElement", NAT_DOM_ILLEGAL_CTOR, mathml_element_proto),
         ("Document", NAT_DOCUMENT_CTOR, document_proto),
@@ -3236,6 +3237,14 @@ priv fn box_primitive_object_in_realm(mut vm: Vm, v: Value, realm_global: Option
     box_primitive_object(mut vm, v)
 }
 
+/// Return true if any active (non-cancelled) animation frame callback is queued on this VM.
+pub fn Vm.has_pending_raf(vm: Vm) -> bool {
+    for r in vm.raf_tasks {
+        if !r.cancelled { return true }
+    }
+    false
+}
+
 /// Return true if any active (non-cancelled) timer, interval, animation frame callback,
 /// or pending microtask is queued on this VM.
 pub fn Vm.has_pending_work(vm: Vm) -> bool {
@@ -4097,6 +4106,51 @@ priv fn construct_value_with_new_target(
         fail ExecError.JsThrow(err)
     }
     let nat = vm.heap.functions[idx].native_id
+    if nat == NAT_HTML_ELEMENT_CTOR {
+        if has_dom {
+            if vm.heap.get_own_prop(vm.global_obj, "\0ce_constructing_nid") is .Some(.Number(nf)) {
+                vm.heap.set_prop(vm.global_obj, "\0ce_constructing_nid", .Undefined)
+                let ce_nid = html.NodeId { raw: nf.to_u32() }
+                if new_target is .Function(nt_fid) {
+                    let nt_props = vm.heap.ensure_fn_props(nt_fid)
+                    if vm.heap.get_own_prop(nt_props, "prototype") is .Some(.Object(poid)) {
+                        vm.node_custom_protos.insert(ce_nid.raw, .Some(poid))
+                    }
+                }
+                return .DomNode(ce_nid)
+            }
+            if new_target is .Function(nt_fid) && !new_target.strict_eq(.Function(fid), vm.heap) {
+                if vm.heap.get_own_prop(vm.global_obj, "\0ce_registry") is .Some(.Object(reg_oid)) {
+                    let found_tag: Option<str> = .None
+                    for rk in vm.heap.object_keys(reg_oid) {
+                        if vm.heap.get_own_prop(reg_oid, rk) is .Some(.Function(rfid)) && rfid.raw == nt_fid.raw {
+                            found_tag = .Some(rk.clone())
+                            break
+                        }
+                    }
+                    if found_tag is .Some(ce_tag) {
+                        let ce_nid = dom.alloc(.Element(html.ElementData { tag: ce_tag, r#namespace: "http://www.w3.org/1999/xhtml" }))
+                        vm.node_owner_doc.insert(ce_nid.raw, vm.document_obj)
+                        let nt_props = vm.heap.ensure_fn_props(nt_fid)
+                        if vm.heap.get_own_prop(nt_props, "prototype") is .Some(.Object(poid)) {
+                            vm.node_custom_protos.insert(ce_nid.raw, .Some(poid))
+                        }
+                        let ep = match vm.node_extra_props.lookup(ce_nid.raw) {
+                            .Some(existing) => existing
+                            .None => {
+                                let fresh = vm.heap.alloc_object_with_proto(.None)
+                                vm.node_extra_props.insert(ce_nid.raw, fresh)
+                                fresh
+                            }
+                        }
+                        vm.heap.set_prop(ep, "\0ce_upgraded", .Bool(true))
+                        return .DomNode(ce_nid)
+                    }
+                }
+            }
+        }
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal constructor"))
+    }
     if nat == NAT_OBJECT_CTOR || nat == NAT_REALM_OBJECT_CTOR {
         let default_obj_proto = if nat == NAT_REALM_OBJECT_CTOR {
             realm_ctor_proto(vm, fid) ?? vm.object_proto
@@ -11982,20 +12036,44 @@ priv fn chars_to_str(chars: Vec<u32>, start: u64, end: u64) -> str {
     out
 }
 
-priv fn is_reflected_dom_attr(prop: str) -> bool {
-    prop == "lang"
-        || prop == "dir"
-        || prop == "title"
-        || prop == "href"
-        || prop == "src"
-        || prop == "alt"
-        || prop == "rel"
-        || prop == "type"
-        || prop == "name"
-        || prop == "value"
-        || prop == "placeholder"
-        || prop == "role"
-        || prop == "target"
+priv fn is_reflected_dom_attr_for_tag(prop: str, tag: str) -> bool {
+    if prop == "lang" || prop == "dir" || prop == "title" || prop == "role" {
+        return true
+    }
+    if prop == "target" {
+        return tag == "a" || tag == "area" || tag == "base" || tag == "form"
+    }
+    if prop == "href" {
+        return tag == "a" || tag == "area" || tag == "link" || tag == "base"
+    }
+    if prop == "src" {
+        return tag == "img" || tag == "script" || tag == "iframe" || tag == "audio" || tag == "video"
+            || tag == "source" || tag == "track" || tag == "embed" || tag == "input"
+    }
+    if prop == "alt" {
+        return tag == "img" || tag == "area" || tag == "input"
+    }
+    if prop == "rel" {
+        return tag == "a" || tag == "area" || tag == "link" || tag == "form"
+    }
+    if prop == "placeholder" {
+        return tag == "input" || tag == "textarea"
+    }
+    if prop == "type" {
+        return tag == "input" || tag == "button" || tag == "script" || tag == "style" || tag == "link"
+            || tag == "object" || tag == "embed" || tag == "source" || tag == "ol" || tag == "ul"
+            || tag == "li" || tag == "menu" || tag == "param" || tag == "a" || tag == "area"
+    }
+    if prop == "name" {
+        return tag == "input" || tag == "button" || tag == "select" || tag == "textarea" || tag == "form"
+            || tag == "fieldset" || tag == "iframe" || tag == "object" || tag == "output" || tag == "map"
+            || tag == "meta" || tag == "param" || tag == "slot" || tag == "a" || tag == "embed" || tag == "img"
+    }
+    if prop == "value" {
+        return tag == "input" || tag == "option" || tag == "button" || tag == "li"
+            || tag == "meter" || tag == "progress" || tag == "param" || tag == "data"
+    }
+    false
 }
 
 priv fn priv_class_id_str(prop: str) -> str {
@@ -12353,6 +12431,9 @@ priv fn get_member(
                             .None => .Null
                         }
                     }
+                    if prop == "fonts" {
+                        return vm.heap.get_own_prop(vm.global_obj, "\0doc_fonts") ?? .Undefined
+                    }
                     if prop == "documentElement" {
                         let kids = dom.children_ids(doc_nid)
                         for cid in kids {
@@ -12417,6 +12498,15 @@ priv fn get_member(
                 }
             }
             if !vm.heap.has_prop(id, prop) {
+                if has_dom && vm.heap.get_own_prop(id, "\0owner_iframe_raw").is_some() {
+                    if vm.heap.get_own_prop(id, "document") is .Some(.Object(if_doc_oid)) {
+                        if is_js_document_obj(vm, if_doc_oid) is .Some(if_doc_nid) {
+                            if dom_find_by_id_in(dom, if_doc_nid, prop) is .Some(found_nid) {
+                                return .DomNode(found_nid)
+                            }
+                        }
+                    }
+                }
                 let pcur: Option<ObjId> = .Some(id)
                 let psteps: u32 = 0
                 while pcur is .Some(pcid) && psteps < 64 {
@@ -12646,6 +12736,7 @@ priv fn get_member(
                 return .Null
             }
             if nt == 1 && (prop == "offsetHeight" || prop == "offsetWidth" || prop == "clientHeight" || prop == "clientWidth" || prop == "offsetTop" || prop == "offsetLeft" || prop == "scrollWidth" || prop == "scrollHeight" || prop == "clientLeft" || prop == "clientTop") {
+                css_sync_transitions_all(mut vm, dom)
                 return .Number(dom_compute_element_metric(vm, dom, nid, prop))
             }
             if dom_is_shadow_root(vm, nid) || dom.is_shadow_root(nid) {
@@ -12729,10 +12820,22 @@ priv fn get_member(
                 }
             }
             if nt == 1 {
+                let tag_lw = match dom.tag_of(nid) {
+                    .Some(t) => std.text.ascii_lower_str(t)
+                    .None => ""
+                }
+                if prop == "value" && tag_lw == "textarea" {
+                    let tv = dom_textarea_current_value(vm, dom, nid)
+                    return .Str(vm.heap.alloc_str(tv))
+                }
+                if prop == "value" && tag_lw == "select" {
+                    let sv = dom_select_selected_value(dom, nid)
+                    return .Str(vm.heap.alloc_str(sv))
+                }
                 if is_boolean_reflected_attr(prop) is .Some(battr) {
                     return .Bool(dom.get_element_attr(nid, battr).is_some())
                 }
-                if is_reflected_dom_attr(prop) {
+                if is_reflected_dom_attr_for_tag(prop, tag_lw) {
                     let val = dom.get_element_attr(nid, prop) ?? ""
                     return .Str(vm.heap.alloc_str(val))
                 }
@@ -13517,7 +13620,19 @@ priv fn set_member(
                 } else {
                     dom_attrs_remove_by_name(mut vm, mut dom, nid, battr, true)
                 }
-            } else if nt == 1 && is_reflected_dom_attr(prop) {
+            } else if nt == 1 && prop == "value" && dom.tag_of(nid) == .Some("textarea") {
+                let v = to_string_vm(mut vm, val, mut dom, has_dom)?
+                let ep = match vm.node_extra_props.lookup(nid.raw) {
+                    .Some(existing) => existing
+                    .None => {
+                        let fresh = vm.heap.alloc_object_with_proto(.None)
+                        vm.node_extra_props.insert(nid.raw, fresh)
+                        fresh
+                    }
+                }
+                vm.heap.set_prop(ep, "\0textarea_val", .Str(vm.heap.alloc_str(v)))
+                dom_attrs_set_simple(mut vm, mut dom, nid, "value", v)
+            } else if nt == 1 && is_reflected_dom_attr_for_tag(prop, std.text.ascii_lower_str(dom.tag_of(nid) ?? "")) {
                 let v = to_string_vm(mut vm, val, mut dom, has_dom)?
                 dom_attrs_set_simple(mut vm, mut dom, nid, prop, v)
             } else if (prop == "width" || prop == "height") && dom.tag_of(nid) == .Some("canvas") {
@@ -13556,6 +13671,9 @@ priv fn set_member(
                 dom_attrs_sync_one_raw(mut vm, nid, "style", fresh)
             }
             notify_mutation_full(mut vm, dom, "attributes", nid, [], [], .None, .None, .Some("style"), .None, old)
+            if prop == "display" || prop == "width" || prop == "height" {
+                iframe_maybe_schedule_resize(mut vm, dom, nid)
+            }
             true
         }
         .DomDataset(nid) => {
