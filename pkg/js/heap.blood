@@ -304,6 +304,7 @@ pub struct Array {
     pub extra_props: Option<ObjId> = .None
     pub custom_proto: Option<ObjId> = .None
     pub proto_proxy: Option<ProxyId> = .None
+    pub proto_val: Option<Value> = .None
     pub proto_is_null: bool = false
 }
 
@@ -317,6 +318,7 @@ pub struct Env {
     pub const_bindings: Set<str> = Set.new()
     pub sloppy_immut_bindings: Set<str> = Set.new()
     pub lexical_bindings: Set<str> = Set.new()
+    pub configurable_bindings: Set<str> = Set.new()
 }
 
 pub struct Function {
@@ -414,12 +416,18 @@ pub struct ValueMap {
     pub alive: bool = true
     pub entries: Vec<MapEntry> = []
     pub custom_proto: Option<ObjId> = .None
+    pub key_index: Map<u64, u32> = Map.new()
+    pub index_built: bool = false
+    pub has_collision: bool = false
 }
 
 pub struct ValueSet {
     pub alive: bool = true
     pub items: Vec<Value> = []
     pub custom_proto: Option<ObjId> = .None
+    pub key_index: Map<u64, u32> = Map.new()
+    pub index_built: bool = false
+    pub has_collision: bool = false
 }
 
 pub struct UrlParamPair {
@@ -695,24 +703,22 @@ pub fn Heap.object_shape(h: Heap, obj: ObjId) -> ShapeId {
 }
 
 pub fn Heap.alloc_str(mut h: Heap, s: str) -> StrId {
-    if h.str_index.lookup(s) is .Some(id) {
-        let idx = id.raw.to_u64()
-        if idx < h.strings.len() && h.strings[idx] == s {
-            return id
-        }
-    }
-    if h.str_index.len() != h.strings.len() {
-        for i in 0..h.strings.len() {
-            if h.strings[i] == s {
-                let id = StrId { raw: i.to_u32() }
-                h.str_index.insert(s.clone(), id)
+    let can_intern = s.len() <= 24
+    if can_intern {
+        if h.str_index.lookup(s) is .Some(id) {
+            let idx = id.raw.to_u64()
+            if idx < h.strings.len() && h.strings[idx] == s {
                 return id
             }
         }
     }
     let id = StrId { raw: h.strings.len().to_u32() }
-    h.strings.push(s.clone())
-    h.str_index.insert(s.clone(), id)
+    if can_intern && h.str_index.len() < 4096 {
+        h.strings.push(s.clone())
+        h.str_index.insert(s.clone(), id)
+    } else {
+        h.strings.push(s.clone())
+    }
     id
 }
 
@@ -1482,6 +1488,7 @@ pub fn Heap.alloc_array_with(mut h: Heap, move items: Vec<Value>) -> ArrId {
         h.arrays[i].extra_props = .None
         h.arrays[i].custom_proto = .None
         h.arrays[i].proto_proxy = .None
+        h.arrays[i].proto_val = .None
         h.arrays[i].proto_is_null = false
         return ArrId { raw }
     }
@@ -1672,6 +1679,7 @@ pub fn Heap.alloc_env(mut h: Heap, parent: Option<EnvId>) -> EnvId {
         h.envs[i].const_bindings.clear()
         h.envs[i].sloppy_immut_bindings.clear()
         h.envs[i].lexical_bindings.clear()
+        h.envs[i].configurable_bindings.clear()
         h.env_epoch = h.env_epoch.wrapping_add(1u32)
         return EnvId { raw }
     }
@@ -2037,6 +2045,10 @@ pub fn Heap.alloc_map(mut h: Heap) -> MapId {
         let i = raw.to_u64()
         h.maps[i].alive = true
         h.maps[i].entries = []
+        h.maps[i].custom_proto = .None
+        h.maps[i].key_index = Map.new()
+        h.maps[i].index_built = false
+        h.maps[i].has_collision = false
         return MapId { raw }
     }
     let id = MapId { raw: h.maps.len().to_u32() }
@@ -2049,11 +2061,323 @@ pub fn Heap.alloc_set(mut h: Heap) -> SetId {
         let i = raw.to_u64()
         h.sets[i].alive = true
         h.sets[i].items = []
+        h.sets[i].custom_proto = .None
+        h.sets[i].key_index = Map.new()
+        h.sets[i].index_built = false
+        h.sets[i].has_collision = false
         return SetId { raw }
     }
     let id = SetId { raw: h.sets.len().to_u32() }
     h.sets.push(ValueSet {})
     id
+}
+
+@overflow(wrap)
+priv fn fnv1a_bytes(s: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let n = s.len()
+    for i in 0..n {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn Heap.value_svz_hash(h: Heap, v: Value) -> u64 {
+    match v {
+        .Undefined => 0x0100000000000001u64
+        .Null => 0x0200000000000002u64
+        .Bool(b) => if b { 0x0300000000000001u64 } else { 0x0300000000000000u64 }
+        .Number(n) => {
+            let bits: u64 = if std.f64.is_nan(n) {
+                0x7FF8000000000000u64
+            } else if n == 0.0 {
+                0u64
+            } else {
+                std.f64.to_bits(n)
+            }
+            (bits ^ 0x0400000000000000u64) * 11400714819323198485u64
+        }
+        .Str(sid) => {
+            let idx = sid.raw.to_u64()
+            let s = if idx < h.strings.len() { h.strings[idx] } else { "" }
+            fnv1a_bytes(s) ^ 0x0500000000000000u64
+        }
+        .BigInt(bid) => {
+            let idx = bid.raw.to_u64()
+            let acc: u64 = 14695981039346656037u64 ^ 0x0600000000000000u64
+            if idx < h.bigints.len() && h.bigints[idx].alive {
+                if h.bigints[idx].neg { acc = (acc ^ 1u64) * 1099511628211u64 }
+                for limb in h.bigints[idx].limbs {
+                    acc = (acc ^ limb.to_u64()) * 1099511628211u64
+                }
+            }
+            acc
+        }
+        .Object(id) => (0x07u64 << 48u64) | id.raw.to_u64()
+        .Array(id) => (0x08u64 << 48u64) | id.raw.to_u64()
+        .Function(id) => (0x09u64 << 48u64) | id.raw.to_u64()
+        .DomNode(id) => (0x0Au64 << 48u64) | id.raw.to_u64()
+        .DomClassList(id) => (0x0Bu64 << 48u64) | id.raw.to_u64()
+        .DomStyle(id) => (0x0Cu64 << 48u64) | id.raw.to_u64()
+        .DomDataset(id) => (0x0Du64 << 48u64) | id.raw.to_u64()
+        .Promise(id) => (0x0Eu64 << 48u64) | id.raw.to_u64()
+        .RegExp(id) => (0x0Fu64 << 48u64) | id.raw.to_u64()
+        .Map(id) => (0x10u64 << 48u64) | id.raw.to_u64()
+        .Set(id) => (0x11u64 << 48u64) | id.raw.to_u64()
+        .Symbol(id) => (0x12u64 << 48u64) | id.raw.to_u64()
+        .ArrayBuffer(id) => (0x13u64 << 48u64) | id.raw.to_u64()
+        .Uint8Array(id) => (0x14u64 << 48u64) | id.raw.to_u64()
+        .WeakMap(id) => (0x15u64 << 48u64) | id.raw.to_u64()
+        .WeakSet(id) => (0x16u64 << 48u64) | id.raw.to_u64()
+        .Generator(id) => (0x17u64 << 48u64) | id.raw.to_u64()
+        .Proxy(id) => (0x18u64 << 48u64) | id.raw.to_u64()
+        .Uninitialized => 0x1900000000000000u64
+    }
+}
+
+priv fn Heap.ensure_map_index(mut h: Heap, midx: u64) {
+    if h.maps[midx].index_built { return }
+    let n = h.maps[midx].entries.len()
+    if n < 16 { return }
+    let idx_map: Map<u64, u32> = Map.with_capacity(n * 2)
+    let coll = false
+    for i in 0..n {
+        let kh = h.value_svz_hash(h.maps[midx].entries[i].key)
+        if idx_map.contains(kh) {
+            coll = true
+        } else {
+            idx_map.insert(kh, i.to_u32())
+        }
+    }
+    h.maps[midx].key_index = move idx_map
+    h.maps[midx].index_built = true
+    h.maps[midx].has_collision = coll
+}
+
+priv fn Heap.map_find_index(mut h: Heap, midx: u64, key: Value) -> Option<u64> {
+    let n = h.maps[midx].entries.len()
+    if n == 0 { return .None }
+    if !h.maps[midx].index_built && n >= 16 {
+        h.ensure_map_index(midx)
+    }
+    if h.maps[midx].index_built {
+        let kh = h.value_svz_hash(key)
+        if h.maps[midx].key_index.lookup(kh) is .Some(pos_u32) {
+            let pos = pos_u32.to_u64()
+            if pos < n && h.maps[midx].entries[pos].key.same_value_zero(key, h) {
+                return .Some(pos)
+            }
+        } else if !h.maps[midx].has_collision {
+            return .None
+        }
+        if !h.maps[midx].has_collision {
+            return .None
+        }
+    }
+    for i in 0..n {
+        if h.maps[midx].entries[i].key.same_value_zero(key, h) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Heap.map_get(mut h: Heap, mid: MapId, key: Value) -> Value {
+    let midx = mid.raw.to_u64()
+    if midx >= h.maps.len() || !h.maps[midx].alive { return .Undefined }
+    match h.map_find_index(midx, key) {
+        .Some(pos) => h.maps[midx].entries[pos].value
+        .None => .Undefined
+    }
+}
+
+pub fn Heap.map_has(mut h: Heap, mid: MapId, key: Value) -> bool {
+    let midx = mid.raw.to_u64()
+    if midx >= h.maps.len() || !h.maps[midx].alive { return false }
+    h.map_find_index(midx, key).is_some()
+}
+
+pub fn Heap.map_set(mut h: Heap, mid: MapId, raw_key: Value, val: Value) {
+    let midx = mid.raw.to_u64()
+    if midx >= h.maps.len() || !h.maps[midx].alive { return }
+    let key = match raw_key {
+        .Number(n) if n == 0.0 => Value.Number(0.0)
+        _ => raw_key
+    }
+    if h.map_find_index(midx, key) is .Some(pos) {
+        h.maps[midx].entries[pos].value = val
+        return
+    }
+    let pos = h.maps[midx].entries.len()
+    h.maps[midx].entries.push(MapEntry { key, value: val })
+    if h.maps[midx].index_built {
+        let kh = h.value_svz_hash(key)
+        if h.maps[midx].key_index.contains(kh) {
+            h.maps[midx].has_collision = true
+        } else {
+            h.maps[midx].key_index.insert(kh, pos.to_u32())
+        }
+    } else if pos + 1 >= 16 {
+        h.ensure_map_index(midx)
+    }
+}
+
+pub fn Heap.map_delete(mut h: Heap, mid: MapId, key: Value) -> bool {
+    let midx = mid.raw.to_u64()
+    if midx >= h.maps.len() || !h.maps[midx].alive { return false }
+    let .Some(pos) = h.map_find_index(midx, key) else { return false }
+    let n = h.maps[midx].entries.len()
+    if pos + 1 == n {
+        let _ = h.maps[midx].entries.try_pop()
+        if h.maps[midx].index_built {
+            if h.maps[midx].has_collision {
+                h.maps[midx].key_index.clear()
+                h.maps[midx].index_built = false
+                h.maps[midx].has_collision = false
+            } else {
+                let kh = h.value_svz_hash(key)
+                let _ = h.maps[midx].key_index.remove(kh)
+            }
+        }
+        return true
+    }
+    let next: Vec<MapEntry> = Vec.with_capacity(n - 1)
+    for i in 0..n {
+        if i != pos { next.push(h.maps[midx].entries[i]) }
+    }
+    h.maps[midx].entries = move next
+    if h.maps[midx].index_built {
+        h.maps[midx].key_index.clear()
+        h.maps[midx].index_built = false
+        h.maps[midx].has_collision = false
+    }
+    true
+}
+
+pub fn Heap.map_clear(mut h: Heap, mid: MapId) {
+    let midx = mid.raw.to_u64()
+    if midx >= h.maps.len() || !h.maps[midx].alive { return }
+    h.maps[midx].entries.clear()
+    h.maps[midx].key_index.clear()
+    h.maps[midx].index_built = false
+    h.maps[midx].has_collision = false
+}
+
+priv fn Heap.ensure_set_index(mut h: Heap, sidx: u64) {
+    if h.sets[sidx].index_built { return }
+    let n = h.sets[sidx].items.len()
+    if n < 16 { return }
+    let idx_map: Map<u64, u32> = Map.with_capacity(n * 2)
+    let coll = false
+    for i in 0..n {
+        let kh = h.value_svz_hash(h.sets[sidx].items[i])
+        if idx_map.contains(kh) {
+            coll = true
+        } else {
+            idx_map.insert(kh, i.to_u32())
+        }
+    }
+    h.sets[sidx].key_index = move idx_map
+    h.sets[sidx].index_built = true
+    h.sets[sidx].has_collision = coll
+}
+
+priv fn Heap.set_find_index(mut h: Heap, sidx: u64, item: Value) -> Option<u64> {
+    let n = h.sets[sidx].items.len()
+    if n == 0 { return .None }
+    if !h.sets[sidx].index_built && n >= 16 {
+        h.ensure_set_index(sidx)
+    }
+    if h.sets[sidx].index_built {
+        let kh = h.value_svz_hash(item)
+        if h.sets[sidx].key_index.lookup(kh) is .Some(pos_u32) {
+            let pos = pos_u32.to_u64()
+            if pos < n && h.sets[sidx].items[pos].same_value_zero(item, h) {
+                return .Some(pos)
+            }
+        } else if !h.sets[sidx].has_collision {
+            return .None
+        }
+        if !h.sets[sidx].has_collision {
+            return .None
+        }
+    }
+    for i in 0..n {
+        if h.sets[sidx].items[i].same_value_zero(item, h) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Heap.set_has(mut h: Heap, sid: SetId, item: Value) -> bool {
+    let sidx = sid.raw.to_u64()
+    if sidx >= h.sets.len() || !h.sets[sidx].alive { return false }
+    h.set_find_index(sidx, item).is_some()
+}
+
+pub fn Heap.set_add(mut h: Heap, sid: SetId, raw_item: Value) {
+    let sidx = sid.raw.to_u64()
+    if sidx >= h.sets.len() || !h.sets[sidx].alive { return }
+    let item = match raw_item {
+        .Number(n) if n == 0.0 => Value.Number(0.0)
+        _ => raw_item
+    }
+    if h.set_find_index(sidx, item).is_some() { return }
+    let pos = h.sets[sidx].items.len()
+    h.sets[sidx].items.push(item)
+    if h.sets[sidx].index_built {
+        let kh = h.value_svz_hash(item)
+        if h.sets[sidx].key_index.contains(kh) {
+            h.sets[sidx].has_collision = true
+        } else {
+            h.sets[sidx].key_index.insert(kh, pos.to_u32())
+        }
+    } else if pos + 1 >= 16 {
+        h.ensure_set_index(sidx)
+    }
+}
+
+pub fn Heap.set_delete(mut h: Heap, sid: SetId, item: Value) -> bool {
+    let sidx = sid.raw.to_u64()
+    if sidx >= h.sets.len() || !h.sets[sidx].alive { return false }
+    let .Some(pos) = h.set_find_index(sidx, item) else { return false }
+    let n = h.sets[sidx].items.len()
+    if pos + 1 == n {
+        let _ = h.sets[sidx].items.try_pop()
+        if h.sets[sidx].index_built {
+            if h.sets[sidx].has_collision {
+                h.sets[sidx].key_index.clear()
+                h.sets[sidx].index_built = false
+                h.sets[sidx].has_collision = false
+            } else {
+                let kh = h.value_svz_hash(item)
+                let _ = h.sets[sidx].key_index.remove(kh)
+            }
+        }
+        return true
+    }
+    let next: Vec<Value> = Vec.with_capacity(n - 1)
+    for i in 0..n {
+        if i != pos { next.push(h.sets[sidx].items[i]) }
+    }
+    h.sets[sidx].items = move next
+    if h.sets[sidx].index_built {
+        h.sets[sidx].key_index.clear()
+        h.sets[sidx].index_built = false
+        h.sets[sidx].has_collision = false
+    }
+    true
+}
+
+pub fn Heap.set_clear(mut h: Heap, sid: SetId) {
+    let sidx = sid.raw.to_u64()
+    if sidx >= h.sets.len() || !h.sets[sidx].alive { return }
+    h.sets[sidx].items.clear()
+    h.sets[sidx].key_index.clear()
+    h.sets[sidx].index_built = false
+    h.sets[sidx].has_collision = false
 }
 
 pub fn Heap.alloc_url_params(
@@ -2428,6 +2752,9 @@ pub fn Heap.collect_garbage_with_envs(
                         if h.arrays[idx].proto_proxy is .Some(pp) {
                             val_work.push(.Proxy(pp))
                         }
+                        if h.arrays[idx].proto_val is .Some(pv) {
+                            val_work.push(pv)
+                        }
                         for item in h.arrays[idx].items {
                             val_work.push(item)
                         }
@@ -2703,6 +3030,7 @@ pub fn Heap.collect_garbage_with_envs(
                 h.envs[i].const_bindings.clear()
                 h.envs[i].sloppy_immut_bindings.clear()
                 h.envs[i].lexical_bindings.clear()
+                h.envs[i].configurable_bindings.clear()
                 h.free_envs.push(i.to_u32())
                 reclaimed_envs += 1
             }
@@ -2794,6 +3122,9 @@ pub fn Heap.collect_garbage_with_envs(
             } else {
                 h.maps[i].alive = false
                 h.maps[i].entries = []
+                h.maps[i].key_index = Map.new()
+                h.maps[i].index_built = false
+                h.maps[i].has_collision = false
                 h.free_maps.push(i.to_u32())
                 reclaimed_maps += 1
             }
@@ -2812,6 +3143,9 @@ pub fn Heap.collect_garbage_with_envs(
             } else {
                 h.sets[i].alive = false
                 h.sets[i].items = []
+                h.sets[i].key_index = Map.new()
+                h.sets[i].index_built = false
+                h.sets[i].has_collision = false
                 h.free_sets.push(i.to_u32())
                 reclaimed_sets += 1
             }
