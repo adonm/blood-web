@@ -1737,7 +1737,14 @@ priv fn drain_microtasks_fetch(
                 match move res {
                     .Ok(_) => {}
                     .Err(.VmError(e)) => fail e
-                    .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
+                    .Err(.JsThrow(thrown)) => {
+                        let target_g: ObjId = if cb is .Function(cfid) {
+                            fn_realm_global(vm, cfid) ?? vm.global_obj
+                        } else {
+                            vm.global_obj
+                        }
+                        report_uncaught_error_in_realm(mut vm, target_g, thrown, mut dom, has_dom)
+                    }
                 }
             }
             .PromiseReactionJob { handler, is_reject, settled_val, child } => {
@@ -1840,19 +1847,97 @@ priv fn prune_cancelled_raf(mut vm: Vm) {
     }
 }
 
+priv fn run_timer_task_fetch(
+    mut vm: Vm,
+    cb: Value,
+    code_opt: Option<str>,
+    task_args: Vec<Value>,
+    nesting_level: u32,
+    owner_iframe_raw: Option<u32>,
+    owner_global: Option<ObjId>,
+    mut dom: html.Arena,
+    has_dom: bool,
+) -> Result<(), Error> needs { Fetch } {
+    if has_dom && owner_iframe_raw is .Some(if_raw) {
+        let if_nid = html.NodeId { raw: if_raw }
+        let root = dom_get_root_node(vm, dom, if_nid, true)
+        if !dom_is_document_node(vm, dom, root) {
+            return .Ok(())
+        }
+    }
+    let prev_nest = vm.timer_nesting_level
+    vm.timer_nesting_level = nesting_level
+    let res: Result<Value, ExecError> = if code_opt is .Some(src) {
+        let eval_cur_env = match owner_global {
+            .Some(goid) => vm.realm_envs.lookup(goid.raw) ?? vm.global_env
+            .None => vm.global_lex_env
+        }
+        let eval_fn_env = match owner_global {
+            .Some(goid) => vm.realm_envs.lookup(goid.raw) ?? vm.global_env
+            .None => vm.global_env
+        }
+        let sid = vm.heap.alloc_str(src)
+        try js_eval_in_env(mut vm, .Str(sid), eval_cur_env, eval_fn_env, false, [], mut dom, has_dom)
+    } else {
+        let this_v: Value = match owner_global {
+            .Some(goid) => .Object(goid)
+            .None => .Object(vm.global_obj)
+        }
+        try invoke_value(mut vm, cb, this_v, task_args, mut dom, has_dom)
+    }
+    vm.timer_nesting_level = prev_nest
+    match move res {
+        .Ok(_) => .Ok(())
+        .Err(.VmError(e)) => .Err(e)
+        .Err(.JsThrow(thrown)) => {
+            let target_g: ObjId = if cb is .Function(cfid) {
+                fn_realm_global(vm, cfid) ?? (owner_global ?? vm.global_obj)
+            } else {
+                owner_global ?? vm.global_obj
+            }
+            report_uncaught_error_in_realm(mut vm, target_g, thrown, mut dom, has_dom)
+            .Ok(())
+        }
+    }
+}
+
 priv fn drain_event_loop(mut vm: Vm, mut dom: html.Arena, has_dom: bool) -> () needs { Fetch } fails { Error } {
     drain_microtasks_fetch(mut vm, mut dom, has_dom)?
     loop {
-        let best_idx: Option<u64> = .None
+        // 1. Find earliest pending one-shot setTimeout
+        let best_to: Option<u64> = .None
         for i in 0..vm.timers.len() {
             if vm.timers[i].cancelled || vm.timers[i].interval_ms.is_some() { continue }
-            match best_idx {
-                .None => best_idx = .Some(i)
+            match best_to {
+                .None => best_to = .Some(i)
                 .Some(bi) => {
-                    if vm.timers[i].delay_ms < vm.timers[bi].delay_ms
-                        || (vm.timers[i].delay_ms == vm.timers[bi].delay_ms && vm.timers[i].order < vm.timers[bi].order)
+                    if vm.timers[i].fire_at_ms < vm.timers[bi].fire_at_ms
+                        || (vm.timers[i].fire_at_ms == vm.timers[bi].fire_at_ms && vm.timers[i].order < vm.timers[bi].order)
                     {
-                        best_idx = .Some(i)
+                        best_to = .Some(i)
+                    }
+                }
+            }
+        }
+        // 2. If there is a pending setTimeout, also check if any active setInterval is due before it!
+        let best_idx: Option<u64> = best_to
+        if best_to is .Some(bto) {
+            let to_fire = vm.timers[bto].fire_at_ms
+            let to_ord = vm.timers[bto].order
+            for i in 0..vm.timers.len() {
+                if vm.timers[i].cancelled || vm.timers[i].interval_ms.is_none() || vm.timers[i].fire_count >= 64 { continue }
+                let iv_fire = vm.timers[i].fire_at_ms
+                let iv_ord = vm.timers[i].order
+                if iv_fire < to_fire || (iv_fire == to_fire && iv_ord < to_ord) {
+                    match best_idx {
+                        .None => best_idx = .Some(i)
+                        .Some(bi) => {
+                            if iv_fire < vm.timers[bi].fire_at_ms
+                                || (iv_fire == vm.timers[bi].fire_at_ms && iv_ord < vm.timers[bi].order)
+                            {
+                                best_idx = .Some(i)
+                            }
+                        }
                     }
                 }
             }
@@ -1899,13 +1984,30 @@ priv fn drain_event_loop(mut vm: Vm, mut dom: html.Arena, has_dom: bool) -> () n
         if vm.instructions > vm.max_instructions {
             fail Error.FuelExhausted
         }
-        let .Some(task) = vm.timers.try_remove(idx) else { break }
-        let res = try invoke_value(mut vm, task.callback, .Undefined, [], mut dom, has_dom)
-        match move res {
-            .Ok(_) => {}
-            .Err(.VmError(e)) => fail e
-            .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
+        let fire_t = vm.timers[idx].fire_at_ms
+        if fire_t > vm.now_ms { vm.now_ms = fire_t }
+        let cb = vm.timers[idx].callback
+        let code_opt = vm.timers[idx].code.clone()
+        let task_args = vm.timers[idx].args.clone()
+        let nest = vm.timers[idx].nesting_level
+        let owner_if = vm.timers[idx].owner_iframe_raw
+        let owner_g = vm.timers[idx].owner_global
+        match vm.timers[idx].interval_ms {
+            .Some(iv) => {
+                vm.timers[idx].fire_count += 1
+                let next_nest = nest + 1
+                let step = if next_nest > 5 && iv < 4 { 4u64 } else { iv }
+                vm.timers[idx].nesting_level = next_nest
+                vm.timers[idx].fire_at_ms = vm.now_ms + step
+                let next_ord = vm.timer_seq
+                vm.timer_seq += 1
+                vm.timers[idx].order = next_ord
+            }
+            .None => {
+                let _ = vm.timers.try_remove(idx)
+            }
         }
+        run_timer_task_fetch(mut vm, cb, code_opt, task_args, nest, owner_if, owner_g, mut dom, has_dom)?
         drain_microtasks_fetch(mut vm, mut dom, has_dom)?
     }
 }
@@ -1956,10 +2058,16 @@ priv fn tick_event_loop_fetch(
             break
         }
         let cb = vm.timers[idx].callback
+        let code_opt = vm.timers[idx].code.clone()
+        let task_args = vm.timers[idx].args.clone()
+        let nest = vm.timers[idx].nesting_level
+        let owner_if = vm.timers[idx].owner_iframe_raw
+        let owner_g = vm.timers[idx].owner_global
         match vm.timers[idx].interval_ms {
             .Some(iv) => {
                 let step = std.num.max(iv, 1u64)
                 vm.timers[idx].fire_at_ms = now_ms + step
+                vm.timers[idx].nesting_level = nest + 1
                 let next_ord = vm.timer_seq
                 vm.timer_seq += 1
                 vm.timers[idx].order = next_ord
@@ -1969,14 +2077,10 @@ priv fn tick_event_loop_fetch(
             }
         }
         fired_timers += 1
-        let res = try invoke_value(mut vm, cb, .Undefined, [], mut dom, true)
-        match move res {
-            .Ok(_) => {}
-            .Err(.VmError(e)) => {
-                errors.push(e.message())
-                if e == .FuelExhausted { break }
-            }
-            .Err(.JsThrow(thrown)) => errors.push(format_uncaught(vm.heap, thrown))
+        let res = run_timer_task_fetch(mut vm, cb, code_opt, task_args, nest, owner_if, owner_g, mut dom, true)
+        if res is .Err(e) {
+            errors.push(e.message())
+            if e == .FuelExhausted { break }
         }
         let mt = try drain_microtasks_fetch(mut vm, mut dom, true)
         if mt is .Err(e) {
@@ -4774,26 +4878,43 @@ priv fn report_uncaught_event_error(
     mut dom: html.Arena,
     has_dom: bool,
 ) needs { Fetch } {
-    if (vm.heap.get_own_prop(vm.global_obj, "\0reporting_error") ?? .Bool(false)).is_truthy(vm.heap) {
+    report_uncaught_error_in_realm(mut vm, vm.global_obj, thrown, mut dom, has_dom)
+}
+
+priv fn report_uncaught_error_in_realm(
+    mut vm: Vm,
+    target_global: ObjId,
+    thrown: Value,
+    mut dom: html.Arena,
+    has_dom: bool,
+) needs { Fetch } {
+    if (vm.heap.get_own_prop(target_global, "\0reporting_error") ?? .Bool(false)).is_truthy(vm.heap) {
         return
     }
-    vm.heap.set_prop(vm.global_obj, "\0reporting_error", .Bool(true))
+    vm.heap.set_prop(target_global, "\0reporting_error", .Bool(true))
     let msg_str = format_uncaught(vm.heap, thrown)
     let msg_sid = vm.heap.alloc_str(msg_str)
     let empty_sid = vm.heap.alloc_str("")
     let ev_oid = make_event_object(mut vm, "error", false, true, false, false, .Undefined, true)
+    if vm.heap.get_own_prop(vm.global_obj, "\0error_event_proto") is .Some(.Object(eep)) {
+        vm.heap.set_proto(ev_oid, .Some(eep))
+    }
     vm.heap.set_prop(ev_oid, "error", thrown)
     vm.heap.set_prop(ev_oid, "message", .Str(msg_sid))
     vm.heap.set_prop(ev_oid, "filename", .Str(empty_sid))
     vm.heap.set_prop(ev_oid, "lineno", .Number(0.0))
     vm.heap.set_prop(ev_oid, "colno", .Number(0.0))
 
-    let onerr_v = vm.heap.env_get(vm.global_env, "onerror") ?? (vm.heap.get_own_prop(vm.global_obj, "onerror") ?? .Null)
+    let onerr_v = if target_global == vm.global_obj {
+        vm.heap.env_get(vm.global_env, "onerror") ?? (vm.heap.get_own_prop(vm.global_obj, "onerror") ?? .Null)
+    } else {
+        vm.heap.get_own_prop(target_global, "onerror") ?? .Null
+    }
     if onerr_v is .Function(_) || is_callable_proxy(vm, onerr_v) {
         let onerr_res = try invoke_value(
             mut vm,
             onerr_v,
-            .Object(vm.global_obj),
+            .Object(target_global),
             [.Str(msg_sid), .Str(empty_sid), .Number(0.0), .Number(0.0), thrown],
             mut dom,
             has_dom,
@@ -4804,14 +4925,14 @@ priv fn report_uncaught_event_error(
     }
 
     let dispatched = try {
-        let _ = obj_dispatch_event(mut vm, vm.global_obj, [.Object(ev_oid)], mut dom, has_dom)?
+        let _ = obj_dispatch_event(mut vm, target_global, [.Object(ev_oid)], mut dom, has_dom)?
         true
     } catch {
         ExecError.JsThrow(_) => false
         ExecError.VmError(_) => false
     }
     let _ = dispatched
-    vm.heap.set_prop(vm.global_obj, "\0reporting_error", .Bool(false))
+    vm.heap.set_prop(target_global, "\0reporting_error", .Bool(false))
 }
 
 priv fn invoke_event_listener(
@@ -5273,6 +5394,8 @@ priv fn dom_dispatch_event(
     let ev_oid = validate_dispatch_event_arg(mut vm, args)?
     let ev_type = vm.heap.get_prop(ev_oid, "type").to_display(vm.heap)
     if has_dom && ev_type == "load" && target.index() < dom.nodes.len() && dom.tag_of(target) == .Some("iframe") {
+        let ep_if = ce_ensure_extra_props(mut vm, target)
+        vm.heap.set_prop(ep_if, "\0iframe_load_fired", .Bool(true))
         iframe_execute_pending_scripts(mut vm, mut dom, target, has_dom)
     }
     let is_real_event = (vm.heap.get_own_prop(ev_oid, "\0is_event") ?? .Bool(false)).is_truthy(vm.heap)
@@ -7508,13 +7631,18 @@ priv fn dom_get_or_create_iframe_ctx(
         "StaticRange", "Event", "CustomEvent", "EventTarget", "AbortController", "TreeWalker",
         "NodeIterator", "NodeFilter", "URL", "URLSearchParams", "DOMParser", "console",
         "addEventListener", "removeEventListener", "dispatchEvent", "postMessage",
-        "setTimeout", "clearTimeout", "queueMicrotask", "getComputedStyle",
+        "setTimeout", "clearTimeout", "setInterval", "clearInterval", "queueMicrotask",
+        "getComputedStyle", "structuredClone", "ErrorEvent", "Blob", "File", "URLPattern",
+        "Request", "Response", "Headers", "ReadableStream", "WritableStream", "TransformStream",
+        "CountQueuingStrategy", "ByteLengthQueuingStrategy",
+        "crypto", "Crypto", "SubtleCrypto", "CryptoKey",
     ] {
         if vm.heap.env_get(vm.global_env, gname) is .Some(v) {
             vm.heap.set_prop(win_oid, gname, v)
             vm.heap.env_define(renv, gname, v)
         }
     }
+    install_web_streams_in_realm(mut vm, win_oid, renv, mut dom, true)
     if vm.heap.env_get(vm.global_env, "AbortSignal") is .Some(.Function(as_fn)) {
         // Create an iframe-scoped AbortSignal function wrapper that records `\0owner_iframe` for timeout detach checks
         let as_copy = vm.heap.alloc_native_fn_meta(NAT_DOM_ILLEGAL_CTOR, "AbortSignal", 0, true)
@@ -13734,6 +13862,13 @@ priv fn install_web_api_extensions(mut heap: Heap, sym_tag: SymId) {
     heap_define_accessor(mut heap, css_rule_style_proto, "cssText", true, .Function(cs), true)
     heap.set_prop(global_obj, "\0css_rule_style_proto", .Object(css_rule_style_proto))
     heap.set_prop(global_obj, "\0css_reg_props", .Object(heap.alloc_object()))
+    init_s12_web_apis(mut heap, global_env, global_obj, sym_tag)
+    init_web_crypto_apis(mut heap, global_env, global_obj, sym_tag)
+    if lookup_global_ctor_proto(mut heap, global_env, "Request") is .Some((_, _, req_proto)) {
+        if lookup_global_ctor_proto(mut heap, global_env, "Response") is .Some((_, _, res_proto)) {
+            init_fetch_v2_apis(mut heap, global_env, req_proto, res_proto)
+        }
+    }
 }
 
 // --- URL Helpers & Live Setters ---
@@ -14287,6 +14422,36 @@ priv fn headers_guard_kind(heap: Heap, receiver: Value) -> str {
     "none"
 }
 
+priv fn is_no_cors_safelisted_request_header(name_lower: str, value: str) -> bool {
+    if name_lower == "accept" || name_lower == "accept-language" || name_lower == "content-language" {
+        return true
+    }
+    if name_lower == "content-type" {
+        let low = std.text.ascii_lower_str(value.trim())
+        let essence = match (try low.find(";")).ok() {
+            .Some(pos) => { let v: view str = low[0..pos]; v.to_owned().trim() }
+            .None => low
+        }
+        return essence == "application/x-www-form-urlencoded" || essence == "multipart/form-data" || essence == "text/plain"
+    }
+    false
+}
+
+priv fn filter_no_cors_request_headers(mut heap: Heap, hdr_oid: ObjId) {
+    let oidx = hdr_oid.raw.to_u64()
+    if oidx >= heap.objects.len() || !heap.objects[oidx].alive { return }
+    let .Some(hid) = heap.objects[oidx].headers_id else { return }
+    let hidx = hid.raw.to_u64()
+    if hidx >= heap.headers_list.len() || !heap.headers_list[hidx].alive { return }
+    let kept: Vec<HeaderEntry> = []
+    for e in heap.headers_list[hidx].entries {
+        if is_no_cors_safelisted_request_header(e.name, e.value) {
+            kept.push(HeaderEntry { name: e.name.clone(), value: e.value.clone() })
+        }
+    }
+    heap.headers_list[hidx].entries = move kept
+}
+
 priv fn headers_append_validated(mut vm: Vm, hid: HeadersId, name: str, value: str, guard_kind: str) -> () fails { ExecError } {
     let norm_val = normalize_http_header_value(value)
     if !is_valid_http_header_name(name) {
@@ -14295,8 +14460,12 @@ priv fn headers_append_validated(mut vm: Vm, hid: HeadersId, name: str, value: s
     if !is_valid_http_header_value(norm_val) {
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Invalid header value"))
     }
+    if guard_kind == "immutable" {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Headers are immutable"))
+    }
     let norm_name = std.text.ascii_lower_str(name)
     if guard_kind == "request" && is_forbidden_request_header(norm_name, norm_val) { return }
+    if guard_kind == "request-no-cors" && !is_no_cors_safelisted_request_header(norm_name, norm_val) { return }
     if guard_kind == "response" && is_forbidden_response_header(norm_name) { return }
     let idx = hid.raw.to_u64()
     if idx < vm.heap.headers_list.len() && vm.heap.headers_list[idx].alive {
@@ -14312,8 +14481,12 @@ priv fn headers_set_validated(mut vm: Vm, hid: HeadersId, name: str, value: str,
     if !is_valid_http_header_value(norm_val) {
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Invalid header value"))
     }
+    if guard_kind == "immutable" {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Headers are immutable"))
+    }
     let norm_name = std.text.ascii_lower_str(name)
     if guard_kind == "request" && is_forbidden_request_header(norm_name, norm_val) { return }
+    if guard_kind == "request-no-cors" && !is_no_cors_safelisted_request_header(norm_name, norm_val) { return }
     if guard_kind == "response" && is_forbidden_response_header(norm_name) { return }
     let idx = hid.raw.to_u64()
     if idx >= vm.heap.headers_list.len() || !vm.heap.headers_list[idx].alive { return }
@@ -14822,6 +14995,15 @@ priv fn call_wpt_webapi_native(
         }
         let norm = std.text.ascii_lower_str(name)
         let guard = headers_guard_kind(vm.heap, receiver)
+        if guard == "immutable" {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Headers are immutable"))
+        }
+        if guard == "request" && is_forbidden_request_header(norm, "") {
+            return .Some(.Undefined)
+        }
+        if guard == "request-no-cors" && !is_no_cors_safelisted_request_header(norm, "text/plain") {
+            return .Some(.Undefined)
+        }
         if guard == "response" && is_forbidden_response_header(norm) {
             return .Some(.Undefined)
         }
@@ -15317,9 +15499,29 @@ priv fn call_wpt_webapi_native(
         return call_css_webapi_native(mut vm, native_id, receiver, args, mut dom, has_dom)?
     }
 
-    // --- Sprint 5 & 6 Web APIs (1640..1720) ---
+    // --- Sprint 5 & 6 Web APIs (1640..1850) ---
     if native_id >= NAT_ABORT_SIGNAL_TIMEOUT_STATIC && native_id <= NAT_S6_MAX {
         return call_s5_webapi_native(mut vm, _fid, native_id, receiver, args, mut dom, has_dom)?
+    }
+
+    // --- Sprint 12C Web APIs (2000..2099): ErrorEvent, Blob, File, URLPattern ---
+    if native_id >= 2000 && native_id < 2100 {
+        return call_s12_web_native(mut vm, _fid, native_id, receiver, args, mut dom, has_dom)?
+    }
+
+    // --- Sprint 12C Fetch v2 & Stream Tee (2300..2399) ---
+    if native_id >= 2300 && native_id < 2400 {
+        return call_fetch_v2_native(mut vm, _fid, native_id, receiver, args, mut dom, has_dom)?
+    }
+
+    // --- Sprint 12C WebCrypto API (2400..2449) ---
+    if native_id >= 2400 && native_id < 2450 {
+        return call_web_crypto_native(mut vm, _fid, native_id, receiver, args, mut dom, has_dom)?
+    }
+
+    // --- Sprint 12C WHATWG Streams helpers (2500..2519) ---
+    if native_id >= 2500 && native_id < 2520 {
+        return call_web_streams_native(mut vm, _fid, native_id, receiver, args, mut dom, has_dom)?
     }
 
     .None
@@ -34633,6 +34835,7 @@ priv fn rs_read_one(
     mut dom: html.Arena,
     has_dom: bool,
 ) -> Value needs { Fetch } fails { ExecError } {
+    vm.heap.set_prop(rs_oid, "\0rs_disturbed", .Bool(true))
     if vm.heap.get_own_prop(rs_oid, "\0rs_queue") is .Some(.Array(qaid)) {
         let qlen = vm.heap.array_len(qaid)
         if qlen > 0 {
@@ -35678,6 +35881,32 @@ priv fn ce_upgrade_subtree(
         stack.truncate(last)
         if cur.index() >= dom.nodes.len() { continue }
         ce_upgrade_node(mut vm, mut dom, cur, fire_connected)?
+        if fire_connected && cur.index() < dom.nodes.len() && dom.tag_of(cur) == .Some("iframe") && dom_is_shadow_connected(vm, dom, cur) {
+            let ep = ce_ensure_extra_props(mut vm, cur)
+            let already_sched = match vm.heap.get_own_prop(ep, "\0iframe_load_sched") {
+                .Some(.Bool(true)) => true
+                _ => false
+            }
+            if !already_sched {
+                vm.heap.set_prop(ep, "\0iframe_load_sched", .Bool(true))
+                let _ = dom_get_or_create_iframe_ctx(mut vm, mut dom, cur)
+                let holder = vm.heap.alloc_object_with_proto(.None)
+                vm.heap.set_prop(holder, "\0nid", .Number(cur.raw.to_f64()))
+                let cb_fid = vm.heap.alloc_bound_native_fn(NAT_IFRAME_DATA_LOAD_TIMER, "", .Some(.Object(holder)))
+                let tid = vm.next_timer_id
+                vm.next_timer_id += 1
+                let order = vm.timer_seq
+                vm.timer_seq += 1
+                vm.timers.push(TimerTask {
+                    id: tid
+                    delay_ms: 0
+                    order
+                    callback: .Function(cb_fid)
+                    interval_ms: .None
+                    fire_at_ms: vm.now_ms
+                })
+            }
+        }
         if cur.index() < dom.nodes.len() {
             // Traverse shadow root if present
             if dom_shadow_root_of_host(vm, dom, cur) is .Some(sr_nid) {
@@ -36027,9 +36256,18 @@ priv fn call_s6_webapi_native(
         let shared = get_member(mut vm, desc, "shared", mut dom, has_dom)?.is_truthy(vm.heap)
         let byte_len = init_pages * 65536u64
         let bid = vm.heap.alloc_array_buffer(byte_len)
-        if shared {
-            let bidx = bid.raw.to_u64()
-            if bidx < vm.heap.array_buffers.len() {
+        let bidx = bid.raw.to_u64()
+        if bidx < vm.heap.array_buffers.len() {
+            let ep = match vm.heap.array_buffers[bidx].extra_props {
+                .Some(o) => o
+                .None => {
+                    let o = vm.heap.alloc_object()
+                    vm.heap.array_buffers[bidx].extra_props = .Some(o)
+                    o
+                }
+            }
+            vm.heap.set_prop(ep, "\0wasm_mem_buf", .Bool(true))
+            if shared {
                 if vm.heap.get_own_prop(vm.global_obj, "\0sab_proto") is .Some(.Object(sp)) {
                     vm.heap.array_buffers[bidx].custom_proto = .Some(sp)
                 }
@@ -36090,14 +36328,11 @@ priv fn call_s6_webapi_native(
     if native_id == NAT_RS_CANCEL {
         let .Object(oid) = receiver else { fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation")) }
         if rs_get_state(vm, oid).is_empty() { fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation")) }
-        let reason: Value = if args.is_empty() { .Undefined } else { args[0] }
-        let cfn = vm.heap.get_own_prop(oid, "\0rs_cancel") ?? .Undefined
-        rs_close_stream(mut vm, oid)
-        if is_callable_value(vm, cfn) {
-            let src = vm.heap.get_own_prop(oid, "\0rs_src") ?? .Undefined
-            let _ = invoke_value(mut vm, cfn, src, [reason], mut dom, has_dom)?
+        if (vm.heap.get_own_prop(oid, "\0rs_locked") ?? .Bool(false)).is_truthy(vm.heap) {
+            return .Some(make_rejected_promise(mut vm, make_js_error(mut vm.heap, "TypeError", "Cannot cancel a locked ReadableStream")))
         }
-        return .Some(make_fulfilled_promise(mut vm, .Undefined))
+        let reason: Value = if args.is_empty() { .Undefined } else { args[0] }
+        return .Some(rs_cancel_internal(mut vm, oid, reason, mut dom, has_dom)?)
     }
     if native_id == NAT_RS_PIPE_TO {
         let .Object(rs_oid) = receiver else { fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation")) }
@@ -36117,6 +36352,7 @@ priv fn call_s6_webapi_native(
             return .Some(make_rejected_promise(mut vm, make_js_error(mut vm.heap, "TypeError", "Cannot pipe locked stream")))
         }
         vm.heap.set_prop(rs_oid, "\0rs_locked", .Bool(true))
+        vm.heap.set_prop(rs_oid, "\0rs_disturbed", .Bool(true))
         vm.heap.set_prop(ws_oid, "\0ws_locked", .Bool(true))
         let out_pid = vm.heap.alloc_promise()
         let st_oid = vm.heap.alloc_object()
@@ -36193,12 +36429,12 @@ priv fn call_s6_webapi_native(
         return .Some(.Undefined)
     }
     if native_id == NAT_RS_READER_CANCEL {
-        if receiver is .Object(roid) {
-            if vm.heap.get_own_prop(roid, "\0rs_owner") is .Some(.Object(rs_oid)) {
-                rs_close_stream(mut vm, rs_oid)
-            }
+        let .Object(roid) = receiver else { fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation")) }
+        let .Some(.Object(rs_oid)) = vm.heap.get_own_prop(roid, "\0rs_owner") else {
+            return .Some(make_rejected_promise(mut vm, make_js_error(mut vm.heap, "TypeError", "Reader lock has been released")))
         }
-        return .Some(make_fulfilled_promise(mut vm, .Undefined))
+        let reason: Value = if args.is_empty() { .Undefined } else { args[0] }
+        return .Some(rs_cancel_internal(mut vm, rs_oid, reason, mut dom, has_dom)?)
     }
     if native_id == NAT_WS_CTOR {
         let sink: Value = if args.is_empty() { .Undefined } else { args[0] }
@@ -36391,16 +36627,18 @@ priv fn call_s6_webapi_native(
         let enc_v = vm.heap.get_prop(td_oid, "encoding")
         let fatal_v = vm.heap.get_prop(td_oid, "fatal")
         let ibom_v = vm.heap.get_prop(td_oid, "ignoreBOM")
-        let (rs, _) = alloc_readable_stream_internal(mut vm, .Undefined, .Undefined, 1.0)
         let state = vm.heap.alloc_object()
         vm.heap.set_prop(state, "\0td", .Object(td_oid))
-        vm.heap.set_prop(state, "\0rs", .Object(rs))
         let wfn = vm.heap.alloc_bound_native_fn(NAT_STREAM_TDS_WRITE, "", .Some(.Object(state)))
         let cfn = vm.heap.alloc_bound_native_fn(NAT_STREAM_TDS_CLOSE, "", .Some(.Object(state)))
-        let (ws, _) = alloc_writable_stream_internal(mut vm, .Function(wfn), .Function(cfn), .Undefined, .Undefined, 1.0)
-        vm.heap.set_prop(ws, "\0ws_linked_rs", .Object(rs))
-        vm.heap.set_prop(ws, "\0ws_backpressure", .Bool(true))
-        vm.heap.set_prop(rs, "\0rs_bp_ws", .Object(ws))
+        let xform = vm.heap.alloc_object()
+        vm.heap.set_prop(xform, "transform", .Function(wfn))
+        vm.heap.set_prop(xform, "flush", .Function(cfn))
+        ensure_web_streams_installed(mut vm, mut dom, has_dom)
+        let ts_ctor = vm.heap.env_get(vm.global_env, "TransformStream") ?? .Undefined
+        let ts_obj = construct_value(mut vm, ts_ctor, [.Object(xform)], mut dom, has_dom)?
+        let rs_v = get_member(mut vm, ts_obj, "readable", mut dom, has_dom)?
+        let ws_v = get_member(mut vm, ts_obj, "writable", mut dom, has_dom)?
         let tds_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.global_obj, "\0tds_proto") {
             .Some(.Object(p)) => .Some(p)
             _ => .None
@@ -36409,19 +36647,18 @@ priv fn call_s6_webapi_native(
         vm.heap.set_prop(tds, "encoding", enc_v)
         vm.heap.set_prop(tds, "fatal", fatal_v)
         vm.heap.set_prop(tds, "ignoreBOM", ibom_v)
-        vm.heap.set_prop(tds, "readable", .Object(rs))
-        vm.heap.set_prop(tds, "writable", .Object(ws))
+        vm.heap.set_prop(tds, "readable", rs_v)
+        vm.heap.set_prop(tds, "writable", ws_v)
         return .Some(.Object(tds))
     }
     if native_id == NAT_STREAM_TDS_WRITE {
         if vm.heap.functions[fid.raw.to_u64()].bound_data is .Some(.Object(state)) {
             let .Some(.Object(td_oid)) = vm.heap.get_own_prop(state, "\0td") else { return .Some(.Undefined) }
-            let .Some(.Object(rs)) = vm.heap.get_own_prop(state, "\0rs") else { return .Some(.Undefined) }
             let chunk: Value = if args.is_empty() { .Undefined } else { args[0] }
-            // Strict BufferSource check: reject non-ArrayBuffer / non-TypedArray / non-DataView chunks
+            let ctrl: Value = if args.len() >= 2 { args[1] } else { .Undefined }
             let is_bs = match chunk {
                 .ArrayBuffer(_) | .Uint8Array(_) => true
-                .Object(coid) => vm.heap.get_own_prop(coid, "\0dv_buf").is_some()
+                .Object(coid) => vm.heap.objects[coid.raw.to_u64()].data_view.is_some()
                 _ => false
             }
             if !is_bs {
@@ -36431,7 +36668,8 @@ priv fn call_s6_webapi_native(
             vm.heap.set_prop(opts, "stream", .Bool(true))
             let out_v = text_decoder_decode_v2(mut vm, .Object(td_oid), [chunk, .Object(opts)], mut dom, has_dom)?
             if out_v is .Str(osid) && !vm.heap.get_str(osid).is_empty() {
-                rs_enqueue_chunk(mut vm, rs, out_v)?
+                let enq = get_member(mut vm, ctrl, "enqueue", mut dom, has_dom)?
+                let _ = invoke_value(mut vm, enq, ctrl, [out_v], mut dom, has_dom)?
             }
         }
         return .Some(.Undefined)
@@ -36439,26 +36677,28 @@ priv fn call_s6_webapi_native(
     if native_id == NAT_STREAM_TDS_CLOSE {
         if vm.heap.functions[fid.raw.to_u64()].bound_data is .Some(.Object(state)) {
             let .Some(.Object(td_oid)) = vm.heap.get_own_prop(state, "\0td") else { return .Some(.Undefined) }
-            let .Some(.Object(rs)) = vm.heap.get_own_prop(state, "\0rs") else { return .Some(.Undefined) }
+            let ctrl: Value = if args.is_empty() { .Undefined } else { args[0] }
             let out_v = text_decoder_decode_v2(mut vm, .Object(td_oid), [], mut dom, has_dom)?
             if out_v is .Str(osid) && !vm.heap.get_str(osid).is_empty() {
-                rs_enqueue_chunk(mut vm, rs, out_v)?
+                let enq = get_member(mut vm, ctrl, "enqueue", mut dom, has_dom)?
+                let _ = invoke_value(mut vm, enq, ctrl, [out_v], mut dom, has_dom)?
             }
-            rs_close_stream(mut vm, rs)
         }
         return .Some(.Undefined)
     }
     if native_id == NAT_TES_CTOR {
-        let (rs, _) = alloc_readable_stream_internal(mut vm, .Undefined, .Undefined, 1.0)
         let state = vm.heap.alloc_object()
-        vm.heap.set_prop(state, "\0rs", .Object(rs))
         vm.heap.set_prop(state, "\0pending_hi", .Number(-1.0))
         let wfn = vm.heap.alloc_bound_native_fn(NAT_STREAM_TES_WRITE, "", .Some(.Object(state)))
         let cfn = vm.heap.alloc_bound_native_fn(NAT_STREAM_TES_CLOSE, "", .Some(.Object(state)))
-        let (ws, _) = alloc_writable_stream_internal(mut vm, .Function(wfn), .Function(cfn), .Undefined, .Undefined, 1.0)
-        vm.heap.set_prop(ws, "\0ws_linked_rs", .Object(rs))
-        vm.heap.set_prop(ws, "\0ws_backpressure", .Bool(true))
-        vm.heap.set_prop(rs, "\0rs_bp_ws", .Object(ws))
+        let xform = vm.heap.alloc_object()
+        vm.heap.set_prop(xform, "transform", .Function(wfn))
+        vm.heap.set_prop(xform, "flush", .Function(cfn))
+        ensure_web_streams_installed(mut vm, mut dom, has_dom)
+        let ts_ctor = vm.heap.env_get(vm.global_env, "TransformStream") ?? .Undefined
+        let ts_obj = construct_value(mut vm, ts_ctor, [.Object(xform)], mut dom, has_dom)?
+        let rs_v = get_member(mut vm, ts_obj, "readable", mut dom, has_dom)?
+        let ws_v = get_member(mut vm, ts_obj, "writable", mut dom, has_dom)?
         let tes_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.global_obj, "\0tes_proto") {
             .Some(.Object(p)) => .Some(p)
             _ => .None
@@ -36466,14 +36706,14 @@ priv fn call_s6_webapi_native(
         let tes = vm.heap.alloc_object_with_proto(tes_proto)
         let u8s = vm.heap.alloc_str("utf-8")
         vm.heap.set_prop(tes, "encoding", .Str(u8s))
-        vm.heap.set_prop(tes, "readable", .Object(rs))
-        vm.heap.set_prop(tes, "writable", .Object(ws))
+        vm.heap.set_prop(tes, "readable", rs_v)
+        vm.heap.set_prop(tes, "writable", ws_v)
         return .Some(.Object(tes))
     }
     if native_id == NAT_STREAM_TES_WRITE {
         if vm.heap.functions[fid.raw.to_u64()].bound_data is .Some(.Object(state)) {
-            let .Some(.Object(rs)) = vm.heap.get_own_prop(state, "\0rs") else { return .Some(.Undefined) }
             let chunk: Value = if args.is_empty() { .Undefined } else { args[0] }
+            let ctrl: Value = if args.len() >= 2 { args[1] } else { .Undefined }
             let s = to_string_vm(mut vm, chunk, mut dom, has_dom)?
             let units = utf16_units_of_str(s)
             let pending_hi = (vm.heap.get_own_prop(state, "\0pending_hi") ?? .Number(-1.0)).to_number(vm.heap).to_i64()
@@ -36541,22 +36781,23 @@ priv fn call_s6_webapi_native(
                 let len = out.len()
                 let bid = vm.heap.alloc_array_buffer_with(move out)
                 let uid = vm.heap.alloc_uint8_array(bid, 0, len)
-                rs_enqueue_chunk(mut vm, rs, .Uint8Array(uid))?
+                let enq = get_member(mut vm, ctrl, "enqueue", mut dom, has_dom)?
+                let _ = invoke_value(mut vm, enq, ctrl, [.Uint8Array(uid)], mut dom, has_dom)?
             }
         }
         return .Some(.Undefined)
     }
     if native_id == NAT_STREAM_TES_CLOSE {
         if vm.heap.functions[fid.raw.to_u64()].bound_data is .Some(.Object(state)) {
-            let .Some(.Object(rs)) = vm.heap.get_own_prop(state, "\0rs") else { return .Some(.Undefined) }
+            let ctrl: Value = if args.is_empty() { .Undefined } else { args[0] }
             let pending_hi = (vm.heap.get_own_prop(state, "\0pending_hi") ?? .Number(-1.0)).to_number(vm.heap).to_i64()
             if pending_hi >= 0 {
                 vm.heap.set_prop(state, "\0pending_hi", .Number(-1.0))
                 let bid = vm.heap.alloc_array_buffer_with([0xEFu8, 0xBFu8, 0xBDu8])
                 let uid = vm.heap.alloc_uint8_array(bid, 0, 3)
-                rs_enqueue_chunk(mut vm, rs, .Uint8Array(uid))?
+                let enq = get_member(mut vm, ctrl, "enqueue", mut dom, has_dom)?
+                let _ = invoke_value(mut vm, enq, ctrl, [.Uint8Array(uid)], mut dom, has_dom)?
             }
-            rs_close_stream(mut vm, rs)
         }
         return .Some(.Undefined)
     }
@@ -38063,20 +38304,26 @@ priv fn call_s6_webapi_native(
         if has_dom && vm.heap.functions[fid.raw.to_u64()].bound_data is .Some(.Object(holder)) {
             if vm.heap.get_own_prop(holder, "\0nid") is .Some(.Number(nf)) {
                 let if_nid = html.NodeId { raw: nf.to_u32() }
+                if if_nid.index() >= dom.nodes.len() || !dom_is_shadow_connected(vm, dom, if_nid) {
+                    return .Some(.Undefined)
+                }
+                let ep = ce_ensure_extra_props(mut vm, if_nid)
+                if (vm.heap.get_own_prop(ep, "\0iframe_load_fired") ?? .Bool(false)).is_truthy(vm.heap) {
+                    return .Some(.Undefined)
+                }
+                vm.heap.set_prop(ep, "\0iframe_load_fired", .Bool(true))
                 iframe_execute_pending_scripts(mut vm, mut dom, if_nid, has_dom)
                 let ev_oid = make_event_object(mut vm, "load", false, false, false, false, .Null, true)
                 let _ = dom_dispatch_event(mut vm, if_nid, [.Object(ev_oid)], mut dom, has_dom)?
-                if vm.node_extra_props.lookup(if_nid.raw) is .Some(ep) {
-                    if vm.heap.get_own_prop(ep, "onload") is .Some(cb) && (cb is .Function(_)) {
-                        let cb_ok: bool = try {
-                            let _ = invoke_value(mut vm, cb, .DomNode(if_nid), [.Object(ev_oid)], mut dom, has_dom)?
-                            true
-                        } catch {
-                            ExecError.JsThrow(_) => false
-                            ExecError.VmError(_) => false
-                        }
-                        let _ = cb_ok
+                if vm.heap.get_own_prop(ep, "onload") is .Some(cb) && (cb is .Function(_)) {
+                    let cb_ok: bool = try {
+                        let _ = invoke_value(mut vm, cb, .DomNode(if_nid), [.Object(ev_oid)], mut dom, has_dom)?
+                        true
+                    } catch {
+                        ExecError.JsThrow(_) => false
+                        ExecError.VmError(_) => false
                     }
+                    let _ = cb_ok
                 }
             }
         }
@@ -38944,6 +39191,8 @@ priv fn iframe_maybe_load_data_url(
                         vm.heap.set_prop(doc_oid, "\0iframe_exec_scripts", .Object(vm.heap.alloc_object_with_proto(.None)))
                         iframe_sync_location_obj(mut vm, win_oid, furl)
                         vm.dom_mutation_epoch += 1
+                        let ep_rl = ce_ensure_extra_props(mut vm, iframe_nid)
+                        vm.heap.set_prop(ep_rl, "\0iframe_load_fired", .Bool(false))
                         let holder = vm.heap.alloc_object_with_proto(.None)
                         vm.heap.set_prop(holder, "\0nid", .Number(iframe_nid.raw.to_f64()))
                         let cb_fid = vm.heap.alloc_bound_native_fn(NAT_IFRAME_DATA_LOAD_TIMER, "", .Some(.Object(holder)))
@@ -38993,6 +39242,8 @@ priv fn iframe_maybe_load_data_url(
     vm.heap.set_prop(doc_oid, "\0iframe_exec_scripts", .Object(vm.heap.alloc_object_with_proto(.None)))
     iframe_sync_location_obj(mut vm, win_oid, trimmed)
     vm.dom_mutation_epoch += 1
+    let ep_dl = ce_ensure_extra_props(mut vm, iframe_nid)
+    vm.heap.set_prop(ep_dl, "\0iframe_load_fired", .Bool(false))
     let holder = vm.heap.alloc_object_with_proto(.None)
     vm.heap.set_prop(holder, "\0nid", .Number(iframe_nid.raw.to_f64()))
     let cb_fid = vm.heap.alloc_bound_native_fn(NAT_IFRAME_DATA_LOAD_TIMER, "", .Some(.Object(holder)))
