@@ -22,6 +22,7 @@ priv struct AttrSelector {
     op: AttrOp
     value: str
     case_insensitive: bool
+    any_ns: bool = false
 }
 
 @derive(Copy, Eq)
@@ -75,6 +76,8 @@ priv enum PseudoClass {
     Host
     HostFn(ComplexSelector)
     HostContext(ComplexSelector)
+    Defined
+    State(str)
     TopLevelNesting
     Never
 }
@@ -4189,7 +4192,7 @@ priv fn compute_simple_specificity(s: SimpleSelector) -> Specificity {
             | .OnlyOfType | .Empty | .NthOfType(_) | .NthLastOfType(_)
             | .Checked | .Disabled | .Enabled | .Link | .AnyLink | .Visited
             | .Open | .Required | .Optional | .Valid | .Invalid | .Heading(_)
-            | .Dir(_) | .Lang(_) | .Host | .Never => {
+            | .Dir(_) | .Lang(_) | .Host | .Defined | .State(_) | .Never => {
                 spec.cls += 1
             }
             .NthChild(nc) | .NthLastChild(nc) => {
@@ -4376,10 +4379,12 @@ priv fn parse_attr_selector(inner_raw: str) -> Option<AttrSelector> {
     while i < n && is_ws(s.byte(i)) { i += 1 }
     if i >= n { return .None }
     // Optional namespace prefix (`|attr` or `*|attr`) with NO whitespace after `|`.
+    let any_ns = false
     if s.byte(i) == '|' {
         i += 1
         if i >= n || is_ws(s.byte(i)) { return .None }
     } else if s.byte(i) == '*' && i + 1 < n && s.byte(i + 1) == '|' {
+        any_ns = true
         i += 2
         if i >= n || is_ws(s.byte(i)) { return .None }
     }
@@ -4388,7 +4393,7 @@ priv fn parse_attr_selector(inner_raw: str) -> Option<AttrSelector> {
     i = parsed_name.next_i
     while i < n && is_ws(s.byte(i)) { i += 1 }
     if i >= n {
-        return .Some(AttrSelector { name, op: .Exists, value: "", case_insensitive: false })
+        return .Some(AttrSelector { name, op: .Exists, value: "", case_insensitive: false, any_ns })
     }
 
     let op: AttrOp = if s.byte(i) == '=' {
@@ -4470,7 +4475,7 @@ priv fn parse_attr_selector(inner_raw: str) -> Option<AttrSelector> {
         }
     }
 
-    .Some(AttrSelector { name, op, value, case_insensitive })
+    .Some(AttrSelector { name, op, value, case_insensitive, any_ns })
 }
 
 priv fn parse_signed_i64(raw: str) -> Option<i64> {
@@ -4721,11 +4726,15 @@ priv fn parse_compound_selector_range(
             pseudos.push(.TopLevelNesting)
             matched_any = true
         } else if ch == '#' {
+            if i + 1 < end && (b[i + 1] >= '0' && b[i + 1] <= '9') { return .None }
+            if i + 2 < end && b[i + 1] == '-' && (b[i + 2] >= '0' && b[i + 2] <= '9') { return .None }
             let .Some(parsed_id) = parse_css_ident_range(s, b, i + 1, end) else { return .None }
             ids.push(move parsed_id.value)
             i = parsed_id.next_i
             matched_any = true
         } else if ch == '.' {
+            if i + 1 < end && (b[i + 1] >= '0' && b[i + 1] <= '9') { return .None }
+            if i + 2 < end && b[i + 1] == '-' && (b[i + 2] >= '0' && b[i + 2] <= '9') { return .None }
             let .Some(parsed_cls) = parse_css_ident_range(s, b, i + 1, end) else { return .None }
             classes.push(move parsed_cls.value)
             i = parsed_cls.next_i
@@ -4878,6 +4887,20 @@ priv fn parse_compound_selector_range(
                     }
                     if rels.is_empty() { return .None }
                     pseudos.push(.Has(move rels))
+                } else if pname == "state" {
+                    let st = arg.trim()
+                    if st.is_empty() { return .None }
+                    // CSS CustomStateSet `:state(<ident>)`: must be a single CSS ident (no whitespace/combinators)
+                    let valid_ident = for si in 0..st.len() {
+                        let ch = st.byte(si)
+                        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == ',' || ch == '(' || ch == ')' {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if !valid_ident { return .None }
+                    pseudos.push(.State(st))
                 } else {
                     return .None
                 }
@@ -4941,6 +4964,8 @@ priv fn parse_compound_selector_range(
                     pseudos.push(.Heading(.None))
                 } else if pname == "host" {
                     pseudos.push(.Host)
+                } else if pname == "defined" {
+                    pseudos.push(.Defined)
                 } else if pname == "hover" || pname == "focus" || pname == "active"
                     || pname == "focus-visible" || pname == "focus-within"
                     || pname == "target" || pname == "indeterminate" || pname == "fullscreen"
@@ -6353,10 +6378,8 @@ priv fn is_empty_element(dom: html.Arena, id: html.NodeId) -> bool {
     true
 }
 
-priv fn attr_matches(el: html.ElementData, a: AttrSelector) -> bool {
-    let .Some(aidx) = el_attr_index(el, a.name) else { return false }
+priv fn attr_val_matches(actual_raw: str, a: AttrSelector) -> bool {
     if a.op == .Exists { return true }
-    let actual_raw = el.attrs[aidx].value
     let actual = if a.case_insensitive { ascii_lower_fast(actual_raw) } else { actual_raw.clone() }
     let wanted = if a.case_insensitive { ascii_lower_fast(a.value) } else { a.value.clone() }
     match a.op {
@@ -6378,6 +6401,21 @@ priv fn attr_matches(el: html.ElementData, a: AttrSelector) -> bool {
                 || (actual.starts_with(wanted) && actual.len() > wanted.len() && actual.byte(wanted.len()) == '-')
         }
     }
+}
+
+priv fn attr_matches(el: html.ElementData, a: AttrSelector) -> bool {
+    if a.any_ns {
+        let suffix = ":${a.name}"
+        for attr in el.attrs {
+            let lw = ascii_lower_fast(attr.name)
+            if (lw == a.name || lw.ends_with(suffix)) && attr_val_matches(attr.value, a) {
+                return true
+            }
+        }
+        return false
+    }
+    let .Some(aidx) = el_attr_index(el, a.name) else { return false }
+    attr_val_matches(el.attrs[aidx].value, a)
 }
 
 @derive(Copy, Eq)
@@ -6822,8 +6860,41 @@ priv fn pseudo_matches_ctx(
             }
             false
         }
+        .Defined => is_defined_element_css(dom, id)
+        .State(st) => {
+            if id.index() >= dom.nodes.len() { return false }
+            let .Element(el) = dom.nodes[id.index()].kind else { return false }
+            el.custom_states.contains(st)
+        }
         .Host | .HostFn(_) | .HostContext(_) | .Never => false
     }
+}
+
+priv fn is_valid_ce_name_css(tag: str) -> bool {
+    if tag.len() < 2 { return false }
+    let first = tag.byte(0)
+    if first < 'a' || first > 'z' { return false }
+    if !tag.contains("-") { return false }
+    for i in 0..tag.len() {
+        let b = tag.byte(i)
+        if b >= 'A' && b <= 'Z' { return false }
+    }
+    if tag == "annotation-xml" || tag == "color-profile" || tag == "font-face"
+        || tag == "font-face-src" || tag == "font-face-uri" || tag == "font-face-format"
+        || tag == "font-face-name" || tag == "missing-glyph"
+    {
+        return false
+    }
+    true
+}
+
+priv fn is_defined_element_css(dom: html.Arena, id: html.NodeId) -> bool {
+    if id.index() >= dom.nodes.len() { return false }
+    let .Element(el) = dom.nodes[id.index()].kind else { return false }
+    if el.ce_state == 2 { return true }
+    if el.ce_state == 1 { return false }
+    if !el.is_html_namespace() { return true }
+    !is_valid_ce_name_css(el.tag)
 }
 
 priv fn simple_matches_ctx(
