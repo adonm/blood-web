@@ -60,6 +60,7 @@ Applying lessons from **Zipp**, **Ladybird LibJS**, **QuickJS**, **Nova**, **Jav
 ### Wave 1 (In Flight — File-Disjoint from Sprint 16)
 - [ ] **18A (`s18-simd-html`):** Zero-`unsafe` `std.simd` (`u8x32` + `boolx32.bitmask()`) accelerated HTML5 tokenizer/scanner in `pkg/html/` (pushing throughput well beyond `125.6 MB/s`) with `100%` `html5lib` conformance + `blood bench` proof.
 - [ ] **18B (`s18-webidl-codegen`):** Upgrade `pkg/webidl/` (`codegen.blood`, `parser.blood`, `specs.blood`) into a full build-time Blood binding generator: branded receiver checks, fast packed sequence & record conversions (Ladybird `#19912`), overload dispatch, `[CEReactions]` hooks, and `HostMember` fast-entry metadata.
+- [ ] **18T (`s18-blood-tools`):** Move ALL workspace scripts and tools (`scripts/dev.sh`, `scripts/wpt_cli.py`, and benchmark orchestration) to 100% pure Blood under `tools/dev/` + `tools/js-bench/` + `tools/wpt-runner/` (parallel `PoolTasks` WPT orchestrator, worktree + btrfs-reflink cache seeder, `--pgo`/`--dev`/`--fast`/`--release` builds, `lint-changed`, `verify`), retiring Python/Bash scripts cleanly once integrated.
 
 ### Wave 2 (After Sprint 16 Merge)
 - [ ] **18C (`s18-css-unify-parallel`):**
