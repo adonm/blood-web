@@ -1,0 +1,423 @@
+namespace js_blood_aot
+
+// ============================================================================
+// Content-Addressed Disk Cache & Blood+LLVM Tier-2 Compiler Driver
+// ============================================================================
+
+/// Compiler ABI & codegen version salt folded into every content-addressed cache key.
+pub const TIER2_CACHE_VERSION: str = "blood-0.0.23-tier2-v1"
+
+/// Optimization tier for Tier-2 Blood -> LLVM compilation.
+@derive(Copy, Eq, Show)
+pub enum OptTier {
+    /// Fast background tier (`--release --opt 1 --lto off`).
+    Fast
+    /// Peak LLVM `-O3` auto-vectorization tier (`--release --opt 3`).
+    Peak
+}
+
+/// Configuration for the content-addressed disk cache and Blood+LLVM builder.
+@derive(Eq, Show)
+pub struct CacheConfig {
+    pub cache_dir: str
+    pub opt_tier: OptTier = .Peak
+    pub verify_check_and_lint: bool = false
+    pub blood_bin: str = "blood"
+}
+
+/// Result of compiling or reusing a cached Tier-2 `cdylib` artifact.
+@derive(Eq, Show)
+pub struct CompileArtifact {
+    pub key: str
+    pub so_path: str
+    pub cache_hit: bool
+    pub compile_ns: u64
+    pub check_passed: bool
+    pub lint_passed: bool
+    pub emitted_manifest: str
+    pub emitted_source: str
+    pub opt_stats: OptStats
+}
+
+/// Structured error from Tier-2 IR verification, Blood check/lint, or LLVM cdylib build.
+@derive(Eq, Show)
+pub enum CompileError {
+    VerifyFailed { err: VerifyError }
+    IoFailed { op: str, detail: str }
+    CheckFailed { stdout: str, stderr: str }
+    LintFailed { stdout: str, stderr: str }
+    BuildFailed { stdout: str, stderr: str }
+}
+
+priv fn bytes_to_hex_lower(bytes: [u8]) -> str {
+    let hex: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2u64)
+    for b in bytes {
+        out.push_byte(hex[(b >> 4u8).to_u64()])
+        out.push_byte(hex[(b & 0xFu8).to_u64()])
+    }
+    out.into_str_lossy()
+}
+
+/// Compute a deterministic BLAKE3-256 hex content key over
+/// `(ir_canonical_bytes, ic_profile_hash, opt_tier, TIER2_CACHE_VERSION)`.
+pub fn content_key_hex(spec: FnSpec, opt_tier: OptTier) -> str {
+    let h = std.hash.Blake3.new()
+    let ver_bytes: [u8] = TIER2_CACHE_VERSION
+    h.update(ver_bytes)
+    let tier_tag: [u8] = match opt_tier {
+        .Fast => "opt1-nolto"
+        .Peak => "opt3-peak"
+    }
+    h.update(tier_tag)
+    let canon = encode_fn_canonical(spec)
+    h.update(canon)
+    let digest = h.finish()
+    let d_slice: [u8] = digest
+    bytes_to_hex_lower(d_slice)
+}
+
+/// Resolve the default Tier-2 disk cache directory:
+/// `$XDG_CACHE_HOME/blood-web/tier2-cache` (fallback `$HOME/.cache/blood-web/tier2-cache`).
+pub fn default_cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            return std.path.join(xdg, "blood-web/tier2-cache")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return std.path.join(home, ".cache/blood-web/tier2-cache")
+        }
+    }
+    "/tmp/opencode/blood-web/tier2-cache"
+}
+
+/// Shared library extension for the current host platform.
+pub fn shared_lib_ext() -> str {
+    "so"
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code
+        .Signal { number } => 128u8 + (if number > 127u8 { 127u8 } else { number })
+        .Unknown => 1u8
+    }
+}
+
+priv fn path_has_dir(path_val: str, dir: str) -> bool {
+    if path_val.is_empty() || dir.is_empty() {
+        return false
+    }
+    for part in path_val.split(":") {
+        if part == dir {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_dir_safe(path: str) -> bool needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat(path)).ok() ?? return false
+    st.kind == .Dir
+}
+
+priv fn is_file_safe(path: str) -> bool needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat(path)).ok() ?? return false
+    st.kind == .File
+}
+
+priv fn resolve_blood_bin(program: str, path_val: str) -> str needs { std.sys.Fs } {
+    if program.is_empty() || program.contains("/") {
+        return program.clone()
+    }
+    for dir in path_val.split(":") {
+        if dir.is_empty() {
+            continue
+        }
+        let cand = std.path.join(dir, program)
+        if is_file_safe(cand) {
+            return cand
+        }
+    }
+    program.clone()
+}
+
+/// Build an isolated child process environment for compiling generated Blood packages
+/// without interfering with any outer workspace `BLOOD_DB` or `BLOOD_DAEMON`.
+priv fn build_child_env(store_dir: str) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Fs } {
+    let env_map: Map<str, str> = Map.new()
+    for pair in std.sys.Env.vars() {
+        let k = pair.0
+        if k == "BLOOD_DB" || k == "BLOOD_DAEMON" {
+            continue
+        }
+        env_map.insert(k.clone(), pair.1.clone())
+    }
+
+    let home = env_map.lookup("HOME") ?? ""
+    let path_val = env_map.lookup("PATH") ?? ""
+    let extra_dirs: Vec<str> = []
+    if !home.is_empty() {
+        extra_dirs.push(std.path.join(home, ".local/bin"))
+        extra_dirs.push(std.path.join(home, ".blood/bin"))
+    }
+    extra_dirs.push("/home/linuxbrew/.linuxbrew/opt/llvm/bin")
+    extra_dirs.push("/home/linuxbrew/.linuxbrew/opt/lld/bin")
+    extra_dirs.push("/opt/homebrew/opt/llvm/bin")
+    extra_dirs.push("/usr/local/bin")
+    extra_dirs.push("/usr/bin")
+    extra_dirs.push("/bin")
+
+    for d in extra_dirs {
+        if !d.is_empty() && is_dir_safe(d) && !path_has_dir(path_val, d) {
+            if path_val.is_empty() {
+                path_val = d.clone()
+            } else {
+                path_val.push(":")
+                path_val.push(d)
+            }
+        }
+    }
+    env_map.insert("PATH", path_val.clone())
+    env_map.insert("BLOOD_DB", store_dir.clone())
+
+    let out: Vec<str> = []
+    for k in env_map.keys_view() {
+        if env_map.get_view(k) is .Some(v) {
+            out.push("$k=$v")
+        }
+    }
+    (out, path_val)
+}
+
+priv fn run_blood(
+    blood_bin: str,
+    args: Vec<str>,
+    cwd: str,
+    store_dir: str,
+) -> std.sys.Output needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
+    let env_res = build_child_env(store_dir)
+    let resolved = resolve_blood_bin(blood_bin, env_res.1)
+    let cmd = std.sys.Command {
+        program: resolved
+        args: args.clone()
+        cwd: cwd.clone()
+        env: .Some(env_res.0)
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0u64
+    }
+    std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            fail .IoFailed { op: "run blood", detail: kind.message() }
+        }
+    }
+}
+
+priv fn write_text_file(path: str, text: str) needs { std.sys.Fs } fails { CompileError } {
+    let raw: [u8] = text
+    std.sys.Fs.write_atomic(path, raw) catch {
+        std.sys.IoError { kind, .. } => {
+            fail .IoFailed { op: "write $path", detail: kind.message() }
+        }
+    }
+}
+
+priv fn slice_prefix(s: str, max_len: u64) -> str {
+    let n = if s.len() > max_len { max_len } else { s.len() }
+    let end = s.floor_char_boundary(n)
+    let v: view str = s[0u64..end]
+    v.to_owned()
+}
+
+priv fn cleanup_tree(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn cleanup_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Compile a `FnSpec` into a content-addressed disk-cached `.so`/`.dylib` artifact,
+/// or return the existing cached `.so` path immediately on a cache hit.
+pub fn compile_or_load_cached(
+    spec: FnSpec,
+    config: CacheConfig,
+) -> CompileArtifact needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
+    let t0 = std.perf.now_ns()
+    verify_fn(spec) catch { e => fail .VerifyFailed { err: e } }
+
+    let key = content_key_hex(spec, config.opt_tier)
+    let short_key = slice_prefix(key, 24u64)
+    let ext = shared_lib_ext()
+    let so_name = "${spec.name}-$short_key.$ext"
+    let target_so = std.path.join(config.cache_dir, so_name)
+
+    // Fast path: disk cache hit (< 1 ms).
+    let hit = (try std.sys.Fs.exists(target_so)).ok() ?? false
+    if hit {
+        let st = (try std.sys.Fs.stat(target_so)).ok()
+        if st is .Some(info) {
+            if info.kind == .File && info.len > 0u64 {
+                let t1 = std.perf.now_ns()
+                let opt_res = optimize_fn(spec)
+                return CompileArtifact {
+                    key
+                    so_path: target_so
+                    cache_hit: true
+                    compile_ns: if t1 >= t0 { t1 - t0 } else { 0u64 }
+                    check_passed: true
+                    lint_passed: true
+                    emitted_manifest: ""
+                    emitted_source: ""
+                    opt_stats: opt_res.stats
+                }
+            }
+        }
+    }
+
+    // Cache miss: emit pure safe Blood package (`caps: []`, zero `unsafe`) and compile via LLVM.
+    std.sys.Fs.make_dir_all(config.cache_dir) catch {
+        std.sys.IoError { kind, .. } => {
+            fail .IoFailed { op: "make_dir_all ${config.cache_dir}", detail: kind.message() }
+        }
+    }
+
+    let pid = std.sys.Process.pid()
+    let stamp = std.perf.now_ns()
+    let build_dir = std.path.join(config.cache_dir, ".build-${slice_prefix(key, 12u64)}-$pid-$stamp")
+    std.sys.Fs.make_dir_all(build_dir) catch {
+        std.sys.IoError { kind, .. } => {
+            fail .IoFailed { op: "make_dir_all $build_dir", detail: kind.message() }
+        }
+    }
+    defer {
+        let _ = cleanup_tree(build_dir)
+    }
+
+    let pkg_name = "t2_${spec.name}"
+    let emitted = emit_cdylib_package(spec, pkg_name) catch {
+        e => fail .VerifyFailed { err: e }
+    }
+
+    write_text_file(std.path.join(build_dir, "package.blood"), emitted.package_manifest)?
+    write_text_file(std.path.join(build_dir, "mod.blood"), emitted.mod_source)?
+
+    let store_dir = std.path.join(build_dir, ".blood-store")
+    let check_passed = false
+    let lint_passed = false
+
+    if config.verify_check_and_lint {
+        let chk = run_blood(config.blood_bin, ["check", "--all-errors"], build_dir, store_dir)?
+        if exit_code_of(chk.status) != 0u8 {
+            fail .CheckFailed { stdout: chk.stdout, stderr: chk.stderr }
+        }
+        check_passed = true
+
+        let lnt = run_blood(config.blood_bin, ["lint"], build_dir, store_dir)?
+        if exit_code_of(lnt.status) != 0u8 {
+            fail .LintFailed { stdout: lnt.stdout, stderr: lnt.stderr }
+        }
+        lint_passed = true
+    }
+
+    let tmp_so = std.path.join(config.cache_dir, ".tmp-$so_name.$pid.$stamp")
+    let build_args: Vec<str> = [
+        "build",
+        pkg_name,
+        "--release",
+    ]
+    match config.opt_tier {
+        .Fast => {
+            build_args.push("--opt")
+            build_args.push("1")
+            build_args.push("--lto")
+            build_args.push("off")
+        }
+        .Peak => {
+            build_args.push("--opt")
+            build_args.push("3")
+        }
+    }
+    build_args.push("--emit")
+    build_args.push("cdylib")
+    build_args.push("-o")
+    build_args.push(tmp_so.clone())
+
+    let bld = run_blood(config.blood_bin, build_args, build_dir, store_dir)?
+    if exit_code_of(bld.status) != 0u8 {
+        let _ = cleanup_file(tmp_so)
+        fail .BuildFailed { stdout: bld.stdout, stderr: bld.stderr }
+    }
+
+    std.sys.Fs.rename(tmp_so, target_so) catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = cleanup_file(tmp_so)
+            fail .IoFailed { op: "rename $tmp_so -> $target_so", detail: kind.message() }
+        }
+    }
+
+    let t1 = std.perf.now_ns()
+    CompileArtifact {
+        key
+        so_path: target_so
+        cache_hit: false
+        compile_ns: if t1 >= t0 { t1 - t0 } else { 0u64 }
+        check_passed
+        lint_passed
+        emitted_manifest: emitted.package_manifest
+        emitted_source: emitted.mod_source
+        opt_stats: emitted.opt_stats
+    }
+}
+
+/// Verify that a pure-Blood static AOT module (`caps: []`, zero `unsafe`, zero FFI)
+/// passes both `blood check --all-errors` and `blood lint` with 0 findings.
+pub fn verify_aot_module(
+    aot: EmittedAot,
+    scratch_root: str,
+    blood_bin: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
+    let pid = std.sys.Process.pid()
+    let stamp = std.perf.now_ns()
+    let dir = std.path.join(scratch_root, ".aot-check-${aot.module_ns}-$pid-$stamp")
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { kind, .. } => {
+            fail .IoFailed { op: "make_dir_all $dir", detail: kind.message() }
+        }
+    }
+    defer {
+        let _ = cleanup_tree(dir)
+    }
+
+    let manifest = """
+Package {
+    name: "${aot.module_ns}"
+    caps: []
+}
+"""
+    write_text_file(std.path.join(dir, "package.blood"), manifest)?
+    write_text_file(std.path.join(dir, "mod.blood"), aot.blood_source)?
+
+    let store_dir = std.path.join(dir, ".blood-store")
+    let chk = run_blood(blood_bin, ["check", "--all-errors"], dir, store_dir)?
+    if exit_code_of(chk.status) != 0u8 {
+        fail .CheckFailed { stdout: chk.stdout, stderr: chk.stderr }
+    }
+    let lnt = run_blood(blood_bin, ["lint"], dir, store_dir)?
+    if exit_code_of(lnt.status) != 0u8 {
+        fail .LintFailed { stdout: lnt.stdout, stderr: lnt.stderr }
+    }
+}

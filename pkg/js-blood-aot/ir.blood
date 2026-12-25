@@ -1,0 +1,620 @@
+namespace js_blood_aot
+
+// ============================================================================
+// NaN-Boxing Bit Constants (IEEE-754 Quiet-NaN Encoding, 100% Zero-Unsafe)
+// ============================================================================
+
+/// Standard IEEE-754 positive quiet NaN bit pattern.
+pub const QNAN_PREFIX: u64 = 0x7FF8_0000_0000_0000u64
+
+/// Canonical quiet NaN returned when boxing any NaN `f64` so it never collides
+/// with negative quiet-NaN tag encodings (`0xFFF9_...`..`0xFFFF_...`).
+pub const CANONICAL_NAN_BITS: u64 = 0x7FF8_0000_0000_0000u64
+
+/// Top 16-bit tag mask for NaN-boxed 8-byte JS values.
+pub const TAG_MASK: u64 = 0xFFFF_0000_0000_0000u64
+
+/// Low 32-bit payload mask (`i32` SMI payload).
+pub const PAYLOAD_MASK_32: u64 = 0x0000_0000_FFFF_FFFFu64
+
+/// Low 48-bit payload mask (object/string handle payload).
+pub const PAYLOAD_MASK_48: u64 = 0x0000_FFFF_FFFF_FFFFu64
+
+/// Tag for unboxed 32-bit signed integer SMI (`TAG_INT32 | (v as u32)`).
+pub const TAG_INT32: u64 = 0xFFF9_0000_0000_0000u64
+
+/// Tag for JS boolean (`TAG_BOOL | 0` = false, `TAG_BOOL | 1` = true).
+pub const TAG_BOOL: u64 = 0xFFFA_0000_0000_0000u64
+
+/// Tag for JS `null`.
+pub const TAG_NULL: u64 = 0xFFFB_0000_0000_0000u64
+
+/// Tag for JS `undefined`.
+pub const TAG_UNDEFINED: u64 = 0xFFFC_0000_0000_0000u64
+
+/// Tag for JS object handle (`TAG_OBJECT | slot_base`).
+/// In `slots: [u64]`, `slots[slot_base]` stores the object's `shape_id: u64`
+/// and `slots[slot_base + 1 + slot_offset]` stores property slot `slot_offset`.
+pub const TAG_OBJECT: u64 = 0xFFFD_0000_0000_0000u64
+
+/// Tag for JS string handle (`TAG_STRING | string_id`).
+pub const TAG_STRING: u64 = 0xFFFE_0000_0000_0000u64
+
+/// Pre-encoded singleton tagged JS values.
+pub const VAL_FALSE: u64 = 0xFFFA_0000_0000_0000u64
+pub const VAL_TRUE: u64 = 0xFFFA_0000_0000_0001u64
+pub const VAL_NULL: u64 = 0xFFFB_0000_0000_0000u64
+pub const VAL_UNDEFINED: u64 = 0xFFFC_0000_0000_0000u64
+
+/// Maximum supported register count in a single Tier-2 compiled function.
+pub const MAX_REGS: u32 = 256u32
+
+/// Maximum supported bytecode PC for deopt encoding `-(pc + 1)`.
+pub const MAX_DEOPT_PC: u32 = 0x3FFF_FFFFu32
+
+// ============================================================================
+// Pure-Blood NaN-Boxing & Deopt Helpers
+// ============================================================================
+
+/// Box a 32-bit signed integer into an 8-byte NaN-boxed JS value.
+pub fn box_int32(v: i32) -> u64 {
+    TAG_INT32 | v.cast_unsigned().to_u64()
+}
+
+/// Test whether a NaN-boxed value carries `TAG_INT32`.
+pub fn is_int32(bits: u64) -> bool {
+    (bits & TAG_MASK) == TAG_INT32
+}
+
+/// Unbox a `TAG_INT32` value into an `i32`.
+pub fn unbox_int32(bits: u64) -> i32 {
+    (bits & PAYLOAD_MASK_32).to_u32().cast_signed()
+}
+
+/// Box an IEEE-754 `f64`, canonicalizing any NaN so it never forges a tag.
+pub fn box_float64(v: f64) -> u64 {
+    if std.f64.is_nan(v) {
+        CANONICAL_NAN_BITS
+    } else {
+        std.f64.to_bits(v)
+    }
+}
+
+/// Test whether a NaN-boxed value is an IEEE-754 `f64` (including canonical NaN).
+pub fn is_float64(bits: u64) -> bool {
+    (bits & TAG_MASK) < TAG_INT32
+}
+
+/// Unbox an IEEE-754 `f64` from its bit pattern.
+pub fn unbox_float64(bits: u64) -> f64 {
+    std.f64.from_bits(bits)
+}
+
+/// Box a boolean into a NaN-boxed JS value.
+pub fn box_bool(v: bool) -> u64 {
+    if v { VAL_TRUE } else { VAL_FALSE }
+}
+
+/// Test whether a NaN-boxed value is a boolean.
+pub fn is_bool(bits: u64) -> bool {
+    (bits & TAG_MASK) == TAG_BOOL
+}
+
+/// Unbox a boolean from a NaN-boxed JS value.
+pub fn unbox_bool(bits: u64) -> bool {
+    (bits & 1u64) != 0u64
+}
+
+/// Box an object slot-table base index into a NaN-boxed JS object handle.
+pub fn box_object(slot_base: u64) -> u64 {
+    TAG_OBJECT | (slot_base & PAYLOAD_MASK_48)
+}
+
+/// Test whether a NaN-boxed value is an object handle.
+pub fn is_object(bits: u64) -> bool {
+    (bits & TAG_MASK) == TAG_OBJECT
+}
+
+/// Extract the 48-bit slot-table base index from a NaN-boxed object handle.
+pub fn unbox_object_base(bits: u64) -> u64 {
+    bits & PAYLOAD_MASK_48
+}
+
+/// Encode a deoptimization bytecode PC as the negative `js_entry` return status `-(pc + 1)`.
+pub fn encode_deopt_pc(pc: u32) -> i64 {
+    0i64 - (pc.to_i64() + 1i64)
+}
+
+/// Decode a negative `js_entry` return status back into its deoptimization bytecode PC.
+pub fn decode_deopt_pc(status: i64) -> Option<u32> {
+    if status < 0i64 {
+        let raw = (0i64 - status) - 1i64
+        if raw >= 0i64 && raw <= MAX_DEOPT_PC.to_i64() {
+            return .Some(raw.to_u32())
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Typed JS/RegIR & IC Feedback Snapshot IR
+// ============================================================================
+
+/// Kind of entry-level IC specialization guard recorded by Tier-0 feedback.
+@derive(Copy, Eq, Show)
+pub enum IcGuardKind {
+    Int32
+    Float64
+    Shape { expected_shape: u64 }
+    HostBrand { brand_min: u32, brand_max: u32 }
+}
+
+/// Function-entry IC specialization guard.
+@derive(Copy, Eq, Show)
+pub struct IcGuard {
+    pub kind: IcGuardKind
+    pub reg: u32
+    pub deopt_pc: u32
+}
+
+/// Representation of the register returned by `Term.Return`.
+@derive(Copy, Eq, Show)
+pub enum ReturnKind {
+    Tagged
+    Int32
+    Float64
+}
+
+/// Typed 3-address Register IR operation.
+@derive(Eq, Show)
+pub enum Op {
+    /// Load unboxed `i32` constant into `i<dst>`.
+    ConstI32 { dst: u32, val: i32 }
+    /// Load unboxed `f64` constant (exact IEEE-754 bits) into `f<dst>`.
+    ConstF64 { dst: u32, bits: u64 }
+    /// Load NaN-boxed `u64` constant into `r<dst>`.
+    ConstTagged { dst: u32, bits: u64 }
+    /// Copy NaN-boxed `u64` register `r<src>` -> `r<dst>`.
+    Move { dst: u32, src: u32 }
+    /// Copy unboxed `i32` register `i<src>` -> `i<dst>`.
+    MoveI32 { dst: u32, src: u32 }
+    /// Copy unboxed `f64` register `f<src>` -> `f<dst>`.
+    MoveF64 { dst: u32, src: u32 }
+    /// Convert unboxed `i32` (`i<src>`) to exact IEEE-754 `f64` (`f<dst>`).
+    Int32ToF64 { dst: u32, src: u32 }
+
+    /// Guard that `r<reg>` holds `TAG_INT32`; otherwise deopt at `deopt_pc`.
+    GuardInt32 { reg: u32, deopt_pc: u32 }
+    /// Guard that `r<reg>` holds an IEEE-754 `f64`; otherwise deopt at `deopt_pc`.
+    GuardFloat64 { reg: u32, deopt_pc: u32 }
+    /// Guard that `r<obj_reg>` is `TAG_OBJECT` with `slots[base] == expected_shape`.
+    GuardShape { obj_reg: u32, expected_shape: u64, deopt_pc: u32 }
+
+    /// Box unboxed `i<src>` -> NaN-boxed `r<dst>`.
+    BoxInt32 { dst: u32, src: u32 }
+    /// Guard & unbox NaN-boxed `r<src>` -> unboxed `i<dst>`.
+    UnboxInt32 { dst: u32, src: u32, deopt_pc: u32 }
+    /// Box unboxed `f<src>` -> NaN-boxed `r<dst>`.
+    BoxFloat64 { dst: u32, src: u32 }
+    /// Guard & unbox NaN-boxed `r<src>` -> unboxed `f<dst>`.
+    UnboxFloat64 { dst: u32, src: u32, deopt_pc: u32 }
+
+    /// Checked `i32` addition; deopts at `deopt_pc` on signed 32-bit overflow.
+    AddI32Ovf { dst: u32, lhs: u32, rhs: u32, deopt_pc: u32 }
+    /// Checked `i32` subtraction; deopts at `deopt_pc` on signed 32-bit overflow.
+    SubI32Ovf { dst: u32, lhs: u32, rhs: u32, deopt_pc: u32 }
+    /// Checked `i32` multiplication; deopts at `deopt_pc` on signed 32-bit overflow.
+    MulI32Ovf { dst: u32, lhs: u32, rhs: u32, deopt_pc: u32 }
+
+    /// Unboxed IEEE-754 `f64` arithmetic.
+    AddF64 { dst: u32, lhs: u32, rhs: u32 }
+    SubF64 { dst: u32, lhs: u32, rhs: u32 }
+    MulF64 { dst: u32, lhs: u32, rhs: u32 }
+    DivF64 { dst: u32, lhs: u32, rhs: u32 }
+
+    /// Wrapping 32-bit JS bitwise & shift operations (`@overflow(wrap)` helpers).
+    BitAnd { dst: u32, lhs: u32, rhs: u32 }
+    BitOr { dst: u32, lhs: u32, rhs: u32 }
+    BitXor { dst: u32, lhs: u32, rhs: u32 }
+    Shl { dst: u32, lhs: u32, rhs: u32 }
+    Shr { dst: u32, lhs: u32, rhs: u32 }
+
+    /// Unboxed comparisons producing `1i32` (true) or `0i32` (false) in `i<dst>`.
+    LtI32 { dst: u32, lhs: u32, rhs: u32 }
+    LeI32 { dst: u32, lhs: u32, rhs: u32 }
+    EqI32 { dst: u32, lhs: u32, rhs: u32 }
+    LtF64 { dst: u32, lhs: u32, rhs: u32 }
+
+    /// Shape-guarded object slot read: `r<dst> = slots[base + 1 + slot_offset]`.
+    LoadSlot { dst: u32, obj_reg: u32, slot_offset: u32, deopt_pc: u32 }
+    /// Shape-guarded object slot write: `slots[base + 1 + slot_offset] = r<src>`.
+    StoreSlot { obj_reg: u32, slot_offset: u32, src: u32, deopt_pc: u32 }
+
+    /// Bounds-checked `Float64Array` / `[f64]` read: `f<dst> = f64_buf[base_offset + i<idx_reg>]`.
+    LoadTypedF64 { dst: u32, idx_reg: u32, base_offset: u32, deopt_pc: u32 }
+    /// Bounds-checked `Float64Array` / `[f64]` write: `f64_buf[base_offset + i<idx_reg>] = f<src>`.
+    StoreTypedF64 { idx_reg: u32, base_offset: u32, src: u32, deopt_pc: u32 }
+
+    /// Direct recursive self-call (`i32_fast` passes & returns unboxed `i32` scalars directly).
+    CallSelf { dst: u32, arg_regs: Vec<u32>, i32_fast: bool, deopt_pc: u32 }
+
+    /// Ladybird `#19821` / Sprint 18B `HostMemberSpec` direct host entry.
+    /// Brand-checks `slots[receiver_base]` against `[brand_min, brand_max]`.
+    /// When `inline_slot` is `.Some(slot)`, reads `slots[receiver_base + 1 + slot]` inline;
+    /// otherwise deopts cleanly to `deopt_pc` for full host DOM dispatch.
+    CallHostDirect {
+        dst: u32
+        native_id: u32
+        member_name: str
+        receiver_reg: u32
+        arg_regs: Vec<u32>
+        brand_min: u32
+        brand_max: u32
+        inline_slot: Option<u32>
+        deopt_pc: u32
+    }
+}
+
+/// Construct a `ConstF64` operation from an `f64` value.
+pub fn op_const_f64(dst: u32, val: f64) -> Op {
+    .ConstF64 { dst, bits: box_float64(val) }
+}
+
+/// Basic block terminator.
+@derive(Copy, Eq, Show)
+pub enum Term {
+    Jump { target: u32 }
+    Branch { cond_reg: u32, cond_is_i32: bool, then_bb: u32, else_bb: u32 }
+    Return { reg: u32, kind: ReturnKind }
+    Deopt { pc: u32 }
+}
+
+/// Basic block in a CFG.
+@derive(Eq, Show)
+pub struct Block {
+    pub id: u32
+    pub ops: Vec<Op>
+    pub term: Term
+}
+
+/// Complete Tier-2 compilation unit snapshot from Tier-0 Register VM + IC feedback.
+@derive(Eq, Show)
+pub struct FnSpec {
+    pub name: str
+    pub reg_count: u32
+    pub arg_count: u32
+    pub blocks: Vec<Block>
+    pub ic_guards: Vec<IcGuard>
+    pub source_hash: u64
+    pub ic_profile_hash: u64
+}
+
+// ============================================================================
+// Deterministic Canonical Serialization (for Content-Addressed Caching)
+// ============================================================================
+
+priv fn push_str_lp(mut buf: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    buf.push_u32_le(raw.len.to_u32())
+    buf.push_bytes(raw)
+}
+
+priv fn push_u32_vec(mut buf: std.bytes.Bytes, xs: [u32]) {
+    buf.push_u32_le(xs.len.to_u32())
+    for x in xs {
+        buf.push_u32_le(x)
+    }
+}
+
+priv fn encode_guard(mut buf: std.bytes.Bytes, g: IcGuard) {
+    buf.push_u32_le(g.reg)
+    buf.push_u32_le(g.deopt_pc)
+    match g.kind {
+        .Int32 => buf.push_byte(1u8)
+        .Float64 => buf.push_byte(2u8)
+        .Shape { expected_shape } => {
+            buf.push_byte(3u8)
+            buf.push_u64_le(expected_shape)
+        }
+        .HostBrand { brand_min, brand_max } => {
+            buf.push_byte(4u8)
+            buf.push_u32_le(brand_min)
+            buf.push_u32_le(brand_max)
+        }
+    }
+}
+
+priv fn encode_op(mut buf: std.bytes.Bytes, op: Op) {
+    match op {
+        .ConstI32 { dst, val } => {
+            buf.push_byte(1u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(val.cast_unsigned())
+        }
+        .ConstF64 { dst, bits } => {
+            buf.push_byte(2u8)
+            buf.push_u32_le(dst)
+            buf.push_u64_le(bits)
+        }
+        .ConstTagged { dst, bits } => {
+            buf.push_byte(3u8)
+            buf.push_u32_le(dst)
+            buf.push_u64_le(bits)
+        }
+        .Move { dst, src } => {
+            buf.push_byte(4u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(src)
+        }
+        .MoveI32 { dst, src } => {
+            buf.push_byte(5u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(src)
+        }
+        .MoveF64 { dst, src } => {
+            buf.push_byte(6u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(src)
+        }
+        .Int32ToF64 { dst, src } => {
+            buf.push_byte(7u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(src)
+        }
+        .GuardInt32 { reg, deopt_pc } => {
+            buf.push_byte(8u8)
+            buf.push_u32_le(reg)
+            buf.push_u32_le(deopt_pc)
+        }
+        .GuardFloat64 { reg, deopt_pc } => {
+            buf.push_byte(9u8)
+            buf.push_u32_le(reg)
+            buf.push_u32_le(deopt_pc)
+        }
+        .GuardShape { obj_reg, expected_shape, deopt_pc } => {
+            buf.push_byte(10u8)
+            buf.push_u32_le(obj_reg)
+            buf.push_u64_le(expected_shape)
+            buf.push_u32_le(deopt_pc)
+        }
+        .BoxInt32 { dst, src } => {
+            buf.push_byte(11u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(src)
+        }
+        .UnboxInt32 { dst, src, deopt_pc } => {
+            buf.push_byte(12u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(src)
+            buf.push_u32_le(deopt_pc)
+        }
+        .BoxFloat64 { dst, src } => {
+            buf.push_byte(13u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(src)
+        }
+        .UnboxFloat64 { dst, src, deopt_pc } => {
+            buf.push_byte(14u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(src)
+            buf.push_u32_le(deopt_pc)
+        }
+        .AddI32Ovf { dst, lhs, rhs, deopt_pc } => {
+            buf.push_byte(15u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(lhs)
+            buf.push_u32_le(rhs)
+            buf.push_u32_le(deopt_pc)
+        }
+        .SubI32Ovf { dst, lhs, rhs, deopt_pc } => {
+            buf.push_byte(16u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(lhs)
+            buf.push_u32_le(rhs)
+            buf.push_u32_le(deopt_pc)
+        }
+        .MulI32Ovf { dst, lhs, rhs, deopt_pc } => {
+            buf.push_byte(17u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(lhs)
+            buf.push_u32_le(rhs)
+            buf.push_u32_le(deopt_pc)
+        }
+        .AddF64 { dst, lhs, rhs } => {
+            buf.push_byte(18u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(lhs)
+            buf.push_u32_le(rhs)
+        }
+        .SubF64 { dst, lhs, rhs } => {
+            buf.push_byte(19u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(lhs)
+            buf.push_u32_le(rhs)
+        }
+        .MulF64 { dst, lhs, rhs } => {
+            buf.push_byte(20u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(lhs)
+            buf.push_u32_le(rhs)
+        }
+        .DivF64 { dst, lhs, rhs } => {
+            buf.push_byte(21u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(lhs)
+            buf.push_u32_le(rhs)
+        }
+        .BitAnd { dst, lhs, rhs } => {
+            buf.push_byte(22u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(lhs)
+            buf.push_u32_le(rhs)
+        }
+        .BitOr { dst, lhs, rhs } => {
+            buf.push_byte(23u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(lhs)
+            buf.push_u32_le(rhs)
+        }
+        .BitXor { dst, lhs, rhs } => {
+            buf.push_byte(24u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(lhs)
+            buf.push_u32_le(rhs)
+        }
+        .Shl { dst, lhs, rhs } => {
+            buf.push_byte(25u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(lhs)
+            buf.push_u32_le(rhs)
+        }
+        .Shr { dst, lhs, rhs } => {
+            buf.push_byte(26u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(lhs)
+            buf.push_u32_le(rhs)
+        }
+        .LtI32 { dst, lhs, rhs } => {
+            buf.push_byte(27u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(lhs)
+            buf.push_u32_le(rhs)
+        }
+        .LeI32 { dst, lhs, rhs } => {
+            buf.push_byte(28u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(lhs)
+            buf.push_u32_le(rhs)
+        }
+        .EqI32 { dst, lhs, rhs } => {
+            buf.push_byte(29u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(lhs)
+            buf.push_u32_le(rhs)
+        }
+        .LtF64 { dst, lhs, rhs } => {
+            buf.push_byte(30u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(lhs)
+            buf.push_u32_le(rhs)
+        }
+        .LoadSlot { dst, obj_reg, slot_offset, deopt_pc } => {
+            buf.push_byte(31u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(obj_reg)
+            buf.push_u32_le(slot_offset)
+            buf.push_u32_le(deopt_pc)
+        }
+        .StoreSlot { obj_reg, slot_offset, src, deopt_pc } => {
+            buf.push_byte(32u8)
+            buf.push_u32_le(obj_reg)
+            buf.push_u32_le(slot_offset)
+            buf.push_u32_le(src)
+            buf.push_u32_le(deopt_pc)
+        }
+        .LoadTypedF64 { dst, idx_reg, base_offset, deopt_pc } => {
+            buf.push_byte(33u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(idx_reg)
+            buf.push_u32_le(base_offset)
+            buf.push_u32_le(deopt_pc)
+        }
+        .StoreTypedF64 { idx_reg, base_offset, src, deopt_pc } => {
+            buf.push_byte(34u8)
+            buf.push_u32_le(idx_reg)
+            buf.push_u32_le(base_offset)
+            buf.push_u32_le(src)
+            buf.push_u32_le(deopt_pc)
+        }
+        .CallSelf { dst, arg_regs, i32_fast, deopt_pc } => {
+            buf.push_byte(35u8)
+            buf.push_u32_le(dst)
+            buf.push_byte(if i32_fast { 1u8 } else { 0u8 })
+            buf.push_u32_le(deopt_pc)
+            push_u32_vec(mut buf, arg_regs)
+        }
+        .CallHostDirect {
+            dst,
+            native_id,
+            member_name,
+            receiver_reg,
+            arg_regs,
+            brand_min,
+            brand_max,
+            inline_slot,
+            deopt_pc,
+        } => {
+            buf.push_byte(36u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(native_id)
+            push_str_lp(mut buf, member_name)
+            buf.push_u32_le(receiver_reg)
+            push_u32_vec(mut buf, arg_regs)
+            buf.push_u32_le(brand_min)
+            buf.push_u32_le(brand_max)
+            match inline_slot {
+                .Some(s) => {
+                    buf.push_byte(1u8)
+                    buf.push_u32_le(s)
+                }
+                .None => buf.push_byte(0u8)
+            }
+            buf.push_u32_le(deopt_pc)
+        }
+    }
+}
+
+priv fn encode_term(mut buf: std.bytes.Bytes, term: Term) {
+    match term {
+        .Jump { target } => {
+            buf.push_byte(1u8)
+            buf.push_u32_le(target)
+        }
+        .Branch { cond_reg, cond_is_i32, then_bb, else_bb } => {
+            buf.push_byte(2u8)
+            buf.push_u32_le(cond_reg)
+            buf.push_byte(if cond_is_i32 { 1u8 } else { 0u8 })
+            buf.push_u32_le(then_bb)
+            buf.push_u32_le(else_bb)
+        }
+        .Return { reg, kind } => {
+            buf.push_byte(3u8)
+            buf.push_u32_le(reg)
+            let k = match kind {
+                .Tagged => 0u8
+                .Int32 => 1u8
+                .Float64 => 2u8
+            }
+            buf.push_byte(k)
+        }
+        .Deopt { pc } => {
+            buf.push_byte(4u8)
+            buf.push_u32_le(pc)
+        }
+    }
+}
+
+/// Produce a deterministic canonical byte representation of `FnSpec` for hashing.
+pub fn encode_fn_canonical(spec: FnSpec) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_str("JST2IR1")
+    push_str_lp(mut buf, spec.name)
+    buf.push_u32_le(spec.reg_count)
+    buf.push_u32_le(spec.arg_count)
+    buf.push_u64_le(spec.source_hash)
+    buf.push_u64_le(spec.ic_profile_hash)
+    buf.push_u32_le(spec.ic_guards.len().to_u32())
+    for g in spec.ic_guards {
+        encode_guard(mut buf, g)
+    }
+    buf.push_u32_le(spec.blocks.len().to_u32())
+    for b in spec.blocks {
+        buf.push_u32_le(b.id)
+        buf.push_u32_le(b.ops.len().to_u32())
+        for op in b.ops {
+            encode_op(mut buf, op)
+        }
+        encode_term(mut buf, b.term)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
