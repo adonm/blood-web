@@ -1,0 +1,361 @@
+namespace dev
+
+// ---------------------------------------------------------------------------
+// Unit tests for tools/dev: CLI parsing, suite matching, .any.js wrapping,
+// HTML escaping, JSON report round-trip, diff/regression detection,
+// changed-package discovery, worktree validation, and stale-binary detection.
+// ---------------------------------------------------------------------------
+
+test "parse_wpt_args defaults and flags" {
+    let def = parse_wpt_args([], "/repo", "/up", 12u64)
+    let .Ok(c0) = def else {
+        assert(false)
+        return
+    }
+    assert(c0.mode == "dev")
+    assert(c0.corpus == "auto")
+    assert(c0.jobs == 12u64)
+    assert(c0.timeout_s == 8.0)
+    assert(c0.testharness == "shim")
+    assert(c0.upstream_dir == "/up")
+    assert(c0.canary_path == "/repo/scripts/wpt_canary.json")
+
+    let full = parse_wpt_args(
+        [
+            "--release",
+            "--no-build",
+            "--corpus=round2",
+            "--suite",
+            "css-nesting,fetch/request",
+            "--filter",
+            "cssom",
+            "--diff",
+            "/tmp/base.json",
+            "--fail-on-regression",
+            "--json=/tmp/out.json",
+            "--jobs",
+            "6",
+            "--timeout=12.5",
+            "--testharness",
+            "real",
+            "--upstream-dir",
+            "/custom/up",
+        ],
+        "/repo",
+        "/up",
+        8u64,
+    )
+    let .Ok(c1) = full else {
+        assert(false)
+        return
+    }
+    assert(c1.mode == "release")
+    assert(c1.no_build)
+    assert(c1.corpus == "round2")
+    assert(c1.suite == "css-nesting,fetch/request")
+    assert(c1.filter == "cssom")
+    assert(c1.diff_baseline == "/tmp/base.json")
+    assert(c1.fail_on_regression)
+    assert(c1.json_out == "/tmp/out.json")
+    assert(c1.jobs == 6u64)
+    assert(c1.timeout_s == 12.5)
+    assert(c1.testharness == "real")
+    assert(c1.upstream_dir == "/custom/up")
+
+    let clash = parse_wpt_args(["--dev", "--fast"], "/repo", "/up", 4u64)
+    assert(clash.is_err())
+    let bad_corpus = parse_wpt_args(["--corpus", "bogus"], "/repo", "/up", 4u64)
+    assert(bad_corpus.is_err())
+    let bad_jobs = parse_wpt_args(["--jobs", "0"], "/repo", "/up", 4u64)
+    assert(bad_jobs.is_err())
+}
+
+test "suite matching supports category, suite, subsuite, prefix, and comma lists" {
+    let e_css = WptTestEntry {
+        corpus: "round2"
+        path: "css/css-nesting/cssom.html"
+        suite: "css-nesting"
+        subsuite: "css-nesting"
+        category: "css"
+    }
+    let e_fetch = WptTestEntry {
+        corpus: "round2"
+        path: "fetch/api/request/request-init.any.js"
+        suite: "fetch/request"
+        subsuite: "fetch/request"
+        category: "webapi"
+    }
+    let e_dom = WptTestEntry {
+        corpus: "round2"
+        path: "dom/nodes/moveBefore/modal-dialog.html"
+        suite: "dom/nodes"
+        subsuite: "dom/nodes/moveBefore"
+        category: "dom"
+    }
+
+    assert(match_suite_entry(e_css, ""))
+    assert(match_suite_entry(e_css, "all"))
+    assert(match_suite_entry(e_css, "css"))
+    assert(match_suite_entry(e_css, "css-nesting"))
+    assert(match_suite_entry(e_css, "fetch, css-nesting"))
+    assert(!match_suite_entry(e_css, "webapi"))
+
+    assert(match_suite_entry(e_fetch, "fetch"))
+    assert(match_suite_entry(e_fetch, "fetch/request"))
+    assert(match_suite_entry(e_fetch, "webapi"))
+    assert(!match_suite_entry(e_fetch, "css"))
+
+    assert(match_suite_entry(e_dom, "dom/nodes/moveBefore"))
+    assert(match_suite_entry(e_dom, "dom"))
+}
+
+test "any.js wrapping extracts META scripts, title, and escapes closing script tags" {
+    let src = "// META: title=Custom Title Test\n// META: script=/common/utils.js\n// META: script=resources/helper.js\ntest(() => { const s = '</SCRIPT>'; assert_true(s.length > 0); }, 'ok');\n"
+    let html = wrap_js_test("streams/readable/general.any.js", src)
+
+    assert(html.contains("<title>Custom Title Test</title>"))
+    assert(html.contains("<script src=\"/resources/testharness.js\"></script>"))
+    assert(html.contains("<script src=\"/common/utils.js\"></script>"))
+    assert(html.contains("<script src=\"resources/helper.js\"></script>"))
+    assert(html.contains("<\\/SCRIPT>"))
+    assert(!html.contains("'</SCRIPT>'"))
+
+    let no_title = wrap_js_test("fetch/api/basic.window.js", "test(() => {}, 'a');")
+    assert(no_title.contains("<title>basic.window.js</title>"))
+}
+
+test "escape_inline_script handles mixed case closing tags" {
+    let escaped = escape_inline_script("var a = '</script>'; var b = '</ScRiPt>';")
+    assert(escaped == "var a = '<\\/script>'; var b = '<\\/ScRiPt>';")
+}
+
+test "report JSON round-trip and diff/regression detection" {
+    let base_pass = FileResult {
+        path: "css/a.html"
+        suite: "css-nesting"
+        subsuite: "css-nesting"
+        category: "css"
+        has_category: true
+        corpus: "round2"
+        elapsed_ms: 12.4
+        harness_error: .None
+        subtests: [
+            SubtestResult { name: "t1", status: "PASS", message: "" },
+            SubtestResult { name: "t2", status: "PASS", message: "" },
+        ]
+    }
+    let base_fail = FileResult {
+        path: "css/b.html"
+        suite: "css-nesting"
+        subsuite: "css-nesting"
+        category: "css"
+        has_category: true
+        corpus: "round2"
+        elapsed_ms: 15.0
+        harness_error: .None
+        subtests: [
+            SubtestResult { name: "t1", status: "PASS", message: "" },
+            SubtestResult { name: "t2", status: "FAIL", message: "mismatch" },
+        ]
+    }
+    let base_partial = FileResult {
+        path: "css/c.html"
+        suite: "css-nesting"
+        subsuite: "css-nesting"
+        category: "css"
+        has_category: true
+        corpus: "round2"
+        elapsed_ms: 20.0
+        harness_error: .None
+        subtests: [
+            SubtestResult { name: "t1", status: "PASS", message: "" },
+            SubtestResult { name: "t2", status: "FAIL", message: "err" },
+            SubtestResult { name: "t3", status: "FAIL", message: "err2" },
+        ]
+    }
+
+    let base_report = build_summary_report(
+        [base_pass.clone(), base_fail.clone(), base_partial.clone()],
+        ReportMeta {
+            bin_path: "/bin/wpt-runner-dev"
+            mode: "dev"
+            corpus_label: "round2"
+            suite_filter: "css-nesting"
+            th_mode: "shim"
+        },
+        1.25,
+        6u64,
+    )
+    assert(base_report.total_files == 3u64)
+    assert(base_report.files_all_pass == 1u64)
+    assert(base_report.files_partial == 2u64)
+    assert(base_report.total_subtests == 7u64)
+    assert(base_report.subtests_pass == 4u64)
+
+    let encoded = report_to_pretty_json(base_report)
+    assert(encoded.contains("\"files_all_pass\": 1"))
+    assert(encoded.contains("\"subtests_pass\": 4"))
+    let decoded_res = parse_report_files_json(encoded)
+    assert(decoded_res.is_ok())
+    let decoded = decoded_res.ok() ?? []
+    assert(decoded.len() == 3u64)
+
+    let bmap: Map<str, FileResult> = Map.new()
+    for d in decoded {
+        bmap.insert(d.path.clone(), d.clone())
+    }
+
+    // Current run: a.html regressed, b.html gained, c.html improved partial (1->2), d.html new
+    let cur_a = FileResult {
+        subtests: [
+            SubtestResult { name: "t1", status: "PASS", message: "" },
+            SubtestResult { name: "t2", status: "FAIL", message: "boom" },
+        ]
+        ..base_pass.clone()
+    }
+    let cur_b = FileResult {
+        subtests: [
+            SubtestResult { name: "t1", status: "PASS", message: "" },
+            SubtestResult { name: "t2", status: "PASS", message: "" },
+        ]
+        ..base_fail.clone()
+    }
+    let cur_c = FileResult {
+        subtests: [
+            SubtestResult { name: "t1", status: "PASS", message: "" },
+            SubtestResult { name: "t2", status: "PASS", message: "" },
+            SubtestResult { name: "t3", status: "FAIL", message: "err2" },
+        ]
+        ..base_partial.clone()
+    }
+    let cur_d = FileResult {
+        path: "css/d.html"
+        suite: "css-nesting"
+        subsuite: "css-nesting"
+        category: "css"
+        has_category: true
+        corpus: "round2"
+        elapsed_ms: 5.0
+        harness_error: .None
+        subtests: [SubtestResult { name: "t1", status: "PASS", message: "" }]
+    }
+
+    let diff = compute_diff([cur_a, cur_b, cur_c, cur_d], bmap)
+    assert(diff.gained.len() == 1u64)
+    assert(diff.gained[0].path == "css/b.html")
+    assert(diff.regressed.len() == 1u64)
+    assert(diff.regressed[0].path == "css/a.html")
+    assert(diff.partial_improved.len() == 1u64)
+    assert(diff.partial_improved[0].result.path == "css/c.html")
+    assert(diff.partial_regressed.len() == 0u64)
+    assert(diff.new_files == 1u64)
+    assert(diff.sub_delta_pass == 1)
+}
+
+test "worktree validation and changed-package extraction" {
+    assert(validate_worktree_name("s18-blood-tools"))
+    assert(validate_worktree_name("feat/my_branch.1"))
+    assert(!validate_worktree_name(""))
+    assert(!validate_worktree_name("../escape"))
+    assert(!validate_worktree_name("bad name"))
+    assert(worktree_safe_db_name("feat/sub/branch") == "feat__sub__branch")
+
+    let manifests: Set<str> = Set.new()
+    manifests.insert("pkg/js")
+    manifests.insert("tools/dev")
+    let changed: Vec<str> = [
+        "README.md",
+        "pkg/js/vm.blood",
+        "pkg/js/parser.blood",
+        "tools/dev/wpt.blood",
+        "tools/unknown/foo.blood",
+    ]
+    let pkgs = extract_changed_packages(changed, manifests)
+    assert(pkgs.len() == 2u64)
+    assert(pkgs[0] == "pkg/js")
+    assert(pkgs[1] == "tools/dev")
+}
+
+test "stale-binary detection detects missing and outdated binaries" {
+    provide { std.sys.MemFs() } {
+        let root = "/repo"
+        let pkg_dir = "/repo/pkg/demo"
+        let src_file = "/repo/pkg/demo/lib.blood"
+        let bin_file = "/repo/runner"
+        let ok_dir = (try std.sys.Fs.make_dir_all(pkg_dir)).is_ok()
+        assert(ok_dir)
+        let ok_src = (try std.sys.write_text(src_file, "namespace demo\n")).is_ok()
+        assert(ok_src)
+
+        // Missing binary is always stale
+        assert(binary_is_stale(root, bin_file))
+
+        // Binary written with newer mtime than source file is fresh
+        let ok_bin = (try std.sys.write_text(bin_file, "bin")).is_ok()
+        assert(ok_bin)
+        let ok_t1 = (try std.sys.Fs.set_times(
+            src_file,
+            .Omit,
+            .At { value: std.time.Timestamp { ns: 1_000_000_000 } },
+        )).is_ok()
+        assert(ok_t1)
+        let ok_t2 = (try std.sys.Fs.set_times(
+            bin_file,
+            .Omit,
+            .At { value: std.time.Timestamp { ns: 2_000_000_000 } },
+        )).is_ok()
+        assert(ok_t2)
+        assert(!binary_is_stale(root, bin_file))
+
+        // Source modified after binary makes it stale again
+        let ok_t3 = (try std.sys.Fs.set_times(
+            src_file,
+            .Omit,
+            .At { value: std.time.Timestamp { ns: 3_000_000_000 } },
+        )).is_ok()
+        assert(ok_t3)
+        assert(binary_is_stale(root, bin_file))
+    }
+}
+
+test "pure-Blood cache scan discovers newest parent Blood K2 store from origin JSON" {
+    provide { std.sys.MemFs() } {
+        let main_root = "/work/blood-web"
+        let cache_root = "/cache/blood/v1/ws"
+        let ws_a = "/cache/blood/v1/ws/hash-a"
+        let ws_b = "/cache/blood/v1/ws/hash-b"
+        let db_old = "$ws_a/store-old"
+        let db_new = "$ws_a/store-new"
+        let db_other = "$ws_b/store-other"
+
+        assert((try std.sys.Fs.make_dir_all(main_root)).is_ok())
+        assert((try std.sys.Fs.make_dir_all("$db_old/k2")).is_ok())
+        assert((try std.sys.Fs.make_dir_all("$db_new/k2")).is_ok())
+        assert((try std.sys.Fs.make_dir_all("$db_other/k2")).is_ok())
+
+        assert((try std.sys.write_text("$ws_a/origin", "{\"physical_path\":\"/work/blood-web\"}")).is_ok())
+        assert((try std.sys.write_text("$ws_b/origin", "{\"physical_path\":\"/work/other\"}")).is_ok())
+
+        assert((try std.sys.Fs.set_times("$db_old/k2", .Omit, .At { value: std.time.Timestamp { ns: 100 } })).is_ok())
+        assert((try std.sys.Fs.set_times("$db_new/k2", .Omit, .At { value: std.time.Timestamp { ns: 500 } })).is_ok())
+        assert((try std.sys.Fs.set_times("$db_other/k2", .Omit, .At { value: std.time.Timestamp { ns: 999 } })).is_ok())
+
+        let found = find_parent_blood_db_in_cache(cache_root, main_root)
+        assert(found == .Some(db_new))
+    }
+}
+
+test "resolve_program_in_path resolves host binaries from augmented PATH" {
+    provide { std.sys.MemFs() } {
+        assert((try std.sys.Fs.make_dir_all("/thorn/bin")).is_ok())
+        assert((try std.sys.Fs.make_dir_all("/usr/bin")).is_ok())
+        assert((try std.sys.write_text("/thorn/bin/blood", "bin")).is_ok())
+        assert((try std.sys.write_text("/usr/bin/git", "bin")).is_ok())
+
+        let path_val = "/thorn/bin:/usr/bin"
+        assert(resolve_program_in_path("blood", path_val) == "/thorn/bin/blood")
+        assert(resolve_program_in_path("git", path_val) == "/usr/bin/git")
+        assert(resolve_program_in_path("/abs/tool", path_val) == "/abs/tool")
+        assert(resolve_program_in_path("missing", path_val) == "missing")
+    }
+}
