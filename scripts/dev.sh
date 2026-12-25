@@ -23,8 +23,17 @@ done
 export PATH
 
 export BLOOD_DAEMON="${BLOOD_DAEMON:-1}"
-export BLOOD_JOBS="${BLOOD_JOBS:-2}"
+export BLOOD_JOBS="${BLOOD_JOBS:-8}"
 export PYTHONDONTWRITEBYTECODE=1
+
+# If this worktree has a reflink-seeded external Blood K2 store, use it automatically
+# so parallel swarm worktrees share warm caches with zero contention or cold builds.
+if [ -z "${BLOOD_DB:-}" ] && [ -f "$ROOT/.tmp/blood-db.path" ]; then
+  _seeded_db="$(cat "$ROOT/.tmp/blood-db.path")"
+  if [ -n "$_seeded_db" ] && [ -d "$_seeded_db" ]; then
+    export BLOOD_DB="$_seeded_db"
+  fi
+fi
 
 PURE_PKGS=(pkg/html pkg/css pkg/layout pkg/paint pkg/webidl pkg/web-cap pkg/browser-ipc pkg/js)
 IO_PKGS=(pkg/web-storage pkg/browser)
@@ -45,36 +54,83 @@ Core workspace commands:
   verify                 Full CI gate: version, fetch, check, lint, test
 
 Fast WPT & swarm commands:
-  wpt-build [--fast|--release]
-                         Build workspace tools/wpt-runner into .tmp/wpt-runner-{fast,release}
-                         (--fast: --opt 1 --lto off, default; --release: full LTO release)
+  wpt-build [--dev|--fast|--release]
+                         Build workspace tools/wpt-runner into .tmp/wpt-runner-{dev,fast,release}
+                         (--dev: --dev fastest inner-loop, default; --fast: --opt 1 --lto off; --release: full LTO)
   wpt [options]          Unified WPT runner (auto-builds stale runner; see `dev.sh wpt --help`)
                          Supports --smoke, --failing-from <prev.json>, --diff <base.json>,
                          --fail-on-regression, --suite <list>, --filter <substr>, --corpus
   worktree <name> [ref]  Create isolated swarm worktree at ../.blood-web-wt/<name> from [ref] (default: main)
+                         Reflink-seeds .tmp/blood-db from main workspace cache for instant warm builds
   worktree-clean <name> [--force]
                          Remove swarm worktree ../.blood-web-wt/<name> and delete its branch
 EOF
 }
 
-resolve_worktree_base() {
-  local common_dir main_root
+resolve_main_root() {
+  local common_dir
   common_dir="$(git rev-parse --git-common-dir)"
   if [[ "$common_dir" != /* ]]; then
     common_dir="$ROOT/$common_dir"
   fi
-  main_root="$(cd "$common_dir/.." && pwd)"
+  (cd "$common_dir/.." && pwd)
+}
+
+resolve_worktree_base() {
+  local main_root
+  main_root="$(resolve_main_root)"
   printf '%s/.blood-web-wt\n' "$(dirname "$main_root")"
 }
 
+find_parent_blood_db() {
+  local main_root="$1"
+  if [ -n "${BLOOD_DB:-}" ] && [ -d "${BLOOD_DB}/k2" ]; then
+    printf '%s\n' "$BLOOD_DB"
+    return 0
+  fi
+  if [ -d "$main_root/.tmp/blood-db/k2" ]; then
+    printf '%s\n' "$main_root/.tmp/blood-db"
+    return 0
+  fi
+  local cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/ws"
+  if [ -d "$cache_root" ]; then
+    python3 - "$cache_root" "$main_root" <<'PY'
+import json, os, sys
+from pathlib import Path
+cache_root, main_root = Path(sys.argv[1]), os.path.realpath(sys.argv[2])
+best = None
+best_mtime = -1.0
+for ws in cache_root.iterdir():
+    origin = ws / "origin"
+    if not origin.is_file():
+        continue
+    try:
+        meta = json.loads(origin.read_text(encoding="utf-8"))
+    except Exception:
+        continue
+    if os.path.realpath(str(meta.get("physical_path", ""))) != main_root:
+        continue
+    for sub in ws.iterdir():
+        if sub.is_dir() and (sub / "k2").is_dir():
+            mt = (sub / "k2").stat().st_mtime
+            if mt > best_mtime:
+                best_mtime = mt
+                best = sub
+if best is not None:
+    print(best)
+PY
+  fi
+}
+
 cmd_wpt_build() {
-  local mode="fast"
+  local mode="dev"
   while [ $# -gt 0 ]; do
     case "$1" in
+      --dev) mode="dev" ;;
       --fast) mode="fast" ;;
       --release) mode="release" ;;
       -h|--help)
-        echo "Usage: thorn run -- ./scripts/dev.sh wpt-build [--fast|--release]"
+        echo "Usage: thorn run -- ./scripts/dev.sh wpt-build [--dev|--fast|--release]"
         return 0
         ;;
       *)
@@ -91,9 +147,12 @@ cmd_wpt_build() {
   if [ "$mode" = "release" ]; then
     out_bin="$ROOT/.tmp/wpt-runner-release"
     build_flags=(--release)
-  else
+  elif [ "$mode" = "fast" ]; then
     out_bin="$ROOT/.tmp/wpt-runner-fast"
     build_flags=(--opt 1 --lto off)
+  else
+    out_bin="$ROOT/.tmp/wpt-runner-dev"
+    build_flags=(--dev)
   fi
 
   local t0 t1 elapsed
@@ -185,11 +244,26 @@ cmd_worktree() {
   git worktree add -b "$name" "$wt_dir" "$base_ref"
   mkdir -p "$wt_dir/.tmp"
 
+  local main_root parent_db db_dir safe_name seeded_note="cold (no parent cache found)"
+  main_root="$(resolve_main_root)"
+  parent_db="$(find_parent_blood_db "$main_root" || true)"
+  safe_name="${name//\//__}"
+  db_dir="$wt_base/.blood-db/$safe_name"
+  if [ -n "$parent_db" ] && [ -d "$parent_db" ]; then
+    mkdir -p "$wt_base/.blood-db"
+    rm -rf "$db_dir"
+    cp -a --reflink=auto "$parent_db" "$db_dir"
+    rm -f "$db_dir/"*.lock "$db_dir/"*.sock "$db_dir/daemon."* 2>/dev/null || true
+    printf '%s\n' "$db_dir" > "$wt_dir/.tmp/blood-db.path"
+    seeded_note="warm (reflink-seeded $db_dir from $parent_db)"
+  fi
+
   cat <<EOF
 [worktree] ready: $wt_dir (branch: $name from $base_ref)
+[worktree] cache: $seeded_note
 Next steps:
   cd "$wt_dir"
-  thorn run -- ./scripts/dev.sh wpt --fast --smoke
+  thorn run -- ./scripts/dev.sh wpt --dev --smoke
   thorn run -- ./scripts/dev.sh lint-changed "$base_ref"
   ./scripts/dev.sh worktree-clean "$name"
 EOF
@@ -222,9 +296,11 @@ cmd_worktree_clean() {
     return 2
   fi
 
-  local wt_base wt_dir
+  local wt_base wt_dir safe_name db_dir
   wt_base="$(resolve_worktree_base)"
   wt_dir="$wt_base/$name"
+  safe_name="${name//\//__}"
+  db_dir="$wt_base/.blood-db/$safe_name"
 
   if [ "$wt_dir" = "$ROOT" ]; then
     echo "worktree-clean: refusing to remove active worktree '$wt_dir'" >&2
@@ -240,6 +316,8 @@ cmd_worktree_clean() {
   else
     git worktree prune
   fi
+
+  rm -rf "$db_dir"
 
   if git show-ref --verify --quiet "refs/heads/$name"; then
     if [ "$force" -eq 1 ]; then

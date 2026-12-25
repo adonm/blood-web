@@ -27,6 +27,7 @@ DEFAULT_UPSTREAM_DIR = Path(
     os.environ.get("WPT_UPSTREAM_DIR", "/var/home/adonm/dev/vixen/.tmp/upstream")
 )
 DEFAULT_CANARY_PATH = REPO_ROOT / "scripts" / "wpt_canary.json"
+DEV_BIN = REPO_ROOT / ".tmp" / "wpt-runner-dev"
 FAST_BIN = REPO_ROOT / ".tmp" / "wpt-runner-fast"
 RELEASE_BIN = REPO_ROOT / ".tmp" / "wpt-runner-release"
 
@@ -139,7 +140,9 @@ def ensure_runner_binary(
         if not p.is_file():
             sys.exit(f"error: --bin not found: {p}")
         return p
-    bin_path = RELEASE_BIN if mode == "release" else FAST_BIN
+    bin_path = (
+        RELEASE_BIN if mode == "release" else (FAST_BIN if mode == "fast" else DEV_BIN)
+    )
     if no_build:
         if not bin_path.is_file():
             sys.exit(
@@ -486,9 +489,14 @@ def main() -> int:
     )
     mode_grp = ap.add_mutually_exclusive_group()
     mode_grp.add_argument(
+        "--dev",
+        action="store_true",
+        help="Use fastest --dev wpt-runner binary (default)",
+    )
+    mode_grp.add_argument(
         "--fast",
         action="store_true",
-        help="Use fast non-LTO wpt-runner binary (default)",
+        help="Use --opt 1 --lto off wpt-runner binary",
     )
     mode_grp.add_argument(
         "--release",
@@ -594,7 +602,7 @@ def main() -> int:
             print()
         return 0
 
-    mode = "release" if args.release else "fast"
+    mode = "release" if args.release else ("fast" if args.fast else "dev")
     bin_path = ensure_runner_binary(mode, args.bin, args.no_build)
 
     entries: list[dict[str, Any]] = []
