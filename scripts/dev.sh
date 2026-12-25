@@ -53,13 +53,18 @@ Core workspace commands:
   test-native            Run all 10 packages natively (blood test)
   verify                 Full CI gate: version, fetch, check, lint, test
 
-Fast WPT & swarm commands:
-  wpt-build [--dev|--fast|--release]
-                         Build workspace tools/wpt-runner into .tmp/wpt-runner-{dev,fast,release}
-                         (--dev: --dev fastest inner-loop, default; --fast: --opt 1 --lto off; --release: full LTO)
+Fast WPT, JS benchmark & swarm commands:
+  wpt-build [--dev|--fast|--release|--pgo]
+                         Build workspace tools/wpt-runner into .tmp/wpt-runner-{dev,fast,release,pgo}
+                         (--dev: --dev fastest inner-loop, default; --fast: --opt 1 --lto off;
+                          --release: full LTO; --pgo: 2-stage PGO + Thin-LTO)
   wpt [options]          Unified WPT runner (auto-builds stale runner; see `dev.sh wpt --help`)
                          Supports --smoke, --failing-from <prev.json>, --diff <base.json>,
                          --fail-on-regression, --suite <list>, --filter <substr>, --corpus
+  bench-build [--dev|--fast|--release|--pgo]
+                         Build workspace tools/js-bench into .tmp/js-bench-{dev,fast,release,pgo}
+                         (--release default; --pgo runs 2-stage PGO + Thin-LTO)
+  bench-js [options]     Run pure-Blood JS + DOM comparative benchmark suite (`js_bench --compare`)
   worktree <name> [ref]  Create isolated swarm worktree at ../.blood-web-wt/<name> from [ref] (default: main)
                          Reflink-seeds .tmp/blood-db from main workspace cache for instant warm builds
   worktree-clean <name> [--force]
@@ -122,6 +127,46 @@ PY
   fi
 }
 
+find_llvm_profdata() {
+  if command -v llvm-profdata >/dev/null 2>&1; then
+    command -v llvm-profdata
+    return 0
+  fi
+  local cand
+  for cand in \
+    /home/linuxbrew/.linuxbrew/opt/llvm/bin/llvm-profdata \
+    /opt/homebrew/opt/llvm/bin/llvm-profdata \
+    /usr/local/bin/llvm-profdata \
+    /usr/bin/llvm-profdata
+  do
+    if [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+merge_pgo_profdata() {
+  local pgo_dir="$1"
+  local out_profdata="$2"
+  local profdata_bin
+  if ! profdata_bin="$(find_llvm_profdata)"; then
+    echo "[pgo] ERROR: llvm-profdata not found on PATH or standard LLVM paths" >&2
+    return 1
+  fi
+  local -a raws=()
+  shopt -s nullglob
+  raws=("$pgo_dir"/*.profraw)
+  shopt -u nullglob
+  if [ "${#raws[@]}" -eq 0 ]; then
+    echo "[pgo] ERROR: no .profraw files produced in $pgo_dir" >&2
+    return 1
+  fi
+  "$profdata_bin" merge -output="$out_profdata" "${raws[@]}"
+  echo "[pgo] merged ${#raws[@]} profile(s) -> $out_profdata"
+}
+
 cmd_wpt_build() {
   local mode="dev"
   while [ $# -gt 0 ]; do
@@ -129,8 +174,9 @@ cmd_wpt_build() {
       --dev) mode="dev" ;;
       --fast) mode="fast" ;;
       --release) mode="release" ;;
+      --pgo) mode="pgo" ;;
       -h|--help)
-        echo "Usage: thorn run -- ./scripts/dev.sh wpt-build [--dev|--fast|--release]"
+        echo "Usage: thorn run -- ./scripts/dev.sh wpt-build [--dev|--fast|--release|--pgo]"
         return 0
         ;;
       *)
@@ -142,6 +188,90 @@ cmd_wpt_build() {
   done
 
   mkdir -p "$ROOT/.tmp"
+  local t0 t1 elapsed
+  t0="$(python3 -c 'import time; print(time.monotonic())')"
+
+  if [ "$mode" = "pgo" ]; then
+    local pgo_dir="$ROOT/.tmp/pgo-wpt"
+    local gen_bin="$ROOT/.tmp/wpt-runner-pgo-gen"
+    local out_bin="$ROOT/.tmp/wpt-runner-pgo"
+    local merged="$pgo_dir/merged.profdata"
+    rm -rf "$pgo_dir"
+    mkdir -p "$pgo_dir"
+
+    echo "[wpt-build] stage 1/3: building instrumented wpt_runner (--lto thin --pgo generate)"
+    blood build --release --lto thin --pgo "generate=$pgo_dir" wpt_runner.main -o "$gen_bin"
+
+    echo "[wpt-build] stage 2/3: running representative JS + DOM + WPT training workload"
+    cat > "$pgo_dir/train.js" <<'EOF'
+function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+let acc = fib(22);
+const objs = [];
+for (let i = 0; i < 64; i++) objs.push({ a: i, b: i + 1, c: i + 2 });
+for (let r = 0; r < 200; r++) {
+  for (let i = 0; i < 64; i++) acc = (acc + objs[i].a + objs[i].b + objs[i].c) | 0;
+}
+const m = new Map();
+for (let i = 0; i < 500; i++) { m.set("k" + (i & 63), i * 3); acc = (acc + m.get("k" + (i & 63))) | 0; }
+const parsed = JSON.parse(JSON.stringify({ acc, items: [1, 2, 3, 4] }));
+acc + parsed.items.length;
+EOF
+    cat > "$pgo_dir/train.html" <<'EOF'
+<!doctype html>
+<html>
+<head><style>.card { display: block; color: red; font-size: 14px; } .card.active { color: blue; }</style></head>
+<body>
+  <div id="root"></div>
+  <script>
+    const root = document.getElementById("root");
+    for (let i = 0; i < 60; i++) {
+      const el = document.createElement("div");
+      el.setAttribute("data-i", String(i));
+      el.className = (i & 1) === 0 ? "card active" : "card";
+      el.textContent = "item-" + i;
+      root.appendChild(el);
+    }
+    const cards = document.querySelectorAll(".card");
+    getComputedStyle(cards[0]).color;
+  </script>
+</body>
+</html>
+EOF
+    LLVM_PROFILE_FILE="$pgo_dir/wpt-js-%m-%p.profraw" "$gen_bin" --js-file "$pgo_dir/train.js" >/dev/null || true
+    LLVM_PROFILE_FILE="$pgo_dir/wpt-dom-%m-%p.profraw" "$gen_bin" --dump json "$pgo_dir/train.html" >/dev/null || true
+    LLVM_PROFILE_FILE="$pgo_dir/wpt-paint-%m-%p.profraw" "$gen_bin" --paint "$pgo_dir/train.html" >/dev/null || true
+
+    local upstream_dir="${WPT_UPSTREAM_DIR:-/var/home/adonm/dev/vixen/.tmp/upstream}"
+    local canary_file="$ROOT/scripts/wpt_canary.json"
+    if [ -f "$canary_file" ] && [ -d "$upstream_dir/wpt_round2" ]; then
+      python3 - "$canary_file" "$upstream_dir/wpt_round2" <<'PY' | while IFS= read -r wpt_file; do
+import json, sys
+from pathlib import Path
+canary = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+base = Path(sys.argv[2])
+count = 0
+for rel in canary.get("tests", []):
+    p = base / rel
+    if p.is_file():
+        print(p)
+        count += 1
+        if count >= 12:
+            break
+PY
+        LLVM_PROFILE_FILE="$pgo_dir/wpt-smoke-%m-%p.profraw" "$gen_bin" --dump json "$wpt_file" >/dev/null 2>&1 || true
+      done
+    fi
+
+    merge_pgo_profdata "$pgo_dir" "$merged"
+
+    echo "[wpt-build] stage 3/3: building PGO + Thin-LTO wpt_runner"
+    blood build --release --lto thin --pgo "use=$merged" wpt_runner.main -o "$out_bin"
+    t1="$(python3 -c 'import time; print(time.monotonic())')"
+    elapsed="$(python3 -c "print(f'{float(${t1}) - float(${t0}):.2f}s')")"
+    echo "[wpt-build] built (pgo: --release --lto thin --pgo use=...) -> $out_bin in $elapsed"
+    return 0
+  fi
+
   local out_bin
   local -a build_flags
   if [ "$mode" = "release" ]; then
@@ -155,12 +285,77 @@ cmd_wpt_build() {
     build_flags=(--dev)
   fi
 
-  local t0 t1 elapsed
-  t0="$(python3 -c 'import time; print(time.monotonic())')"
   blood build "${build_flags[@]}" wpt_runner.main -o "$out_bin"
   t1="$(python3 -c 'import time; print(time.monotonic())')"
   elapsed="$(python3 -c "print(f'{float(${t1}) - float(${t0}):.2f}s')")"
   echo "[wpt-build] built ($mode: ${build_flags[*]}) -> $out_bin in $elapsed"
+}
+
+cmd_bench_build() {
+  local mode="release"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dev) mode="dev" ;;
+      --fast) mode="fast" ;;
+      --release) mode="release" ;;
+      --pgo) mode="pgo" ;;
+      -h|--help)
+        echo "Usage: thorn run -- ./scripts/dev.sh bench-build [--dev|--fast|--release|--pgo]"
+        return 0
+        ;;
+      *)
+        echo "bench-build: unknown option: $1" >&2
+        return 2
+        ;;
+    esac
+    shift
+  done
+
+  mkdir -p "$ROOT/.tmp"
+  local t0 t1 elapsed
+  t0="$(python3 -c 'import time; print(time.monotonic())')"
+
+  if [ "$mode" = "pgo" ]; then
+    local pgo_dir="$ROOT/.tmp/pgo-js-bench"
+    local gen_bin="$ROOT/.tmp/js-bench-pgo-gen"
+    local out_bin="$ROOT/.tmp/js-bench-pgo"
+    local merged="$pgo_dir/merged.profdata"
+    rm -rf "$pgo_dir"
+    mkdir -p "$pgo_dir"
+
+    echo "[bench-build] stage 1/3: building instrumented js_bench (--lto thin --pgo generate)"
+    blood build --release --lto thin --pgo "generate=$pgo_dir" js_bench.main -o "$gen_bin"
+
+    echo "[bench-build] stage 2/3: running built-in --suite PGO training workload"
+    LLVM_PROFILE_FILE="$pgo_dir/js-bench-%m-%p.profraw" "$gen_bin" --suite --iters 3 --warmup 1 >/dev/null
+
+    merge_pgo_profdata "$pgo_dir" "$merged"
+
+    echo "[bench-build] stage 3/3: building PGO + Thin-LTO js_bench"
+    blood build --release --lto thin --pgo "use=$merged" js_bench.main -o "$out_bin"
+    t1="$(python3 -c 'import time; print(time.monotonic())')"
+    elapsed="$(python3 -c "print(f'{float(${t1}) - float(${t0}):.2f}s')")"
+    echo "[bench-build] built (pgo: --release --lto thin --pgo use=...) -> $out_bin in $elapsed"
+    return 0
+  fi
+
+  local out_bin
+  local -a build_flags
+  if [ "$mode" = "release" ]; then
+    out_bin="$ROOT/.tmp/js-bench-release"
+    build_flags=(--release)
+  elif [ "$mode" = "fast" ]; then
+    out_bin="$ROOT/.tmp/js-bench-fast"
+    build_flags=(--opt 1 --lto off)
+  else
+    out_bin="$ROOT/.tmp/js-bench-dev"
+    build_flags=(--dev)
+  fi
+
+  blood build "${build_flags[@]}" js_bench.main -o "$out_bin"
+  t1="$(python3 -c 'import time; print(time.monotonic())')"
+  elapsed="$(python3 -c "print(f'{float(${t1}) - float(${t0}):.2f}s')")"
+  echo "[bench-build] built ($mode: ${build_flags[*]}) -> $out_bin in $elapsed"
 }
 
 cmd_lint_changed() {
@@ -363,6 +558,15 @@ case "$cmd" in
     ;;
   wpt)
     python3 "$ROOT/scripts/wpt_cli.py" "$@"
+    ;;
+  bench-build)
+    cmd_bench_build "$@"
+    ;;
+  bench-js)
+    if [ ! -x "$ROOT/.tmp/js-bench-release" ]; then
+      cmd_bench_build --release
+    fi
+    "$ROOT/.tmp/js-bench-release" --compare "$@"
     ;;
   worktree)
     cmd_worktree "$@"
