@@ -2100,6 +2100,9 @@ priv fn structured_clone_val_ext(
                 {
                     fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "URL / URLSearchParams could not be cloned"))
                 }
+                if vm.heap.objects[idx].proto == .Some(vm.message_port_proto) {
+                    fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "MessagePort could not be cloned"))
+                }
                 // Boxed primitives: Boolean, String, Number, BigInt (Symbol object throws DataCloneError)
                 if vm.heap.get_own_prop(oid, "\0prim") is .Some(pv) {
                     if pv is .Symbol(_) {
@@ -3234,6 +3237,8 @@ priv fn call_ext_native(
         }
         let transfer_bufs: Set<u32> = Set.new()
         let transfer_list: Vec<BufferId> = []
+        let transfer_ports: Map<u32, ObjId> = Map.new()
+        let transfer_port_pairs: Vec<(ObjId, ObjId)> = []
         if args.len() >= 2 && !(args[1] is .Undefined) && !(args[1] is .Null) {
             if !is_js_object_like(args[1]) {
                 fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "structuredClone options must be an object"))
@@ -3242,22 +3247,42 @@ priv fn call_ext_native(
             if !(tv is .Undefined) {
                 let items = iterable_to_values(mut vm, tv, mut dom, has_dom)?
                 for item in items {
-                    let .ArrayBuffer(bid) = item else {
+                    if item is .ArrayBuffer(bid) {
+                        if transfer_bufs.contains(bid.raw) {
+                            fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Duplicate value in transfer list"))
+                        }
+                        let bidx = bid.raw.to_u64()
+                        if bidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx].alive || vm.heap.array_buffers[bidx].detached {
+                            fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Cannot transfer detached ArrayBuffer"))
+                        }
+                        let _ = transfer_bufs.insert(bid.raw)
+                        transfer_list.push(bid)
+                    } else if item is .Object(poid) && poid.raw.to_u64() < vm.heap.objects.len()
+                        && vm.heap.objects[poid.raw.to_u64()].alive
+                        && vm.heap.objects[poid.raw.to_u64()].proto == .Some(vm.message_port_proto)
+                    {
+                        if transfer_ports.contains(poid.raw) {
+                            fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Duplicate MessagePort in transfer list"))
+                        }
+                        if vm.heap.get_own_prop(poid, "\0detached") is .Some(.Bool(true)) {
+                            fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Cannot transfer detached MessagePort"))
+                        }
+                        let new_port = vm.heap.alloc_object_with_proto(.Some(vm.message_port_proto))
+                        vm.heap.set_prop(new_port, "\0closed", .Bool(false))
+                        vm.heap.set_prop_meta(new_port, "\0closed", PropMeta { writable: true, enumerable: false, configurable: false })
+                        vm.heap.set_prop(new_port, "onmessage", .Null)
+                        transfer_ports.insert(poid.raw, new_port)
+                        transfer_port_pairs.push((poid, new_port))
+                    } else {
                         fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Transfer list item is not transferable"))
                     }
-                    if transfer_bufs.contains(bid.raw) {
-                        fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Duplicate value in transfer list"))
-                    }
-                    let bidx = bid.raw.to_u64()
-                    if bidx >= vm.heap.array_buffers.len() || !vm.heap.array_buffers[bidx].alive || vm.heap.array_buffers[bidx].detached {
-                        fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Cannot transfer detached ArrayBuffer"))
-                    }
-                    let _ = transfer_bufs.insert(bid.raw)
-                    transfer_list.push(bid)
                 }
             }
         }
         let seen: Map<u64, Value> = Map.new()
+        for (old_p, new_p) in transfer_port_pairs {
+            seen.insert(clone_seen_key(1, old_p.raw), .Object(new_p))
+        }
         let cloned = structured_clone_val_ext(mut vm, v, mut seen, transfer_bufs, target_realm, 0)?
         // Detach all transferred ArrayBuffers after successful clone
         for bid in transfer_list {
@@ -3266,6 +3291,31 @@ priv fn call_ext_native(
                 vm.heap.array_buffers[bidx].detached = true
                 vm.heap.array_buffers[bidx].bytes.clear()
             }
+        }
+        // Re-entangle and detach all transferred MessagePorts after successful clone
+        let orig_peers: Map<u32, ObjId> = Map.new()
+        let orig_closed: Map<u32, bool> = Map.new()
+        for (old_p, _) in transfer_port_pairs {
+            if vm.heap.get_own_prop(old_p, "\0peer") is .Some(.Object(peer_o)) {
+                orig_peers.insert(old_p.raw, peer_o)
+            }
+            let cl = (vm.heap.get_own_prop(old_p, "\0closed") ?? .Bool(false)).is_truthy(vm.heap)
+            orig_closed.insert(old_p.raw, cl)
+        }
+        for (old_p, new_p) in transfer_port_pairs {
+            let cl = orig_closed.lookup(old_p.raw) ?? false
+            vm.heap.set_prop(new_p, "\0closed", .Bool(cl))
+            if orig_peers.lookup(old_p.raw) is .Some(peer_o) {
+                let target_peer = transfer_ports.lookup(peer_o.raw) ?? peer_o
+                vm.heap.set_prop(new_p, "\0peer", .Object(target_peer))
+                vm.heap.set_prop_meta(new_p, "\0peer", PropMeta { writable: true, enumerable: false, configurable: false })
+                if !transfer_ports.contains(peer_o.raw) {
+                    vm.heap.set_prop(peer_o, "\0peer", .Object(new_p))
+                }
+            }
+            vm.heap.set_prop(old_p, "\0detached", .Bool(true))
+            vm.heap.set_prop(old_p, "\0closed", .Bool(true))
+            vm.heap.set_prop(old_p, "\0peer", .Null)
         }
         return .Some(cloned)
     }

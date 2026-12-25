@@ -2188,6 +2188,27 @@ priv fn tick_event_loop_fetch(
         }
     }
 
+    // 1c. Rendering focus fixup: blur activeElement if it became unfocusable (visibility:hidden / display:none)
+    if vm.instructions <= vm.max_instructions {
+        if vm.heap.get_own_prop(vm.global_obj, "\0active_el_nid") is .Some(.Number(af)) {
+            let act_nid = html.NodeId { raw: af.to_u32() }
+            if act_nid.index() < dom.nodes.len() {
+                let act_root = dom_get_root_node(vm, dom, act_nid, true)
+                let act_rules = collect_document_css_rules_for_root(vm, dom, act_root)
+                let act_vis = compute_element_css_prop_inner(vm, dom, act_nid, .None, "visibility", act_rules, 0)
+                let act_disp = compute_element_css_prop_inner(vm, dom, act_nid, .None, "display", act_rules, 0)
+                if act_vis == "hidden" || act_vis == "collapse" || act_disp == "none" {
+                    let bres = try s13_blur_element(mut vm, mut dom, act_nid, true)
+                    match move bres {
+                        .Ok(_) => {}
+                        .Err(.VmError(e)) => errors.push(e.message())
+                        .Err(.JsThrow(thrown)) => errors.push(format_uncaught(vm.heap, thrown))
+                    }
+                }
+            }
+        }
+    }
+
     // 2. Snapshot current requestAnimationFrame queue and invoke each active callback with `now_ms`.
     //    Any rAF callbacks scheduled inside these callbacks stay queued for the next tick.
     if !vm.raf_tasks.is_empty() && vm.instructions <= vm.max_instructions {
@@ -6885,6 +6906,9 @@ priv const NAT_CSS_STYLE_VAL_TO_STRING: u32 = 1774
 priv const NAT_SHEET_DELETE_RULE: u32 = 1775
 priv const NAT_EL_SHOW_MODAL: u32 = 1776
 priv const NAT_EL_CLOSE: u32 = 1777
+priv const NAT_EL_SHOW_POPOVER: u32 = 2560
+priv const NAT_EL_HIDE_POPOVER: u32 = 2561
+priv const NAT_EL_TOGGLE_POPOVER: u32 = 2562
 priv const NAT_DOC_START_VIEW_TRANSITION: u32 = 1778
 priv const NAT_SLOT_ASSIGN: u32 = 1779
 priv const NAT_CSS_UNIT_VALUE_CTOR: u32 = 1780
@@ -13731,7 +13755,14 @@ priv fn dom_ensure_layout_box_cache(mut vm: Vm, dom: html.Arena) -> ArrId {
             let enid = html.NodeId { raw: ni.to_u32() }
             let ecmap = css_collect_element_cascaded_map(dom, enid, .None, rules_anim)
             if ecmap.lookup("animation").is_none() && ecmap.lookup("animation-name").is_none() { continue }
-            if ecmap.lookup("width").is_some() {
+            let anim_raw = ecmap.clone()
+            css_apply_dom_animations_to_map(dom, html.ROOT_NODE, enid, mut anim_raw)
+            if anim_raw.lookup("width") is .Some(awv) && std.text.ascii_lower_str(awv.trim()) == "revert" {
+                tree.styles[ni].width = .None
+                tree.styles[ni].width_percent = .None
+                tree.styles[ni].width_mode = .Auto
+                tree.styles[ni].width_reverted = true
+            } else if ecmap.lookup("width").is_some() {
                 let cw = compute_element_css_prop_inner(vm, dom, enid, .None, "width", rules_anim, 0)
                 if cw == "auto" {
                     tree.styles[ni].width = .None
@@ -13743,7 +13774,12 @@ priv fn dom_ensure_layout_box_cache(mut vm: Vm, dom: html.Arena) -> ArrId {
                     tree.styles[ni].width_mode = .Length
                 }
             }
-            if ecmap.lookup("height").is_some() {
+            if anim_raw.lookup("height") is .Some(ahv) && std.text.ascii_lower_str(ahv.trim()) == "revert" {
+                tree.styles[ni].height = .None
+                tree.styles[ni].height_percent = .None
+                tree.styles[ni].height_mode = .Auto
+                tree.styles[ni].height_reverted = true
+            } else if ecmap.lookup("height").is_some() {
                 let ch = compute_element_css_prop_inner(vm, dom, enid, .None, "height", rules_anim, 0)
                 if ch == "auto" {
                     tree.styles[ni].height = .None
@@ -13753,6 +13789,81 @@ priv fn dom_ensure_layout_box_cache(mut vm: Vm, dom: html.Arena) -> ArrId {
                     tree.styles[ni].height = .Some(px.to_f32())
                     tree.styles[ni].height_percent = .None
                     tree.styles[ni].height_mode = .Length
+                }
+            }
+        }
+    }
+    // Apply active @container query layout overrides (width/height/display) into layout tree
+    let has_cq_doc = for stxt in dom_collect_style_texts(dom) {
+        if std.text.ascii_lower_str(stxt).contains("@container") { break true }
+    } else {
+        for es in ext {
+            if std.text.ascii_lower_str(es).contains("@container") { break true }
+        } else {
+            false
+        }
+    }
+    if has_cq_doc {
+        let rules_cq = collect_document_css_rules_for_root(vm, dom, html.ROOT_NODE)
+        let cq_rules_only: Vec<CssRawRule> = []
+        for r in rules_cq {
+            if r.container_cond.is_some() { cq_rules_only.push(r.clone()) }
+        }
+        if !cq_rules_only.is_empty() {
+            for ni in 0..dom.nodes.len() {
+                if !(dom.nodes[ni].kind is .Element(_)) { continue }
+                let enid = html.NodeId { raw: ni.to_u32() }
+                let touched_w = false
+                let touched_h = false
+                let touched_d = false
+                for cr in cq_rules_only {
+                    let (sel_base, rule_pseudo) = css_split_selector_pseudo(cr.selector)
+                    if !rule_pseudo.is_empty() { continue }
+                    if !css_matches_with_scope(dom, enid, sel_base, .None) {
+                        continue
+                    }
+                    for cd in cr.decls {
+                        let dk = std.text.ascii_lower_str(cd.0.trim())
+                        if dk == "width" || dk == "inline-size" { touched_w = true }
+                        else if dk == "height" || dk == "block-size" { touched_h = true }
+                        else if dk == "display" { touched_d = true }
+                    }
+                }
+                if touched_w {
+                    let cw = compute_element_css_prop_inner(vm, dom, enid, .None, "width", rules_cq, 0)
+                    if cw == "auto" {
+                        tree.styles[ni].width = .None
+                        tree.styles[ni].width_percent = .None
+                        tree.styles[ni].width_mode = .Auto
+                    } else if css_parse_number_and_unit(cw) is .Some((px, "px")) {
+                        tree.styles[ni].width = .Some(px.to_f32())
+                        tree.styles[ni].width_percent = .None
+                        tree.styles[ni].width_mode = .Length
+                    }
+                }
+                if touched_h {
+                    let ch = compute_element_css_prop_inner(vm, dom, enid, .None, "height", rules_cq, 0)
+                    if ch == "auto" {
+                        tree.styles[ni].height = .None
+                        tree.styles[ni].height_percent = .None
+                        tree.styles[ni].height_mode = .Auto
+                    } else if css_parse_number_and_unit(ch) is .Some((px, "px")) {
+                        tree.styles[ni].height = .Some(px.to_f32())
+                        tree.styles[ni].height_percent = .None
+                        tree.styles[ni].height_mode = .Length
+                    }
+                }
+                if touched_d {
+                    let cd_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, dom, enid, .None, "display", rules_cq, 0).trim())
+                    if cd_v == "none" {
+                        tree.styles[ni].display = .None
+                    } else if cd_v == "block" || cd_v == "flow-root" {
+                        tree.styles[ni].display = .Block
+                    } else if cd_v == "inline" {
+                        tree.styles[ni].display = .Inline
+                    } else if cd_v == "flex" {
+                        tree.styles[ni].display = .Flex
+                    }
                 }
             }
         }
@@ -14091,7 +14202,14 @@ priv fn dom_compute_element_metrics(
             let enid = html.NodeId { raw: ni.to_u32() }
             let ecmap = css_collect_element_cascaded_map(dom, enid, .None, rules_anim)
             if ecmap.lookup("animation").is_none() && ecmap.lookup("animation-name").is_none() { continue }
-            if ecmap.lookup("width").is_some() {
+            let anim_raw = ecmap.clone()
+            css_apply_dom_animations_to_map(dom, html.ROOT_NODE, enid, mut anim_raw)
+            if anim_raw.lookup("width") is .Some(awv) && std.text.ascii_lower_str(awv.trim()) == "revert" {
+                tree.styles[ni].width = .None
+                tree.styles[ni].width_percent = .None
+                tree.styles[ni].width_mode = .Auto
+                tree.styles[ni].width_reverted = true
+            } else if ecmap.lookup("width").is_some() {
                 let cw = compute_element_css_prop_inner(vm, dom, enid, .None, "width", rules_anim, 0)
                 if cw == "auto" {
                     tree.styles[ni].width = .None
@@ -14103,7 +14221,12 @@ priv fn dom_compute_element_metrics(
                     tree.styles[ni].width_mode = .Length
                 }
             }
-            if ecmap.lookup("height").is_some() {
+            if anim_raw.lookup("height") is .Some(ahv) && std.text.ascii_lower_str(ahv.trim()) == "revert" {
+                tree.styles[ni].height = .None
+                tree.styles[ni].height_percent = .None
+                tree.styles[ni].height_mode = .Auto
+                tree.styles[ni].height_reverted = true
+            } else if ecmap.lookup("height").is_some() {
                 let ch = compute_element_css_prop_inner(vm, dom, enid, .None, "height", rules_anim, 0)
                 if ch == "auto" {
                     tree.styles[ni].height = .None
@@ -14113,6 +14236,81 @@ priv fn dom_compute_element_metrics(
                     tree.styles[ni].height = .Some(px.to_f32())
                     tree.styles[ni].height_percent = .None
                     tree.styles[ni].height_mode = .Length
+                }
+            }
+        }
+    }
+    // Apply active @container query layout overrides (width/height/display) into layout tree
+    let has_cq_doc = for stxt in dom_collect_style_texts(dom) {
+        if std.text.ascii_lower_str(stxt).contains("@container") { break true }
+    } else {
+        for es in ext {
+            if std.text.ascii_lower_str(es).contains("@container") { break true }
+        } else {
+            false
+        }
+    }
+    if has_cq_doc {
+        let rules_cq = collect_document_css_rules_for_root(vm, dom, html.ROOT_NODE)
+        let cq_rules_only: Vec<CssRawRule> = []
+        for r in rules_cq {
+            if r.container_cond.is_some() { cq_rules_only.push(r.clone()) }
+        }
+        if !cq_rules_only.is_empty() {
+            for ni in 0..dom.nodes.len() {
+                if !(dom.nodes[ni].kind is .Element(_)) { continue }
+                let enid = html.NodeId { raw: ni.to_u32() }
+                let touched_w = false
+                let touched_h = false
+                let touched_d = false
+                for cr in cq_rules_only {
+                    let (sel_base, rule_pseudo) = css_split_selector_pseudo(cr.selector)
+                    if !rule_pseudo.is_empty() { continue }
+                    if !css_matches_with_scope(dom, enid, sel_base, .None) {
+                        continue
+                    }
+                    for cd in cr.decls {
+                        let dk = std.text.ascii_lower_str(cd.0.trim())
+                        if dk == "width" || dk == "inline-size" { touched_w = true }
+                        else if dk == "height" || dk == "block-size" { touched_h = true }
+                        else if dk == "display" { touched_d = true }
+                    }
+                }
+                if touched_w {
+                    let cw = compute_element_css_prop_inner(vm, dom, enid, .None, "width", rules_cq, 0)
+                    if cw == "auto" {
+                        tree.styles[ni].width = .None
+                        tree.styles[ni].width_percent = .None
+                        tree.styles[ni].width_mode = .Auto
+                    } else if css_parse_number_and_unit(cw) is .Some((px, "px")) {
+                        tree.styles[ni].width = .Some(px.to_f32())
+                        tree.styles[ni].width_percent = .None
+                        tree.styles[ni].width_mode = .Length
+                    }
+                }
+                if touched_h {
+                    let ch = compute_element_css_prop_inner(vm, dom, enid, .None, "height", rules_cq, 0)
+                    if ch == "auto" {
+                        tree.styles[ni].height = .None
+                        tree.styles[ni].height_percent = .None
+                        tree.styles[ni].height_mode = .Auto
+                    } else if css_parse_number_and_unit(ch) is .Some((px, "px")) {
+                        tree.styles[ni].height = .Some(px.to_f32())
+                        tree.styles[ni].height_percent = .None
+                        tree.styles[ni].height_mode = .Length
+                    }
+                }
+                if touched_d {
+                    let cd_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, dom, enid, .None, "display", rules_cq, 0).trim())
+                    if cd_v == "none" {
+                        tree.styles[ni].display = .None
+                    } else if cd_v == "block" || cd_v == "flow-root" {
+                        tree.styles[ni].display = .Block
+                    } else if cd_v == "inline" {
+                        tree.styles[ni].display = .Inline
+                    } else if cd_v == "flex" {
+                        tree.styles[ni].display = .Flex
+                    }
                 }
             }
         }
@@ -14687,11 +14885,51 @@ priv fn create_isolated_realm(mut vm: Vm) -> (ObjId, EnvId) {
     vm.heap.set_prop(goid, "Proxy", .Function(r_proxy_ctor))
     vm.heap.env_define(renv, "Proxy", .Function(r_proxy_ctor))
 
+    // Per-realm ArrayBuffer & Uint8Array so cross-realm Response.arrayBuffer()/bytes() preserve realm identity
+    let r_ab_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
+    set_to_string_tag(mut vm.heap, r_ab_proto, vm.sym_to_string_tag, "ArrayBuffer")
+    let r_ab_ctor = vm.heap.alloc_native_fn_meta(NAT_ARRAY_BUFFER_CTOR, "ArrayBuffer", 1, true)
+    let r_ab_props = vm.heap.ensure_fn_props(r_ab_ctor)
+    vm.heap.set_prop(r_ab_props, "prototype", .Object(r_ab_proto))
+    vm.heap.set_prop_meta(r_ab_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    bind_builtin_method(mut vm.heap, r_ab_props, "isView", NAT_AB_IS_VIEW, 1)
+    vm.heap.set_prop(r_ab_proto, "constructor", .Function(r_ab_ctor))
+    bind_builtin_method(mut vm.heap, r_ab_proto, "slice", NAT_AB_SLICE, 2)
+    bind_builtin_method(mut vm.heap, r_ab_proto, "resize", NAT_AB_RESIZE, 1)
+    bind_builtin_method(mut vm.heap, r_ab_proto, "transfer", NAT_AB_TRANSFER, 0)
+    bind_builtin_method(mut vm.heap, r_ab_proto, "transferToFixedLength", NAT_AB_TRANSFER_FIXED, 0)
+    bind_builtin_getter(mut vm.heap, r_ab_proto, "byteLength", NAT_AB_BYTE_LENGTH_GET)
+    bind_builtin_getter(mut vm.heap, r_ab_proto, "maxByteLength", NAT_AB_MAX_BYTE_LEN_GET)
+    bind_builtin_getter(mut vm.heap, r_ab_proto, "resizable", NAT_AB_RESIZABLE_GET)
+    bind_builtin_getter(mut vm.heap, r_ab_proto, "detached", NAT_AB_DETACHED_GET)
+    vm.heap.set_prop(goid, "ArrayBuffer", .Function(r_ab_ctor))
+    vm.heap.env_define(renv, "ArrayBuffer", .Function(r_ab_ctor))
+
+    let r_u8_proto = vm.heap.alloc_object_with_proto(.Some(r_obj_proto))
+    let r_u8_ctor = vm.heap.alloc_native_fn_meta(NAT_TA_CTOR_UINT8, "Uint8Array", 3, true)
+    let r_u8_props = vm.heap.ensure_fn_props(r_u8_ctor)
+    vm.heap.set_prop(r_u8_props, "prototype", .Object(r_u8_proto))
+    vm.heap.set_prop_meta(r_u8_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    vm.heap.set_prop(r_u8_props, "BYTES_PER_ELEMENT", .Number(1.0))
+    vm.heap.set_prop(r_u8_proto, "BYTES_PER_ELEMENT", .Number(1.0))
+    vm.heap.set_prop(r_u8_proto, "constructor", .Function(r_u8_ctor))
+    for k in vm.heap.object_keys(vm.typed_array_proto) {
+        if k == "constructor" { continue }
+        if vm.heap.get_own_prop(vm.typed_array_proto, k) is .Some(v) {
+            vm.heap.set_prop(r_u8_proto, k, v)
+        }
+        if vm.heap.get_prop_meta(vm.typed_array_proto, k) is .Some(m) {
+            vm.heap.set_prop_meta(r_u8_proto, k, m)
+        }
+    }
+    vm.heap.set_prop(goid, "Uint8Array", .Function(r_u8_ctor))
+    vm.heap.env_define(renv, "Uint8Array", .Function(r_u8_ctor))
+
     // Mirror shared stateless intrinsics & constants into the isolated realm.
     let shared_names: Vec<str> = [
         "Number", "String", "Boolean", "Symbol", "Date",
         "Map", "Set", "WeakMap", "WeakSet", "Promise", "Reflect",
-        "JSON", "Math", "ArrayBuffer", "DataView", "Uint8Array", "Int32Array", "Float64Array",
+        "JSON", "Math", "DataView", "Int32Array", "Float64Array",
         "parseFloat", "isNaN", "isFinite", "NaN", "Infinity", "undefined",
         "getComputedStyle", "getSelection", "CSS",
     ]
@@ -15268,6 +15506,9 @@ priv fn install_web_api_extensions(mut heap: Heap, sym_tag: SymId) {
         bind_builtin_method(mut heap, el_proto, "computedStyleMap", NAT_EL_COMPUTED_STYLE_MAP, 0)
         bind_builtin_method(mut heap, el_proto, "showModal", NAT_EL_SHOW_MODAL, 0)
         bind_builtin_method(mut heap, el_proto, "close", NAT_EL_CLOSE, 0)
+        bind_builtin_method(mut heap, el_proto, "showPopover", NAT_EL_SHOW_POPOVER, 0)
+        bind_builtin_method(mut heap, el_proto, "hidePopover", NAT_EL_HIDE_POPOVER, 0)
+        bind_builtin_method(mut heap, el_proto, "togglePopover", NAT_EL_TOGGLE_POPOVER, 0)
         bind_builtin_method(mut heap, el_proto, "setHTMLUnsafe", NAT_EL_SET_HTML_UNSAFE, 1)
         bind_builtin_method(mut heap, el_proto, "assign", NAT_SLOT_ASSIGN, 0)
         bind_builtin_method(mut heap, el_proto, "animate", NAT_EL_ANIMATE, 2)
@@ -17226,6 +17467,10 @@ priv fn call_wpt_webapi_native(
     // --- Sprint 5 & 6 Web APIs (1640..1850) ---
     if native_id >= NAT_ABORT_SIGNAL_TIMEOUT_STATIC && native_id <= NAT_S6_MAX {
         return call_s5_webapi_native(mut vm, _fid, native_id, receiver, args, mut dom, has_dom)?
+    }
+    // --- Sprint 14C DOM / Popover / CSSOM (2560..2999) ---
+    if native_id >= 2560 && native_id <= 2999 {
+        return call_s6_webapi_native(mut vm, _fid, native_id, receiver, args, mut dom, has_dom)?
     }
 
     // --- Sprint 12C Web APIs (2000..2099): ErrorEvent, Blob, File, URLPattern ---
@@ -20810,11 +21055,11 @@ priv fn css_unit_to_px(val: f64, u: str, ctx: CssMathCtx) -> Option<f64> {
     }
     if u == "cqmin" { return .Some(val * std.f64.min(ctx.cqi, ctx.cqb) / 100.0) }
     if u == "cqmax" { return .Some(val * std.f64.max(ctx.cqi, ctx.cqb) / 100.0) }
-    if u == "ch" { return .Some(val * ctx.font_size * 0.5) }
+    if u == "ch" { return .Some(val * ctx.font_size * (if ctx.is_ahem { 1.0 } else { 0.5 })) }
     if u == "ex" { return .Some(val * ctx.font_size * 0.5) }
     if u == "cap" { return .Some(val * ctx.font_size * (if ctx.is_ahem { 0.8 } else { 0.7 })) }
     if u == "ic" { return .Some(val * ctx.font_size) }
-    if u == "rch" { return .Some(val * ctx.root_font_size * 0.5) }
+    if u == "rch" { return .Some(val * ctx.root_font_size * (if ctx.root_is_ahem { 1.0 } else { 0.5 })) }
     if u == "rex" { return .Some(val * ctx.root_font_size * 0.5) }
     if u == "rcap" { return .Some(val * ctx.root_font_size * (if ctx.root_is_ahem { 0.8 } else { 0.7 })) }
     if u == "ric" { return .Some(val * ctx.root_font_size) }
@@ -28254,8 +28499,19 @@ priv fn parse_raw_css_rules_nested(
                 if css_parse_scope_prelude(raw_pre) is .Some((start_opt, end_opt)) {
                     let eff_start: Option<str> = match start_opt {
                         .Some(s) => {
-                            if !parent_sel.is_empty() && s.contains("&") {
-                                .Some(s.replace("&", ":is($parent_sel)"))
+                            if !parent_sel.is_empty() {
+                                let sparts = css_split_top_level(s, ',')
+                                let resolved_sp: Vec<str> = []
+                                for sp in sparts {
+                                    let spt = sp.trim()
+                                    if spt.is_empty() { continue }
+                                    if spt.contains("&") {
+                                        resolved_sp.push(spt.replace("&", ":is($parent_sel)"))
+                                    } else {
+                                        resolved_sp.push(":is($parent_sel) $spt")
+                                    }
+                                }
+                                .Some(std.text.join(resolved_sp, ", "))
                             } else {
                                 .Some(s)
                             }
@@ -29227,13 +29483,74 @@ priv fn css_scan_layered_at_blocks(
                 if css_supports_eval_cond(sq, 0) {
                     css_scan_layered_at_blocks(body, cur_layer_path, mut layer_paths, mut next_anon, mut ord, mut out)
                 }
-            } else if hlw.starts_with("@scope") {
+            } else if hlw == "@font-face" || hlw.starts_with("@font-face ") || hlw.starts_with("@font-face\t") || hlw.starts_with("@font-face\n") {
+                out.push(CssLayeredAtBlock { kind: "font-face", name: "", body, layer_path: cur_layer_path.clone(), order: ord })
+                ord += 1
+            } else if hlw.starts_with("@scope") || hlw.starts_with("@container") {
                 css_scan_layered_at_blocks(body, cur_layer_path, mut layer_paths, mut next_anon, mut ord, mut out)
             }
             continue
         }
         i += 1
     }
+}
+
+priv fn css_font_face_line_height_mult(dom: html.Arena, font_family_raw: str) -> Option<f64> {
+    let fams: Vec<str> = []
+    for p in css_split_top_level(font_family_raw, ',') {
+        let pt = p.trim()
+        let unq = if pt.len() >= 2 && ((pt.starts_with("\"") && pt.ends_with("\"")) || (pt.starts_with("'") && pt.ends_with("'"))) {
+            let v: view str = pt[1..(pt.len() - 1)]
+            v.to_owned().trim()
+        } else {
+            pt
+        }
+        if !unq.is_empty() { fams.push(std.text.ascii_lower_str(unq)) }
+    }
+    if fams.is_empty() { return .None }
+    let layer_paths: Vec<str> = []
+    let next_anon: u32 = 1u32
+    let ord: u64 = 0
+    let blocks: Vec<CssLayeredAtBlock> = []
+    for stxt in dom_collect_style_texts(dom) {
+        css_scan_layered_at_blocks(stxt, "", mut layer_paths, mut next_anon, mut ord, mut blocks)
+    }
+    let res: Option<f64> = .None
+    for b in blocks {
+        if b.kind != "font-face" { continue }
+        let ff_name = ""
+        let asc: Option<f64> = .None
+        let desc: Option<f64> = .None
+        let gap: Option<f64> = .None
+        for rd in split_css_decls_top_level(b.body) {
+            let cpos: Option<u64> = .None
+            for ci in 0..rd.len() { if rd.byte(ci) == ':' { cpos = .Some(ci); break } }
+            let .Some(cidx) = cpos else { continue }
+            let dk = std.text.ascii_lower_str({ let v: view str = rd[0..cidx]; v.to_owned().trim() })
+            let dv = { let v: view str = rd[(cidx + 1)..rd.len()]; v.to_owned().trim() }
+            if dk == "font-family" {
+                let unq = if dv.len() >= 2 && ((dv.starts_with("\"") && dv.ends_with("\"")) || (dv.starts_with("'") && dv.ends_with("'"))) {
+                    let v: view str = dv[1..(dv.len() - 1)]
+                    v.to_owned().trim()
+                } else { dv }
+                ff_name = std.text.ascii_lower_str(unq)
+            } else if dk == "ascent-override" && dv.ends_with("%") {
+                let pv: view str = dv[0..(dv.len() - 1)]
+                asc = (try std.num.parse_f64(pv.to_owned().trim())).ok()
+            } else if dk == "descent-override" && dv.ends_with("%") {
+                let pv: view str = dv[0..(dv.len() - 1)]
+                desc = (try std.num.parse_f64(pv.to_owned().trim())).ok()
+            } else if dk == "line-gap-override" && dv.ends_with("%") {
+                let pv: view str = dv[0..(dv.len() - 1)]
+                gap = (try std.num.parse_f64(pv.to_owned().trim())).ok()
+            }
+        }
+        if !ff_name.is_empty() && fams.contains(ff_name) && (asc.is_some() || desc.is_some() || gap.is_some()) {
+            let total_pct = (asc ?? 80.0) + (desc ?? 20.0) + (gap ?? 0.0)
+            res = .Some(total_pct / 100.0)
+        }
+    }
+    res
 }
 
 priv fn css_parse_at_property_block(pname: str, body: str) -> Option<CssRegPropDef> {
@@ -29461,6 +29778,97 @@ priv fn css_matches_with_scope(dom: html.Arena, nid: html.NodeId, sel_raw: str, 
         if nid == sr { return false }
         return css.matches_selector(dom, nid, "*$rest_n").ok() ?? false
     }
+    // Handle rightmost top-level combinator when selector contains `:scope` (e.g. `:is(.a:not(:scope)) :scope`, `.x > :scope`)
+    let rcomb_pos: Option<u64> = .None
+    let rcomb_ch: u8 = 0u8
+    let scan_pd: i32 = 0
+    let scan_bd: i32 = 0
+    let scan_q: u8 = 0u8
+    let si: u64 = 0
+    while si < sel.len() {
+        let cb = sel.byte(si)
+        if scan_q != 0u8 {
+            if cb == '\\' && si + 1 < sel.len() { si += 2; continue }
+            if cb == scan_q { scan_q = 0u8 }
+            si += 1
+            continue
+        }
+        if cb == '"' || cb == '\'' { scan_q = cb; si += 1; continue }
+        if cb == '(' { scan_pd += 1; si += 1; continue }
+        if cb == ')' && scan_pd > 0 { scan_pd -= 1; si += 1; continue }
+        if cb == '[' { scan_bd += 1; si += 1; continue }
+        if cb == ']' && scan_bd > 0 { scan_bd -= 1; si += 1; continue }
+        if scan_pd == 0 && scan_bd == 0 {
+            if cb == '>' || cb == '+' || cb == '~' {
+                rcomb_pos = .Some(si)
+                rcomb_ch = cb
+            } else if cb == ' ' || cb == '\t' {
+                // Only record space combinator if not adjacent to >, +, ~
+                let k_prev = si
+                while k_prev > 0 && (sel.byte(k_prev - 1) == ' ' || sel.byte(k_prev - 1) == '\t') { k_prev -= 1 }
+                let k_next = si
+                while k_next < sel.len() && (sel.byte(k_next) == ' ' || sel.byte(k_next) == '\t') { k_next += 1 }
+                let prev_c = if k_prev > 0 { sel.byte(k_prev - 1) } else { 0u8 }
+                let next_c = if k_next < sel.len() { sel.byte(k_next) } else { 0u8 }
+                if prev_c != 0u8 && next_c != 0u8
+                    && prev_c != '>' && prev_c != '+' && prev_c != '~'
+                    && next_c != '>' && next_c != '+' && next_c != '~'
+                {
+                    rcomb_pos = .Some(si)
+                    rcomb_ch = ' '
+                }
+            }
+        }
+        si += 1
+    }
+    if rcomb_pos is .Some(cpos) {
+        let left_v: view str = sel[0..cpos]
+        let left_s = left_v.to_owned().trim()
+        let right_v: view str = sel[(cpos + 1)..sel.len()]
+        let right_s = right_v.to_owned().trim()
+        if !left_s.is_empty() && !right_s.is_empty() {
+            if !css_matches_with_scope(dom, nid, right_s, .Some(sr)) {
+                return false
+            }
+            if rcomb_ch == '>' {
+                if dom.nodes[nid.index()].parent is .Some(par) && (par == sr || dom.nodes[par.index()].kind is .Element(_)) {
+                    return css_matches_with_scope(dom, par, left_s, .Some(sr))
+                }
+                return false
+            }
+            if rcomb_ch == '+' {
+                let ps = dom.nodes[nid.index()].prev_sibling
+                while ps is .Some(prev) {
+                    if dom.nodes[prev.index()].kind is .Element(_) {
+                        return css_matches_with_scope(dom, prev, left_s, .Some(sr))
+                    }
+                    ps = dom.nodes[prev.index()].prev_sibling
+                }
+                return false
+            }
+            if rcomb_ch == '~' {
+                let ps = dom.nodes[nid.index()].prev_sibling
+                while ps is .Some(prev) {
+                    if dom.nodes[prev.index()].kind is .Element(_) {
+                        if css_matches_with_scope(dom, prev, left_s, .Some(sr)) { return true }
+                    }
+                    ps = dom.nodes[prev.index()].prev_sibling
+                }
+                return false
+            }
+            // Descendant combinator (' ')
+            let cur_a = dom.nodes[nid.index()].parent
+            let ga: u32 = 0
+            while cur_a is .Some(anc) && ga < 256 {
+                if anc == sr || dom.nodes[anc.index()].kind is .Element(_) {
+                    if css_matches_with_scope(dom, anc, left_s, .Some(sr)) { return true }
+                }
+                cur_a = dom.nodes[anc.index()].parent
+                ga += 1
+            }
+            return false
+        }
+    }
     // Handle `:is(...)` and `:where(...)` containing `:scope`
     if (slw.starts_with(":is(") || slw.starts_with(":where(")) && slw.ends_with(")") && slw.contains(":scope") {
         let p_open: u64 = if slw.starts_with(":is(") { 4 } else { 7 }
@@ -29472,6 +29880,13 @@ priv fn css_matches_with_scope(dom: html.Arena, nid: html.NodeId, sel_raw: str, 
             }
         }
         return false
+    }
+    // Handle compound selector containing `:not(:scope)` (e.g. `.b:not(:scope)`, `.a.x:not(:scope)`)
+    if slw.contains(":not(:scope)") && !slw.contains(":is(") && !slw.contains(":where(") && !slw.contains(":has(") {
+        if nid == sr { return false }
+        let stripped = sel.replace(":not(:scope)", "").replace(":NOT(:SCOPE)", "").trim()
+        if stripped.is_empty() { return true }
+        return css_matches_with_scope(dom, nid, stripped, .Some(sr))
     }
     // Check compound selector ending in `:scope` (e.g. `.b:scope` or `div.b:scope`)
     if slw.ends_with(":scope") && !sel.contains(" ") && !sel.contains(">") && !sel.contains("+") && !sel.contains("~") {
@@ -29675,7 +30090,10 @@ priv fn css_el_container_names_and_type(amap: Map<str, str>) -> (Vec<str>, str) 
             if ctype.is_empty() && sp.len() >= 2 { ctype = std.text.ascii_lower_str(sp[1].trim()) }
         }
     }
-    if !cname_raw.is_empty() && std.text.ascii_lower_str(cname_raw) != "none" {
+    if ctype == "initial" || ctype == "normal" || ctype == "unset" || ctype == "revert" {
+        ctype = ""
+    }
+    if !cname_raw.is_empty() && std.text.ascii_lower_str(cname_raw) != "none" && std.text.ascii_lower_str(cname_raw) != "initial" {
         for nt in css_split_ws_top_level(cname_raw) {
             if !nt.is_empty() { names.push(nt.clone()) }
         }
@@ -29718,7 +30136,7 @@ priv fn css_measure_el_content_box_ctx(
     base_ctx: CssMathCtx,
 ) -> (f64, f64, bool) {
     let wm = std.text.ascii_lower_str((amap.lookup("writing-mode") ?? "horizontal-tb").trim())
-    let is_vert = wm == "vertical-rl" || wm == "vertical-lr" || wm == "sideways-rl" || wm == "sideways-lr"
+    let is_vert = base_ctx.is_vertical_wm || wm == "vertical-rl" || wm == "vertical-lr" || wm == "sideways-rl" || wm == "sideways-lr"
     let fs = base_ctx.font_size
     if amap.lookup("font-size") is .Some(fss) {
         if css_eval_math_sum(fss, CssMathCtx { font_size: fs, root_font_size: base_ctx.root_font_size, vw: outer_vw, vh: outer_vh, cqw: outer_cqw, cqh: outer_cqh, cqi: outer_cqw, cqb: outer_cqh, ..base_ctx.clone() }, 0) is .Some(mv) && mv.unit == .Px {
@@ -30998,6 +31416,34 @@ priv fn css_measure_el_content_box_rec_ex(
     css_measure_el_content_box_rec_ctx(dom, anc, amap, base_rules, is_size_ct, outer_cqw, outer_cqh, outer_cqw, outer_cqh, CssMathCtx {}, depth)
 }
 
+priv fn css_inherited_writing_mode_dom(
+    dom: html.Arena,
+    nid: html.NodeId,
+    nmap: Map<str, str>,
+    rules: Vec<CssRawRule>,
+) -> str {
+    if nmap.lookup("writing-mode") is .Some(v) {
+        let lv = std.text.ascii_lower_str(v.trim())
+        if !lv.is_empty() && !css_is_wide_keyword(lv) { return lv }
+        if lv == "initial" { return "horizontal-tb" }
+    }
+    let cur = css_flat_tree_parent_dom(dom, nid)
+    let guard: u32 = 0
+    while cur is .Some(pid) && guard < 32 {
+        guard += 1
+        if pid.index() < dom.nodes.len() && dom.nodes[pid.index()].kind is .Element(_) {
+            let pmap = css_collect_element_cascaded_map(dom, pid, .None, rules)
+            if pmap.lookup("writing-mode") is .Some(v) {
+                let lv = std.text.ascii_lower_str(v.trim())
+                if !lv.is_empty() && !css_is_wide_keyword(lv) { return lv }
+                if lv == "initial" { return "horizontal-tb" }
+            }
+        }
+        cur = css_flat_tree_parent_dom(dom, pid)
+    }
+    "horizontal-tb"
+}
+
 priv fn css_measure_el_content_box_rec_ctx(
     dom: html.Arena,
     anc: html.NodeId,
@@ -31011,7 +31457,7 @@ priv fn css_measure_el_content_box_rec_ctx(
     base_ctx: CssMathCtx,
     depth: u32,
 ) -> (f64, f64, bool) {
-    let wm = std.text.ascii_lower_str((amap.lookup("writing-mode") ?? "horizontal-tb").trim())
+    let wm = css_inherited_writing_mode_dom(dom, anc, amap, base_rules)
     let is_vert = wm == "vertical-rl" || wm == "vertical-lr" || wm == "sideways-rl" || wm == "sideways-lr"
     let w_raw: Option<str> = match amap.lookup("width") {
         .Some(v) => .Some(v)
@@ -31027,21 +31473,188 @@ priv fn css_measure_el_content_box_rec_ctx(
     }
     let needs_parent_h = match h_raw {
         .Some(hs) => hs.contains("%")
-        .None => false
+        .None => is_vert
     }
-    let pw = vp_w
+    let pw = if dom.modal_dialogs.contains(anc.raw) && w_raw.is_none() { 0.0 } else { vp_w }
     let ph = vp_h
-    if (needs_parent_w || needs_parent_h) && depth < 12 {
+    if (needs_parent_w || needs_parent_h) && depth < 12 && !dom.modal_dialogs.contains(anc.raw) {
         if css_flat_tree_parent_dom(dom, anc) is .Some(par) && par.index() < dom.nodes.len() && dom.nodes[par.index()].kind is .Element(pel) {
             if pel.tag != "html" && pel.tag != "body" {
                 let pmap = css_collect_element_cascaded_map(dom, par, .None, base_rules)
                 let (ppw, pph, _) = css_measure_el_content_box_rec_ctx(dom, par, pmap, base_rules, false, vp_w, vp_h, outer_cqw, outer_cqh, CssMathCtx {}, depth + 1)
                 pw = ppw
                 ph = pph
+                if needs_parent_w {
+                    let cc_raw = pmap.lookup("column-count") ?? ""
+                    let cc_val: f64 = (try std.num.parse_f64(cc_raw.trim())).ok() ?? 0.0
+                    if cc_val >= 2.0 && ppw > 0.0 {
+                        let cgap: f64 = match pmap.lookup("column-gap") {
+                            .Some(gs) => {
+                                let glw = std.text.ascii_lower_str(gs.trim())
+                                if glw == "normal" { 16.0 }
+                                else if glw == "0" || glw == "0px" { 0.0 }
+                                else if css_eval_math_sum(glw, CssMathCtx { pct_base: .Some(ppw), vw: vp_w, vh: vp_h, ..CssMathCtx {} }, 0) is .Some(mv) && mv.unit == .Px { mv.val }
+                                else { 0.0 }
+                            }
+                            .None => 16.0
+                        }
+                        pw = std.f64.max(0.0, (ppw - (cc_val - 1.0) * cgap) / cc_val)
+                    }
+                }
+                let pdisp = std.text.ascii_lower_str((pmap.lookup("display") ?? "").trim())
+                if needs_parent_w && (pdisp == "grid" || pdisp == "inline-grid") {
+                    if pmap.lookup("grid-template-columns") is .Some(gtc) {
+                        let tks = css_split_ws_top_level(gtc.trim())
+                        if !tks.is_empty() {
+                            let child_idx: u64 = 0
+                            for cid in dom.children_ids(par) {
+                                if cid == anc { break }
+                                if cid.index() < dom.nodes.len() && dom.nodes[cid.index()].kind is .Element(_) {
+                                    child_idx += 1
+                                }
+                            }
+                            let col_idx = child_idx % tks.len()
+                            let fixed_sum = 0.0
+                            let fr_sum = 0.0
+                            let track_vals: Vec<(bool, f64)> = []
+                            for tk in tks {
+                                let tlw = std.text.ascii_lower_str(tk.trim())
+                                if tlw.ends_with("fr") {
+                                    let fv: view str = tlw[0..(tlw.len() - 2)]
+                                    let fnv = (try std.num.parse_f64(fv.to_owned().trim())).ok() ?? 0.0
+                                    fr_sum += fnv
+                                    track_vals.push((true, fnv))
+                                } else if css_eval_math_sum(tlw, CssMathCtx { pct_base: .Some(ppw), vw: vp_w, vh: vp_h, ..CssMathCtx {} }, 0) is .Some(mv) && mv.unit == .Px {
+                                    fixed_sum += mv.val
+                                    track_vals.push((false, mv.val))
+                                } else {
+                                    track_vals.push((false, 0.0))
+                                }
+                            }
+                            if col_idx < track_vals.len() {
+                                let (is_fr, tv) = track_vals[col_idx]
+                                if is_fr && fr_sum > 0.0 {
+                                    let rem = if ppw > fixed_sum { ppw - fixed_sum } else { 0.0 }
+                                    pw = rem * tv / fr_sum
+                                } else if !is_fr && tv > 0.0 {
+                                    pw = tv
+                                }
+                            }
+                        }
+                    }
+                } else if needs_parent_w && (pdisp == "flex" || pdisp == "inline-flex") {
+                    let fdir = std.text.ascii_lower_str((pmap.lookup("flex-direction") ?? "row").trim())
+                    if fdir == "row" || fdir == "row-reverse" {
+                        let own_flex_raw = std.text.ascii_lower_str((amap.lookup("flex") ?? amap.lookup("flex-grow") ?? "").trim())
+                        if !own_flex_raw.is_empty() && own_flex_raw != "none" && own_flex_raw != "0" {
+                            let fixed_sib_w = 0.0
+                            let own_sg = std.text.ascii_lower_str((amap.lookup("flex-grow") ?? "").trim())
+                            let own_sf = std.text.ascii_lower_str((amap.lookup("flex") ?? "").trim())
+                            let own_grow = if !own_sg.is_empty() {
+                                (try std.num.parse_f64(own_sg)).ok() ?? 0.0
+                            } else if !own_sf.is_empty() && own_sf != "none" && own_sf != "initial" {
+                                let fts = css_split_ws_top_level(own_sf)
+                                if !fts.is_empty() { (try std.num.parse_f64(fts[0])).ok() ?? 0.0 } else { 0.0 }
+                            } else {
+                                0.0
+                            }
+                            let total_grow = if own_grow > 0.0 { own_grow } else { 0.0 }
+                            for cid in dom.children_ids(par) {
+                                if cid == anc { continue }
+                                if cid.index() >= dom.nodes.len() || !(dom.nodes[cid.index()].kind is .Element(_)) { continue }
+                                let cmap_s = css_collect_element_cascaded_map(dom, cid, .None, base_rules)
+                                let sdisp = std.text.ascii_lower_str((cmap_s.lookup("display") ?? "").trim())
+                                if sdisp == "none" { continue }
+                                let sg_raw = std.text.ascii_lower_str((cmap_s.lookup("flex-grow") ?? "").trim())
+                                let sf_raw = std.text.ascii_lower_str((cmap_s.lookup("flex") ?? "").trim())
+                                let grow = if !sg_raw.is_empty() {
+                                    (try std.num.parse_f64(sg_raw)).ok() ?? 0.0
+                                } else if !sf_raw.is_empty() && sf_raw != "none" && sf_raw != "initial" {
+                                    let fts = css_split_ws_top_level(sf_raw)
+                                    if !fts.is_empty() { (try std.num.parse_f64(fts[0])).ok() ?? 0.0 } else { 0.0 }
+                                } else {
+                                    0.0
+                                }
+                                if grow > 0.0 {
+                                    total_grow += grow
+                                } else if cmap_s.lookup("width") is .Some(sws) {
+                                    if css_eval_math_sum(sws, CssMathCtx { pct_base: .Some(ppw), vw: vp_w, vh: vp_h, ..CssMathCtx {} }, 0) is .Some(smv) && smv.unit == .Px {
+                                        fixed_sib_w += smv.val
+                                    }
+                                } else {
+                                    let stxt = dom.text_content(cid).trim()
+                                    if !stxt.is_empty() {
+                                        let s_fs = css_resolve_el_font_size_rec(dom, cid, base_rules, 16.0, 0)
+                                        if cmap_s.lookup("font-size").is_none() {
+                                            if cmap_s.lookup("font") is .Some(fsh) {
+                                                for ftk in css_split_ws_top_level(fsh) {
+                                                    let fpart = match (try ftk.find("/")).ok() {
+                                                        .Some(si) => { let v: view str = ftk[0..si]; v.to_owned() }
+                                                        .None => ftk.clone()
+                                                    }
+                                                    if css_parse_number_and_unit(fpart) is .Some((fv, "px")) && fv > 0.0 {
+                                                        s_fs = fv
+                                                        break
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let s_ff = std.text.ascii_lower_str(cmap_s.lookup("font-family") ?? cmap_s.lookup("font") ?? "")
+                                        let char_mult = if s_ff.contains("ahem") { 1.0 } else { 0.55 }
+                                        fixed_sib_w += stxt.len().to_f64() * s_fs * char_mult
+                                    }
+                                }
+                            }
+                            if own_grow > 0.0 && total_grow > 0.0 {
+                                let rem = if ppw > fixed_sib_w { ppw - fixed_sib_w } else { 0.0 }
+                                pw = rem * own_grow / total_grow
+                            }
+                        }
+                    }
+                } else if needs_parent_w {
+                    // Check preceding float sibling(s) when `anc` establishes a BFC (size/inline-size container)
+                    let (_, act) = css_el_container_names_and_type(amap)
+                    if is_size_ct || !act.is_empty() {
+                        let float_w = 0.0
+                        let float_h = 0.0
+                        let flow_y = 0.0
+                        for cid in dom.children_ids(par) {
+                            if cid == anc { break }
+                            if cid.index() >= dom.nodes.len() || !(dom.nodes[cid.index()].kind is .Element(_)) { continue }
+                            let smap = css_collect_element_cascaded_map(dom, cid, .None, base_rules)
+                            let fl = std.text.ascii_lower_str((smap.lookup("float") ?? "none").trim())
+                            let sw_v = match smap.lookup("width") {
+                                .Some(ws) => match css_eval_math_sum(ws, CssMathCtx { pct_base: .Some(ppw), vw: vp_w, vh: vp_h, ..CssMathCtx {} }, 0) {
+                                    .Some(mv) if mv.unit == .Px => mv.val
+                                    _ => 0.0
+                                }
+                                .None => 0.0
+                            }
+                            let sh_v = match smap.lookup("height") {
+                                .Some(hs) => match css_eval_math_sum(hs, CssMathCtx { pct_base: .Some(pph), vw: vp_w, vh: vp_h, ..CssMathCtx {} }, 0) {
+                                    .Some(mv) if mv.unit == .Px => mv.val
+                                    _ => 0.0
+                                }
+                                .None => 0.0
+                            }
+                            if fl == "left" || fl == "right" {
+                                float_w += sw_v
+                                if sh_v > float_h { float_h = sh_v }
+                            } else {
+                                flow_y += sh_v
+                            }
+                        }
+                        if float_w > 0.0 && flow_y < float_h {
+                            pw = if pw > float_w { pw - float_w } else { 0.0 }
+                        }
+                    }
+                }
             }
         }
     }
-    css_measure_el_content_box_ctx(dom, anc, amap, is_size_ct, pw, ph, outer_cqw, outer_cqh, base_ctx)
+    let next_ctx = base_ctx.clone()
+    next_ctx.is_vertical_wm = is_vert
+    css_measure_el_content_box_ctx(dom, anc, amap, is_size_ct, pw, ph, outer_cqw, outer_cqh, next_ctx)
 }
 
 priv fn css_cq_uses_size_features(norm_q: str) -> bool {
@@ -31238,6 +31851,201 @@ priv fn css_apply_dom_animations_to_map(
     }
 }
 
+priv fn css_get_cached_root_rules_dom(
+    dom: html.Arena,
+    root: html.NodeId,
+    nid_root: html.NodeId,
+    base_rules: Vec<CssRawRule>,
+    mut root_cache: Map<u32, Vec<CssRawRule>>,
+) -> Vec<CssRawRule> {
+    if root.raw == nid_root.raw {
+        return base_rules.clone()
+    }
+    match root_cache.lookup(root.raw) {
+        .Some(cached) => cached
+        .None => {
+            let built = css_collect_base_rules_for_root_dom(dom, root)
+            root_cache.insert(root.raw, built.clone())
+            built
+        }
+    }
+}
+
+priv fn css_merge_shadow_rules_for_el_dom(
+    dom: html.Arena,
+    el: html.NodeId,
+    el_root: html.NodeId,
+    el_rules: Vec<CssRawRule>,
+    nid_root: html.NodeId,
+    base_rules: Vec<CssRawRule>,
+    mut root_cache: Map<u32, Vec<CssRawRule>>,
+) -> Vec<CssRawRule> {
+    let has_own_sr = dom.shadow_root(el).is_some()
+        || (el.index() < dom.nodes.len() && dom.nodes[el.index()].shadow_root.is_some())
+    let has_par_sr = el.index() < dom.nodes.len() && match dom.nodes[el.index()].parent {
+        .Some(p) if p.index() < dom.nodes.len() => dom.shadow_root(p).is_some() || dom.nodes[p.index()].shadow_root.is_some()
+        _ => false
+    }
+    let has_part = dom.is_shadow_root(el_root)
+        && dom.get_element_attr(el, "part") is .Some(pa) && !pa.trim().is_empty()
+    if !has_own_sr && !has_par_sr && !has_part {
+        return el_rules.clone()
+    }
+    let merged = el_rules.clone()
+    let next_ord = merged.len() + 1000
+    // 1. :host rules from el's own shadow root
+    let own_sr_opt: Option<html.NodeId> = match dom.shadow_root(el) {
+        .Some(sr) => .Some(sr)
+        .None => if el.index() < dom.nodes.len() { dom.nodes[el.index()].shadow_root } else { .None }
+    }
+    if own_sr_opt is .Some(sr_nid) {
+        let sr_rules = css_get_cached_root_rules_dom(dom, sr_nid, nid_root, base_rules, mut root_cache)
+        for sr in sr_rules {
+            let st = sr.selector.trim()
+            let (st_base, st_pseudo) = css_split_selector_pseudo(st)
+            if st_pseudo.is_empty() && css_is_host_selector(st_base) && css_matches_host_selector(dom, el, st_base) {
+                merged.push(CssRawRule {
+                    selector: "*"
+                    decls: sr.decls.clone()
+                    order: next_ord
+                    layer_order: sr.layer_order
+                    container_cond: .None
+                    tree_level: 0u8
+                })
+                next_ord += 1
+            }
+        }
+    }
+    // 2. ::slotted() rules from el's parent's shadow root
+    if el.index() < dom.nodes.len() && dom.nodes[el.index()].parent is .Some(p_nid) && p_nid.index() < dom.nodes.len() {
+        let par_sr_opt: Option<html.NodeId> = match dom.shadow_root(p_nid) {
+            .Some(sr) => .Some(sr)
+            .None => dom.nodes[p_nid.index()].shadow_root
+        }
+        if par_sr_opt is .Some(sr_nid) {
+            let sr_rules = css_get_cached_root_rules_dom(dom, sr_nid, nid_root, base_rules, mut root_cache)
+            for sr in sr_rules {
+                let st = sr.selector.trim()
+                if (try st.find("::slotted(")).ok() is .Some(sp) {
+                    let rest = { let rv: view str = st[(sp + 10)..st.len()]; rv.to_owned() }
+                    if (try rest.find(")")).ok() is .Some(se) {
+                        let inner_sel = { let iv: view str = rest[0..se]; iv.to_owned().trim() }
+                        let after_p = { let av: view str = rest[(se + 1)..rest.len()]; av.to_owned().trim() }
+                        if after_p.is_empty() {
+                            let ok = if inner_sel == "*" || inner_sel.is_empty() {
+                                true
+                            } else {
+                                css.matches_selector(dom, el, inner_sel).ok() ?? false
+                            }
+                            if ok {
+                                merged.push(CssRawRule {
+                                    selector: "*"
+                                    decls: sr.decls.clone()
+                                    order: next_ord
+                                    layer_order: sr.layer_order
+                                    container_cond: .None
+                                    tree_level: 0u8
+                                })
+                                next_ord += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 3. ::part() rules from outer shadow host tree (and :host::part() in own shadow root)
+    if has_part {
+        if dom.get_element_attr(el, "part") is .Some(part_attr) {
+            let cur_parts = css_split_ws_top_level(part_attr)
+            // Own shadow root :host::part(...)
+            for sr in el_rules {
+                if (try sr.selector.find("::part(")).ok() is .Some(pp) {
+                    let host_sel = { let hv: view str = sr.selector[0..pp]; hv.to_owned().trim() }
+                    if css_is_host_selector(host_sel) {
+                        let rest = { let rv: view str = sr.selector[(pp + 7)..sr.selector.len()]; rv.to_owned() }
+                        if (try rest.find(")")).ok() is .Some(pe) {
+                            let pname = { let pv: view str = rest[0..pe]; pv.to_owned().trim() }
+                            let after_part = { let av: view str = rest[(pe + 1)..rest.len()]; av.to_owned().trim() }
+                            if after_part.is_empty() && cur_parts.contains(pname) {
+                                if dom.shadow_host(el_root) is .Some(hnid) && css_matches_host_selector(dom, hnid, host_sel) {
+                                    merged.push(CssRawRule {
+                                        selector: "*"
+                                        decls: sr.decls.clone()
+                                        order: next_ord
+                                        layer_order: sr.layer_order
+                                        container_cond: .None
+                                        tree_level: 2u8
+                                    })
+                                    next_ord += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Outer shadow host tree ::part(...)
+            let cur_root = el_root
+            let hops: u32 = 0
+            while hops < 16 && !cur_parts.is_empty() && dom.is_shadow_root(cur_root) {
+                let .Some(hnid) = dom.shadow_host(cur_root) else { break }
+                let outer_root = css_dom_root_of(dom, hnid)
+                let outer_rules = css_get_cached_root_rules_dom(dom, outer_root, nid_root, base_rules, mut root_cache)
+                for orule in outer_rules {
+                    if (try orule.selector.find("::part(")).ok() is .Some(pp) {
+                        let rest = { let rv: view str = orule.selector[(pp + 7)..orule.selector.len()]; rv.to_owned() }
+                        if (try rest.find(")")).ok() is .Some(pe) {
+                            let pname = { let pv: view str = rest[0..pe]; pv.to_owned().trim() }
+                            let after_part = { let av: view str = rest[(pe + 1)..rest.len()]; av.to_owned().trim() }
+                            if after_part.is_empty() && cur_parts.contains(pname) {
+                                let host_sel = { let hv: view str = orule.selector[0..pp]; hv.to_owned().trim() }
+                                let host_ok = if host_sel.is_empty() {
+                                    true
+                                } else if css_is_host_selector(host_sel) {
+                                    css_matches_host_selector(dom, hnid, host_sel)
+                                } else {
+                                    css.matches_selector(dom, hnid, host_sel).ok() ?? false
+                                }
+                                if host_ok {
+                                    merged.push(CssRawRule {
+                                        selector: "*"
+                                        decls: orule.decls.clone()
+                                        order: next_ord
+                                        layer_order: orule.layer_order
+                                        container_cond: .None
+                                        tree_level: 2u8
+                                    })
+                                    next_ord += 1
+                                }
+                            }
+                        }
+                    }
+                }
+                if !dom.is_shadow_root(outer_root) { break }
+                let .Some(exp_raw) = dom.get_element_attr(hnid, "exportparts") else { break }
+                let next_parts: Vec<str> = []
+                for entry in css_split_top_level(exp_raw, ',') {
+                    let et = entry.trim()
+                    if et.is_empty() { continue }
+                    if (try et.find(":")).ok() is .Some(cp) {
+                        let inn = { let iv: view str = et[0..cp]; iv.to_owned().trim() }
+                        let outn = { let ov: view str = et[(cp + 1)..et.len()]; ov.to_owned().trim() }
+                        if !inn.is_empty() && !outn.is_empty() && cur_parts.contains(inn) && !next_parts.contains(outn) {
+                            next_parts.push(outn)
+                        }
+                    } else if cur_parts.contains(et) && !next_parts.contains(et) {
+                        next_parts.push(et)
+                    }
+                }
+                cur_parts = move next_parts
+                cur_root = outer_root
+                hops += 1
+            }
+        }
+    }
+    merged
+}
+
 priv fn css_eval_single_at_container_cond(
     dom: html.Arena,
     nid: html.NodeId,
@@ -31276,20 +32084,11 @@ priv fn css_eval_single_at_container_cond(
         guard += 1
         if anc.index() < dom.nodes.len() && dom.nodes[anc.index()].kind is .Element(_) {
             let anc_root = css_dom_root_of(dom, anc)
-            let anc_rules = if anc_root.raw == nid_root.raw {
-                base_rules.clone()
-            } else {
-                match root_cache.lookup(anc_root.raw) {
-                    .Some(cached) => cached
-                    .None => {
-                        let built = css_collect_base_rules_for_root_dom(dom, anc_root)
-                        root_cache.insert(anc_root.raw, built.clone())
-                        built
-                    }
-                }
-            }
+            let anc_base = css_get_cached_root_rules_dom(dom, anc_root, nid_root, base_rules, mut root_cache)
+            let anc_rules = css_merge_shadow_rules_for_el_dom(dom, anc, anc_root, anc_base, nid_root, base_rules, mut root_cache)
             let amap = if anc_root.raw == nid_root.raw && cq_depth < 3 && anc != nid {
-                css_collect_element_cascaded_map_depth(dom, anc, .None, rules, cq_depth + 1)
+                let eval_rules = css_merge_shadow_rules_for_el_dom(dom, anc, anc_root, rules, nid_root, base_rules, mut root_cache)
+                css_collect_element_cascaded_map_depth(dom, anc, .None, eval_rules, cq_depth + 1)
             } else {
                 css_collect_element_cascaded_map_depth(dom, anc, .None, anc_rules, cq_depth + 1)
             }
@@ -31317,7 +32116,7 @@ priv fn css_eval_single_at_container_cond(
                     continue
                 }
                 // CSS Conditional 5 §3: container must support ALL axes queried by the condition!
-                let awm = std.text.ascii_lower_str((amap.lookup("writing-mode") ?? "horizontal-tb").trim())
+                let awm = css_inherited_writing_mode_dom(dom, anc, amap, anc_rules)
                 let avert = awm == "vertical-rl" || awm == "vertical-lr" || awm == "sideways-rl" || awm == "sideways-lr"
                 let anc_has_w = has_block || !avert
                 let anc_has_h = has_block || avert
@@ -31362,18 +32161,8 @@ priv fn css_eval_single_at_container_cond(
                     ci -= 1
                     let cn = chain[ci]
                     let cr = css_dom_root_of(dom, cn)
-                    let crules = if cr.raw == nid_root.raw {
-                        base_rules.clone()
-                    } else {
-                        match root_cache.lookup(cr.raw) {
-                            .Some(cached) => cached
-                            .None => {
-                                let built = css_collect_base_rules_for_root_dom(dom, cr)
-                                root_cache.insert(cr.raw, built.clone())
-                                built
-                            }
-                        }
-                    }
+                    let crules_base = css_get_cached_root_rules_dom(dom, cr, nid_root, base_rules, mut root_cache)
+                    let crules = css_merge_shadow_rules_for_el_dom(dom, cn, cr, crules_base, nid_root, base_rules, mut root_cache)
                     let cm = css_collect_element_cascaded_map(dom, cn, .None, crules)
                     if cm.lookup("animation").is_some() || cm.lookup("animation-name").is_some() {
                         css_apply_dom_animations_to_map(dom, cr, cn, mut cm)
@@ -31467,9 +32256,11 @@ priv fn css_eval_single_at_container_cond(
                 }
                 fs = css_resolve_el_font_size_rec(dom, anc, anc_rules, root_fs, 0)
                 lh = fs * 1.2
-                // Walk anc -> ancestors for inherited line-height and font-family (Ahem)
+                // Walk anc -> ancestors for inherited line-height and font-family (Ahem / @font-face metrics)
                 let lh_found = false
+                let lh_is_normal = false
                 let ff_found = false
+                let active_ff = ""
                 let lcur: Option<html.NodeId> = .Some(anc)
                 let lg: u32 = 0
                 while lcur is .Some(ln) && lg < 32 && !(lh_found && ff_found) {
@@ -31478,6 +32269,7 @@ priv fn css_eval_single_at_container_cond(
                         let lmap = if ln == anc { amap.clone() } else { css_collect_element_cascaded_map(dom, ln, .None, anc_rules) }
                         if !ff_found {
                             if lmap.lookup("font-family") is .Some(lff) {
+                                active_ff = lff.clone()
                                 is_ahem = std.text.ascii_lower_str(lff).contains("ahem")
                                 ff_found = true
                             }
@@ -31487,6 +32279,7 @@ priv fn css_eval_single_at_container_cond(
                                 let alt = std.text.ascii_lower_str(alhs.trim())
                                 if alt == "normal" {
                                     lh = fs * 1.2
+                                    lh_is_normal = true
                                     lh_found = true
                                 } else if css_eval_math_sum(alt, CssMathCtx { font_size: fs, root_font_size: root_fs, root_line_height: root_lh, vw: vp_w, vh: vp_h, ..CssMathCtx {} }, 0) is .Some(lmv) {
                                     if lmv.unit == .Px { lh = lmv.val; lh_found = true }
@@ -31499,6 +32292,11 @@ priv fn css_eval_single_at_container_cond(
                     lcur = css_flat_tree_parent_dom(dom, ln)
                 }
                 if !ff_found { is_ahem = root_is_ahem }
+                if (lh_is_normal || !lh_found) && !active_ff.is_empty() {
+                    if css_font_face_line_height_mult(dom, active_ff) is .Some(ff_mult) {
+                        lh = fs * ff_mult
+                    }
+                }
             }
             let base_font_ctx = CssMathCtx {
                 font_size: fs
@@ -31785,17 +32583,59 @@ priv fn css_collect_element_cascaded_map_depth(
         let scope_root: Option<html.NodeId> = .None
         let scope_dist: u32 = 0u32
         let is_scoped = !r.scopes.is_empty()
+        let matched = false
         if is_scoped {
             let sel_lw_sc = std.text.ascii_lower_str(sel_base)
             let mentions_scope = sel_base.is_empty() || sel_lw_sc.contains(":scope") || sel_base.contains("&")
-            let .Some((sr, sd)) = css_eval_scope_chain_ex(dom, nid, r.scopes, !mentions_scope) else { continue }
-            scope_root = .Some(sr)
-            scope_dist = sd
+            if r.scopes.len() == 1 && !sel_base.is_empty() && mentions_scope {
+                // Backtrack across nested matching @scope roots (nearest first) until selector matches!
+                let sf = r.scopes[0]
+                let cur_sc: Option<html.NodeId> = .Some(nid)
+                let dist_sc: u32 = 0u32
+                let path_sc: Vec<html.NodeId> = []
+                let g_sc: u32 = 0
+                while cur_sc is .Some(cand) && g_sc < 256 {
+                    g_sc += 1
+                    let is_m = match sf.start_sel {
+                        .Some(ssel) => css_matches_with_scope(dom, cand, ssel, .None)
+                        .None => match sf.implicit_root {
+                            .Some(ir) => cand == ir
+                            .None => true
+                        }
+                    }
+                    if is_m {
+                        let excluded = match sf.end_sel {
+                            .Some(esel) => {
+                                let ex_hit = for pnode in path_sc {
+                                    if css_matches_with_scope(dom, pnode, esel, .Some(cand)) { break true }
+                                } else { false }
+                                if !ex_hit && css_matches_with_scope(dom, cand, esel, .Some(cand)) { true } else { ex_hit }
+                            }
+                            .None => false
+                        }
+                        if !excluded && css_matches_with_scope(dom, nid, sel_base, .Some(cand)) {
+                            scope_root = .Some(cand)
+                            scope_dist = dist_sc
+                            matched = true
+                            break
+                        }
+                    }
+                    path_sc.push(cand)
+                    cur_sc = if cand.index() < dom.nodes.len() { dom.nodes[cand.index()].parent } else { .None }
+                    dist_sc += 1u32
+                }
+            } else {
+                let .Some((sr, sd)) = css_eval_scope_chain_ex(dom, nid, r.scopes, !mentions_scope) else { continue }
+                scope_root = .Some(sr)
+                scope_dist = sd
+                matched = if sel_base.is_empty() { true } else { css_matches_with_scope(dom, nid, sel_base, scope_root) }
+            }
+        } else {
+            if !sel_base.is_empty() && s14_selector_fast_reject(dom, nid, sel_base) {
+                continue
+            }
+            matched = if sel_base.is_empty() { true } else { css_matches_with_scope(dom, nid, sel_base, .None) }
         }
-        if !sel_base.is_empty() && !is_scoped && s14_selector_fast_reject(dom, nid, sel_base) {
-            continue
-        }
-        let matched = if sel_base.is_empty() { true } else { css_matches_with_scope(dom, nid, sel_base, scope_root) }
         if !matched { continue }
         if !css_rule_all_cqs_match_depth(dom, nid, r, rules, !want_pseudo.is_empty(), cq_depth) { continue }
         let spec = r.spec_override ?? css_approx_specificity(sel_base)
@@ -34553,9 +35393,21 @@ priv fn css_subst_attr_res(
                     else if (cb == ')' || cb == ']' || cb == '}') && cd > 0 { cd -= 1 }
                     else if cb == ',' && cd == 0 { cpos = .Some(ci); break }
                 }
-                let head = match cpos {
+                let head_raw = match cpos {
                     .Some(cp) => { let v: view str = inner[0..cp]; v.to_owned().trim() }
                     .None => inner.trim()
+                }
+                let head_unwrapped = match css_unwrap_brace_fallback(head_raw) {
+                    .Some(uh) => uh.trim()
+                    .None => return .Fail
+                }
+                let head = if css_contains_var(head_unwrapped) {
+                    match css_subst_vars_res(head_unwrapped, vars, dom, nid, depth + 1, []) {
+                        .Ok(hs) => hs.trim()
+                        _ => return .Fail
+                    }
+                } else {
+                    head_unwrapped
                 }
                 let fb_opt: Option<str> = match cpos {
                     .Some(cp) => {
@@ -34736,19 +35588,31 @@ priv fn css_eval_style_range_term(
     let tr = raw_t.trim()
     let eff_vars = vars.clone()
     for rk in reg_props.keys_view() {
-        if eff_vars.lookup(rk).is_none() {
-            if reg_props.lookup(rk) is .Some(rp) {
-                if rp.initial_value is .Some(iv) {
-                    eff_vars.insert(rk.clone(), iv)
+        if reg_props.lookup(rk) is .Some(rp) {
+            if rp.initial_value is .Some(iv) {
+                match eff_vars.lookup(rk) {
+                    .None => { eff_vars.insert(rk.clone(), iv) }
+                    .Some(rv) => {
+                        let r_sub = css_subst_vars(rv, vars, 0, [rk.clone()]) ?? rv
+                        let r_a = css_subst_attr_with_vars(r_sub, dom, nid, ctx, 0, rk, vars)
+                        let valid = match r_a {
+                            .Some(ra) => css_validate_registered_prop_value(rp.syntax, ra, ctx).is_some()
+                            .None => false
+                        }
+                        if !valid {
+                            eff_vars.insert(rk.clone(), iv)
+                        }
+                    }
                 }
             }
         }
     }
-    let base = if tr.starts_with("--") && css_is_valid_custom_prop_name(tr) {
+    let is_bare_cprop = tr.starts_with("--") && css_is_valid_custom_prop_name(tr)
+    let base = if is_bare_cprop {
         let .Some(vv) = eff_vars.lookup(tr) else { return .None }
         vv
     } else {
-        tr
+        tr.clone()
     }
     let s1 = css_subst_vars(base, eff_vars, 0, []) ?? base
     let s1_lw = std.text.ascii_lower_str(s1.trim())
@@ -34764,9 +35628,114 @@ priv fn css_eval_style_range_term(
             s1 = eparts[1].trim()
         }
     }
-    let s2 = css_subst_attr(s1, dom, nid, ctx, 0) ?? s1
-    let s3 = css_subst_vars(s2, eff_vars, 0, []) ?? s2
-    css_eval_math_sum(s3, ctx, 0)
+    let s2_opt = css_subst_attr_with_vars(s1, dom, nid, ctx, 0, if is_bare_cprop { tr.clone() } else { "" }, eff_vars)
+    let res_opt: Option<CssMathVal> = match s2_opt {
+        .Some(s2) => {
+            let s3 = css_subst_vars(s2, eff_vars, 0, []) ?? s2
+            css_eval_math_sum(s3, ctx, 0)
+        }
+        .None => .None
+    }
+    if res_opt.is_some() { return res_opt }
+    // If a registered custom property failed substitution/validation (e.g. invalid attr()), fall back to its initial-value!
+    if is_bare_cprop {
+        if reg_props.lookup(tr) is .Some(rp) {
+            if rp.initial_value is .Some(iv) {
+                return css_eval_math_sum(iv, ctx, 0)
+            }
+        }
+    }
+    .None
+}
+
+priv fn css_parse_oklch_or_lch_triple(s: str) -> Option<(str, f64, f64, f64, f64)> {
+    let t = std.text.ascii_lower_str(s.trim())
+    let kind = if t.starts_with("oklch(") && t.ends_with(")") {
+        "oklch"
+    } else if t.starts_with("lch(") && t.ends_with(")") {
+        "lch"
+    } else {
+        return .None
+    }
+    let prefix_len: u64 = if kind == "oklch" { 6 } else { 4 }
+    let inner = { let v: view str = t[prefix_len..(t.len() - 1)]; v.to_owned().trim() }
+    let alpha = 1.0
+    let body = inner.clone()
+    if (try inner.find("/")).ok() is .Some(sp) {
+        body = { let v: view str = inner[0..sp]; v.to_owned().trim() }
+        let a_s = { let v: view str = inner[(sp + 1)..inner.len()]; v.to_owned().trim() }
+        if a_s.ends_with("%") {
+            let pv: view str = a_s[0..(a_s.len() - 1)]
+            alpha = ((try std.num.parse_f64(pv.to_owned().trim())).ok() ?? 100.0) / 100.0
+        } else {
+            alpha = (try std.num.parse_f64(a_s)).ok() ?? 1.0
+        }
+    }
+    let toks = css_split_ws_top_level(body)
+    if toks.len() != 3 { return .None }
+    let l_s = toks[0]
+    let c_s = toks[1]
+    let h_s = toks[2]
+    let l_val = if l_s == "none" { 0.0 } else if l_s.ends_with("%") {
+        let pv: view str = l_s[0..(l_s.len() - 1)]
+        let .Some(pct) = (try std.num.parse_f64(pv.to_owned())).ok() else { return .None }
+        if kind == "oklch" { pct / 100.0 } else { pct }
+    } else {
+        let .Some(v) = (try std.num.parse_f64(l_s)).ok() else { return .None }
+        v
+    }
+    let c_val = if c_s == "none" { 0.0 } else if c_s.ends_with("%") {
+        let pv: view str = c_s[0..(c_s.len() - 1)]
+        let .Some(pct) = (try std.num.parse_f64(pv.to_owned())).ok() else { return .None }
+        if kind == "oklch" { pct * 0.4 / 100.0 } else { pct * 150.0 / 100.0 }
+    } else {
+        let .Some(v) = (try std.num.parse_f64(c_s)).ok() else { return .None }
+        v
+    }
+    let h_val = if h_s == "none" {
+        0.0
+    } else if h_s.ends_with("deg") {
+        let hv: view str = h_s[0..(h_s.len() - 3)]
+        let .Some(v) = (try std.num.parse_f64(hv.to_owned())).ok() else { return .None }
+        v
+    } else if h_s.ends_with("turn") {
+        let hv: view str = h_s[0..(h_s.len() - 4)]
+        let .Some(v) = (try std.num.parse_f64(hv.to_owned())).ok() else { return .None }
+        v * 360.0
+    } else if h_s.ends_with("rad") {
+        let hv: view str = h_s[0..(h_s.len() - 3)]
+        let .Some(v) = (try std.num.parse_f64(hv.to_owned())).ok() else { return .None }
+        v * 180.0 / std.f64.PI
+    } else if h_s.ends_with("grad") {
+        let hv: view str = h_s[0..(h_s.len() - 4)]
+        let .Some(v) = (try std.num.parse_f64(hv.to_owned())).ok() else { return .None }
+        v * 0.9
+    } else {
+        let .Some(v) = (try std.num.parse_f64(h_s)).ok() else { return .None }
+        v
+    }
+    .Some((kind, l_val, c_val, h_val, alpha))
+}
+
+priv fn css_colors_equal_for_style_query(cc: str, wc: str) -> bool {
+    if cc == wc { return true }
+    if css_parse_oklch_or_lch_triple(cc) is .Some((k1, l1, c1, h1, a1))
+        && css_parse_oklch_or_lch_triple(wc) is .Some((k2, l2, c2, h2, a2))
+        && k1 == k2
+    {
+        let eps = if k1 == "oklch" { 0.000004 } else { 0.0015 }
+        let p1 = c1 <= eps + 1e-12
+        let p2 = c2 <= eps + 1e-12
+        let l_ok = std.f64.abs(l1 - l2) <= 1e-6
+        let c_ok = std.f64.abs(c1 - c2) <= 1e-6
+        let a_ok = std.f64.abs(a1 - a2) <= 1e-6
+        if l_ok && c_ok && a_ok {
+            if p1 && p2 { return true }
+            let dh = std.f64.abs(h1 - h2)
+            return dh <= 1e-6 || std.f64.abs(dh - 360.0) <= 1e-6
+        }
+    }
+    false
 }
 
 priv fn css_eval_style_query(
@@ -34863,7 +35832,37 @@ priv fn css_eval_style_query(
     }
     if cpos is .Some(cp) {
         let k = { let v: view str = t[0..cp]; v.to_owned().trim() }
-        let want = { let v: view str = t[(cp + 1)..t.len()]; v.to_owned().trim() }
+        let want_raw = { let v: view str = t[(cp + 1)..t.len()]; v.to_owned().trim() }
+        if !k.starts_with("--") || !css_is_valid_custom_prop_name(k) {
+            return if active_prop.is_empty() { .None } else { .Some(false) }
+        }
+        // Top-level `;` inside style(--foo: bar;) is a syntax error -> Unknown in @container!
+        let has_top_semi = {
+            let sd: i32 = 0
+            let sq: u8 = 0u8
+            let si: u64 = 0
+            let found = false
+            while si < want_raw.len() {
+                let sb = want_raw.byte(si)
+                if sq != 0u8 {
+                    if sb == '\\' && si + 1 < want_raw.len() { si += 2; continue }
+                    if sb == sq { sq = 0u8 }
+                    si += 1
+                    continue
+                }
+                if sb == '"' || sb == '\'' { sq = sb }
+                else if sb == '(' || sb == '[' || sb == '{' { sd += 1 }
+                else if (sb == ')' || sb == ']' || sb == '}') && sd > 0 { sd -= 1 }
+                else if sb == ';' && sd == 0 { found = true; break }
+                si += 1
+            }
+            found
+        }
+        if has_top_semi {
+            return if active_prop.is_empty() { .None } else { .Some(false) }
+        }
+        let (want, _) = strip_css_important(want_raw)
+        let want = want.trim()
         if !active_prop.is_empty() {
             if k == active_prop { return .None }
             if vars.lookup(k) is .Some(kv) && css_expr_reaches_prop(kv, active_prop, vars, dom, nid, 0) {
@@ -34874,11 +35873,18 @@ priv fn css_eval_style_query(
             }
         }
         let want_lw = std.text.ascii_lower_str(want)
+        if want_lw == "revert" || want_lw == "revert-layer" || want_lw == "revert-rule" {
+            return .Some(false)
+        }
         if want_lw == "initial" {
             if reg_props.lookup(k) is .Some(rp) {
                 if rp.initial_value is .Some(iv) {
                     let cur_v = match vars.lookup(k) {
-                        .Some(cr) => (css_subst_vars(cr, vars, 0, [k.clone()]) ?? cr).trim()
+                        .Some(cr) => {
+                            let cr_lw = std.text.ascii_lower_str(cr.trim())
+                            if cr_lw == "initial" { iv.trim() }
+                            else { (css_subst_vars(cr, vars, 0, [k.clone()]) ?? iv).trim() }
+                        }
                         .None => iv.trim()
                     }
                     let c_val = css_validate_registered_prop_value(rp.syntax, cur_v, ctx) ?? cur_v
@@ -34886,7 +35892,14 @@ priv fn css_eval_style_query(
                     return .Some(c_val == i_val)
                 }
             }
-            return .Some(vars.lookup(k).is_none())
+            return .Some(match vars.lookup(k) {
+                .None => true
+                .Some(cr) => {
+                    let cr_lw = std.text.ascii_lower_str(cr.trim())
+                    if cr_lw == "initial" { true }
+                    else { !(css_subst_vars_res(cr, vars, dom, nid, 0, [k.clone()]) is .Ok(_)) }
+                }
+            })
         }
         if want_lw == "inherit" || want_lw == "unset" {
             if want_lw == "unset" {
@@ -34916,54 +35929,92 @@ priv fn css_eval_style_query(
                 _ => false
             })
         }
-        let .Some(cur_raw) = vars.lookup(k) else { return .Some(false) }
-        let cur_i = if std.text.ascii_lower_str(cur_raw).contains("if(") {
-            let .Some(ci) = css_subst_if_full(cur_raw, vars, parent_vars, reg_props, ctx, dom, nid, k, depth + 1) else { return .Some(false) }
-            ci
-        } else {
-            cur_raw
-        }
-        let cur_a = if std.text.ascii_lower_str(cur_i).contains("attr(") {
-            let .Some(ca) = css_subst_attr_with_vars(cur_i, dom, nid, ctx, 0, k, vars) else { return .Some(false) }
-            ca
-        } else {
-            cur_i
-        }
-        let cur_sub0 = match css_subst_vars_res(cur_a, vars, dom, nid, 0, [k.clone()]) {
-            .Ok(s) => s
-            _ => return .Some(false)
-        }
-        let cur_sub = if std.text.ascii_lower_str(cur_sub0).contains("ident(") {
-            css_subst_ident_fn(cur_sub0, ctx) ?? cur_sub0
-        } else {
-            cur_sub0
-        }
-        let want_i = if std.text.ascii_lower_str(want).contains("if(") {
-            let .Some(wi) = css_subst_if_full(want, vars, parent_vars, reg_props, ctx, dom, nid, active_prop, depth + 1) else { return .Some(false) }
-            wi
-        } else {
-            want
-        }
-        let .Some(want_a) = css_subst_attr_with_vars(want_i, dom, nid, ctx, 0, active_prop, vars) else { return .Some(false) }
-        let want_sub0 = if css_contains_var(want_a) {
-            match css_subst_vars_res(want_a, vars, dom, nid, 0, []) {
-                .Ok(s) => s
-                _ => return .Some(false)
+        // Resolve `want` first so we know if `want` is guaranteed-invalid
+        let want_resolved: Option<str> = {
+            let w_ok: Option<str> = if std.text.ascii_lower_str(want).contains("if(") {
+                css_subst_if_full(want, vars, parent_vars, reg_props, ctx, dom, nid, active_prop, depth + 1)
+            } else {
+                .Some(want.clone())
             }
-        } else {
-            want_a
+            match w_ok {
+                .Some(wi) => match css_subst_attr_with_vars(wi, dom, nid, ctx, 0, active_prop, vars) {
+                    .Some(wa) => {
+                        let ws0: Option<str> = if css_contains_var(wa) {
+                            match css_subst_vars_res(wa, vars, dom, nid, 0, []) {
+                                .Ok(s) => .Some(s)
+                                _ => .None
+                            }
+                        } else {
+                            .Some(wa)
+                        }
+                        match ws0 {
+                            .Some(s) => .Some(if std.text.ascii_lower_str(s).contains("ident(") {
+                                css_subst_ident_fn(s, ctx) ?? s
+                            } else { s })
+                            .None => .None
+                        }
+                    }
+                    .None => .None
+                }
+                .None => .None
+            }
         }
-        let want_sub = if std.text.ascii_lower_str(want_sub0).contains("ident(") {
-            css_subst_ident_fn(want_sub0, ctx) ?? want_sub0
-        } else {
-            want_sub0
+        // Resolve `cur` (falling back to registered initial-value when unset or invalid)
+        let cur_raw_opt: Option<str> = match vars.lookup(k) {
+            .Some(v) => {
+                if std.text.ascii_lower_str(v.trim()) == "initial" { .None } else { .Some(v) }
+            }
+            .None => .None
+        }
+        let cur_resolved: Option<str> = match cur_raw_opt {
+            .Some(cur_raw) => {
+                let c_ok: Option<str> = if std.text.ascii_lower_str(cur_raw).contains("if(") {
+                    css_subst_if_full(cur_raw, vars, parent_vars, reg_props, ctx, dom, nid, k, depth + 1)
+                } else {
+                    .Some(cur_raw)
+                }
+                match c_ok {
+                    .Some(ci) => match css_subst_attr_with_vars(ci, dom, nid, ctx, 0, k, vars) {
+                        .Some(ca) => match css_subst_vars_res(ca, vars, dom, nid, 0, [k.clone()]) {
+                            .Ok(s) => .Some(if std.text.ascii_lower_str(s).contains("ident(") {
+                                css_subst_ident_fn(s, ctx) ?? s
+                            } else { s })
+                            _ => .None
+                        }
+                        .None => .None
+                    }
+                    .None => .None
+                }
+            }
+            .None => .None
         }
         if reg_props.lookup(k) is .Some(rp) {
+            let .Some(want_sub) = want_resolved else { return .Some(false) }
             let .Some(wc) = css_validate_registered_prop_value(rp.syntax, want_sub, ctx) else { return .Some(false) }
-            let cc = css_validate_registered_prop_value(rp.syntax, cur_sub, ctx) ?? cur_sub.trim()
+            let cc_opt: Option<str> = match cur_resolved {
+                .Some(cs) => match css_validate_registered_prop_value(rp.syntax, cs, ctx) {
+                    .Some(v) => .Some(v)
+                    .None => match rp.initial_value {
+                        .Some(iv) => css_validate_registered_prop_value(rp.syntax, iv, ctx)
+                        .None => .None
+                    }
+                }
+                .None => match rp.initial_value {
+                    .Some(iv) => css_validate_registered_prop_value(rp.syntax, iv, ctx)
+                    .None => .None
+                }
+            }
+            let .Some(cc) = cc_opt else { return .Some(false) }
+            if rp.syntax == "<color>" {
+                return .Some(css_colors_equal_for_style_query(cc, wc))
+            }
             return .Some(cc == wc)
         }
-        return .Some(cur_sub.trim() == want_sub.trim())
+        return match (cur_resolved, want_resolved) {
+            (.Some(cs), .Some(ws)) => .Some(cs.trim() == ws.trim())
+            (.None, .None) => .Some(active_prop.is_empty())
+            _ => .Some(false)
+        }
     }
     // CSS Conditional 5 range style queries: `a <op> b` or `a <op1> b <op2> c`
     let ops: Vec<(u64, u64, str)> = []
@@ -34997,10 +36048,16 @@ priv fn css_eval_style_query(
         }
         ri += 1
     }
+    if ops.len() > 2 {
+        return if active_prop.is_empty() { .None } else { .Some(false) }
+    }
     if ops.len() == 1 {
         let (o_s, o_e, op) = (ops[0].0, ops[0].1, ops[0].2.clone())
         let lhs_s = { let v: view str = t[0..o_s]; v.to_owned().trim() }
         let rhs_s = { let v: view str = t[o_e..t.len()]; v.to_owned().trim() }
+        if lhs_s.is_empty() || rhs_s.is_empty() || lhs_s.contains("!") || rhs_s.contains("!") {
+            return if active_prop.is_empty() { .None } else { .Some(false) }
+        }
         if !active_prop.is_empty() && (lhs_s == active_prop || rhs_s == active_prop
             || css_expr_reaches_prop(lhs_s, active_prop, vars, dom, nid, 0)
             || css_expr_reaches_prop(rhs_s, active_prop, vars, dom, nid, 0))
@@ -35020,10 +36077,13 @@ priv fn css_eval_style_query(
         // Both comparison operators in chained range must point in the same direction
         let dir_ok = ((op1 == "<" || op1 == "<=") && (op2 == "<" || op2 == "<="))
             || ((op1 == ">" || op1 == ">=") && (op2 == ">" || op2 == ">="))
-        if !dir_ok { return .Some(false) }
+        if !dir_ok { return if active_prop.is_empty() { .None } else { .Some(false) } }
         let a_s = { let v: view str = t[0..o1s]; v.to_owned().trim() }
         let b_s = { let v: view str = t[o1e..o2s]; v.to_owned().trim() }
         let c_s = { let v: view str = t[o2e..t.len()]; v.to_owned().trim() }
+        if a_s.is_empty() || b_s.is_empty() || c_s.is_empty() || a_s.contains("!") || b_s.contains("!") || c_s.contains("!") {
+            return if active_prop.is_empty() { .None } else { .Some(false) }
+        }
         if !active_prop.is_empty() && (a_s == active_prop || b_s == active_prop || c_s == active_prop) {
             return .None
         }
@@ -35048,8 +36108,19 @@ priv fn css_eval_style_query(
         }
     }
     if vars.lookup(k) is .Some(cur_raw) {
+        if std.text.ascii_lower_str(cur_raw.trim()) == "initial" {
+            return .Some(false)
+        }
         if css_subst_vars_res(cur_raw, vars, dom, nid, 0, [k.clone()]) is .Ok(cur) {
-            return .Some(!cur.trim().is_empty())
+            if reg_props.lookup(k) is .Some(rp) {
+                if rp.initial_value is .Some(iv) {
+                    let c_val = css_validate_registered_prop_value(rp.syntax, cur, ctx) ?? cur.trim()
+                    let i_val = css_validate_registered_prop_value(rp.syntax, iv, ctx) ?? iv.trim()
+                    return .Some(c_val != i_val)
+                }
+            }
+            // For unregistered custom properties, even an empty whitespace value (`--green: ;`) is non-initial!
+            return .Some(true)
         }
     }
     .Some(false)
@@ -36039,11 +37110,17 @@ priv fn css_initial_value(dom: html.Arena, nid: html.NodeId, prop: str) -> str {
         return "visible"
     }
     if prop == "color" { return "rgb(0, 0, 0)" }
+    let is_svg_rect = nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el)
+        && (el.tag == "rect" || el.tag == "svg" || el.tag == "g" || el.tag == "path" || el.tag == "circle" || el.tag == "symbol" || el.tag == "stop" || el.r#namespace == "http://www.w3.org/2000/svg")
     if prop == "background-color" { return "rgba(0, 0, 0, 0)" }
     if prop == "border-block-start-color" || prop == "border-block-end-color"
         || prop == "border-inline-start-color" || prop == "border-inline-end-color"
-        || prop == "text-emphasis-color" || prop == "column-rule-color"
-    { return "currentcolor" }
+        || prop == "text-emphasis-color" || prop == "outline-color"
+        || prop == "column-rule-color" || prop == "text-decoration-color"
+        || prop == "caret-color"
+        || (!is_svg_rect && (prop == "flood-color" || prop == "stop-color"))
+    { return "rgb(0, 0, 0)" }
+    if !is_svg_rect && prop == "lighting-color" { return "rgb(255, 255, 255)" }
     if prop == "accent-color" { return "auto" }
     if prop == "font-size" { return "16px" }
     if prop == "line-height" { return "normal" }
@@ -36153,6 +37230,67 @@ priv fn css_initial_value(dom: html.Arena, nid: html.NodeId, prop: str) -> str {
         }
         return "horizontal-tb"
     }
+    // Additional standard CSS initial values (for all: initial / revert-layer)
+    if prop == "accent-color" || prop == "block-size" || prop == "inline-size"
+        || prop == "min-block-size" || prop == "min-inline-size"
+        || prop == "break-after" || prop == "break-before" || prop == "break-inside"
+        || prop == "clip" || prop == "column-count" || prop == "column-width"
+        || prop == "font-kerning" || prop == "font-optical-sizing"
+        || prop == "image-rendering" || prop == "isolation" || prop == "line-break"
+        || prop == "offset-rotate" || prop == "overflow-anchor"
+        || prop == "quotes" || prop == "rx" || prop == "ry"
+        || prop == "scroll-behavior" || prop == "scroll-padding-top" || prop == "scroll-padding-right"
+        || prop == "scroll-padding-bottom" || prop == "scroll-padding-left"
+        || prop == "scrollbar-color" || prop == "scrollbar-gutter" || prop == "scrollbar-width"
+        || prop == "text-align-last" || prop == "text-decoration-skip-ink"
+        || prop == "text-decoration-thickness" || prop == "text-justify" || prop == "text-rendering"
+        || prop == "text-size-adjust" || prop == "text-underline-offset" || prop == "text-underline-position"
+        || prop == "touch-action" || prop == "user-select" || prop == "will-change"
+    { return "auto" }
+    if prop == "appearance" || prop == "backdrop-filter" || prop == "border-image-source"
+        || prop == "column-rule-style" || prop == "column-span" || prop == "contain"
+        || prop == "counter-increment" || prop == "counter-reset" || prop == "counter-set"
+        || prop == "font-variant-caps" || prop == "font-variant-numeric"
+        || prop == "hyphens" || prop == "list-style-image" || prop == "max-block-size" || prop == "max-inline-size"
+        || prop == "offset-path" || prop == "resize" || prop == "scroll-snap-align" || prop == "scroll-snap-type"
+        || prop == "shape-outside" || (!is_svg_rect && prop == "stroke") || prop == "text-combine-upright"
+    { return "none" }
+    if prop == "background-blend-mode" || prop == "color-scheme" || prop == "font-feature-settings"
+        || prop == "font-palette" || prop == "font-variant-alternates" || prop == "font-variant-ligatures"
+        || prop == "font-variation-settings"
+        || prop == "initial-letter" || prop == "mix-blend-mode" || prop == "overflow-wrap"
+        || prop == "scroll-snap-stop" || prop == "word-break"
+    { return "normal" }
+    if prop == "border-end-end-radius" || prop == "border-end-start-radius"
+        || prop == "border-start-end-radius" || prop == "border-start-start-radius"
+        || prop == "column-rule-width" || prop == "cx" || prop == "cy"
+        || prop == "margin-block-end" || prop == "margin-block-start"
+        || prop == "margin-inline-end" || prop == "margin-inline-start"
+        || prop == "offset-distance" || prop == "overflow-clip-margin"
+        || prop == "padding-block-end" || prop == "padding-block-start"
+        || prop == "padding-inline-end" || prop == "padding-inline-start"
+        || prop == "scroll-margin-bottom" || prop == "scroll-margin-left"
+        || prop == "scroll-margin-right" || prop == "scroll-margin-top"
+        || prop == "shape-margin" || prop == "x" || prop == "y"
+    { return "0px" }
+    if prop == "border-image-outset" || prop == "math-depth" { return "0" }
+    if prop == "border-image-repeat" { return "stretch" }
+    if prop == "border-image-slice" { return "100%" }
+    if prop == "border-image-width" { return "1" }
+    if prop == "box-decoration-break" { return "slice" }
+    if !is_svg_rect && prop == "color-interpolation-filters" { return "linearRGB" }
+    if prop == "column-fill" { return "balance" }
+    if prop == "font-synthesis" { return "weight style small-caps" }
+    if prop == "list-style-position" { return "outside" }
+    if prop == "list-style-type" { return "disc" }
+    if prop == "object-fit" { return "fill" }
+    if prop == "object-position" || prop == "perspective-origin" { return "50% 50%" }
+    if prop == "transform-origin" { return "50% 50% 0px" }
+    if prop == "orphans" || prop == "widows" { return "2" }
+    if prop == "overflow-block" || prop == "overflow-inline" { return "visible" }
+    if prop == "tab-size" { return "8" }
+    if prop == "text-orientation" { return "mixed" }
+    if prop == "text-overflow" { return "clip" }
     ""
 }
 
@@ -36522,9 +37660,26 @@ priv fn css_compute_container_axes_ex(
     self_is_vert: bool,
     include_self: bool,
 ) -> (f64, f64, f64, f64) {
+    css_compute_container_axes_depth(vm, dom, nid, rules, self_is_vert, include_self, 0)
+}
+
+priv fn css_compute_container_axes_depth(
+    vm: Vm,
+    dom: html.Arena,
+    nid: html.NodeId,
+    rules: Vec<CssRawRule>,
+    self_is_vert: bool,
+    include_self: bool,
+    cq_depth: u32,
+) -> (f64, f64, f64, f64) {
     let (eff_vw, eff_vh) = css_effective_viewport(vm, dom, nid)
     let cqw = eff_vw
     let cqh = eff_vh
+    if cq_depth >= 6 {
+        let cqi0 = if self_is_vert { cqh } else { cqw }
+        let cqb0 = if self_is_vert { cqw } else { cqh }
+        return (cqw, cqh, cqi0, cqb0)
+    }
     let got_w = false
     let got_h = false
     let base_rules: Vec<CssRawRule> = []
@@ -36545,18 +37700,8 @@ priv fn css_compute_container_axes_ex(
         guard += 1
         if anc.index() < dom.nodes.len() && dom.nodes[anc.index()].kind is .Element(_) {
             let anc_root = css_dom_root_of(dom, anc)
-            let anc_rules = if anc_root.raw == nid_root.raw {
-                base_rules.clone()
-            } else {
-                match root_cache.lookup(anc_root.raw) {
-                    .Some(cached) => cached
-                    .None => {
-                        let built = css_collect_base_rules_for_root_dom(dom, anc_root)
-                        root_cache.insert(anc_root.raw, built.clone())
-                        built
-                    }
-                }
-            }
+            let anc_base = css_get_cached_root_rules_dom(dom, anc_root, nid_root, base_rules, mut root_cache)
+            let anc_rules = css_merge_shadow_rules_for_el_dom(dom, anc, anc_root, anc_base, nid_root, base_rules, mut root_cache)
             let cmap = css_collect_element_cascaded_map(dom, anc, .None, anc_rules)
             let (_, ct) = css_el_container_names_and_type(cmap)
             let has_inline = ct.contains("inline-size") || ct == "size" || ct.starts_with("size ") || ct.ends_with(" size")
@@ -36564,7 +37709,15 @@ priv fn css_compute_container_axes_ex(
             if has_inline || has_block {
                 let disp = cmap.lookup("display") ?? css_initial_value(dom, anc, "display")
                 if !css_is_ineligible_size_container_display(disp) {
-                    let (aw, ah, anc_vert) = css_measure_el_content_box_rec(dom, anc, anc_rules, has_block, eff_vw, eff_vh, 0)
+                    let w_str = std.text.ascii_lower_str(cmap.lookup("width") ?? cmap.lookup("inline-size") ?? "")
+                    let h_str = std.text.ascii_lower_str(cmap.lookup("height") ?? cmap.lookup("block-size") ?? "")
+                    let (ocqw, ocqh) = if w_str.contains("cq") || h_str.contains("cq") {
+                        let (ow, oh, _, _) = css_compute_container_axes_depth(vm, dom, anc, anc_rules, false, false, cq_depth + 1)
+                        (ow, oh)
+                    } else {
+                        (eff_vw, eff_vh)
+                    }
+                    let (aw, ah, anc_vert) = css_measure_el_content_box_rec_ctx(dom, anc, cmap, anc_rules, has_block, eff_vw, eff_vh, ocqw, ocqh, CssMathCtx {}, 0)
                     let anc_has_w = has_block || !anc_vert
                     let anc_has_h = has_block || anc_vert
                     if !got_w && anc_has_w {
@@ -37991,6 +39144,9 @@ priv fn css_ua_revert_value(
     rules: Vec<CssRawRule>,
     depth: u32,
 ) -> str {
+    if prop == "overlay" {
+        return if dom.open_popovers.contains(nid.raw) || dom.modal_dialogs.contains(nid.raw) { "auto" } else { "none" }
+    }
     if pseudo_opt is .Some(ps_bd) && css_normalize_pseudo(ps_bd) == "::backdrop" {
         if prop == "position" { return "fixed" }
         if prop == "top" || prop == "right" || prop == "bottom" || prop == "left" {
@@ -38107,7 +39263,14 @@ priv fn compute_element_css_prop_inner(
         }
         let (if_vw, if_vh) = css_effective_viewport(vm, dom, nid)
         let (if_si, if_sc) = css_element_sibling_pos(dom, nid)
-        let if_ctx = CssMathCtx { font_size: if_fs, root_font_size: root_fs_cp, vw: if_vw, vh: if_vh, sibling_index: if_si, sibling_count: if_sc, doc_seed: comp_root_id.raw }
+        let (if_cqw, if_cqh, if_cqi, if_cqb) = if std.text.ascii_lower_str(raw_v).contains("cq") {
+            let wm_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1).trim())
+            let is_v = wm_v == "vertical-rl" || wm_v == "vertical-lr" || wm_v == "sideways-rl" || wm_v == "sideways-lr"
+            css_compute_container_axes_ex(vm, dom, nid, rules, is_v, pseudo_opt.is_some())
+        } else {
+            (if_vw, if_vh, if_vw, if_vh)
+        }
+        let if_ctx = CssMathCtx { font_size: if_fs, root_font_size: root_fs_cp, vw: if_vw, vh: if_vh, cqw: if_cqw, cqh: if_cqh, cqi: if_cqi, cqb: if_cqb, sibling_index: if_si, sibling_count: if_sc, doc_seed: comp_root_id.raw }
         let par_nid_cp = match dom.nodes[nid.index()].parent {
             .Some(p) if dom.nodes[p.index()].kind is .Element(_) => p
             _ => nid
@@ -38227,9 +39390,15 @@ priv fn compute_element_css_prop_inner(
         let r_bl = compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "border-bottom-left-radius", rules, depth + 1)
         return css_serialize_border_radius_4(CssFourSides { s0: r_tl, s1: r_tr, s2: r_br, s3: r_bl })
     }
-    if prop == "margin" || prop == "padding" || prop == "inset" || prop == "border-width" {
+    if prop == "margin" || prop == "padding" || prop == "inset"
+        || prop == "border-style" || prop == "border-color" || prop == "border-width"
+    {
         let (t_p, r_p, b_p, l_p) = if prop == "inset" {
             ("top", "right", "bottom", "left")
+        } else if prop == "border-style" {
+            ("border-top-style", "border-right-style", "border-bottom-style", "border-left-style")
+        } else if prop == "border-color" {
+            ("border-top-color", "border-right-color", "border-bottom-color", "border-left-color")
         } else if prop == "border-width" {
             ("border-top-width", "border-right-width", "border-bottom-width", "border-left-width")
         } else {
@@ -38564,9 +39733,63 @@ priv fn compute_element_css_prop_inner(
         }
     }
     if prop == "overlay" {
-        return "none"
+        if css_eval_active_transition(vm, nid, "overlay", .None, anim_ctx) is .Some((tr_v, _)) {
+            return tr_v
+        }
+        return if dom.open_popovers.contains(nid.raw) || dom.modal_dialogs.contains(nid.raw) { "auto" } else { "none" }
     }
     let raw_opt: Option<str> = cmap.lookup(prop)
+    if depth < 8 {
+        // Resolve logical side counterpart (e.g. border-inline-start-width -> border-top-width in vertical-lr/rl)
+        let (side_kind, side_prefix, side_suffix): (str, str, str) = if prop == "border-top-width" { ("top", "border-", "-width") }
+            else if prop == "border-right-width" { ("right", "border-", "-width") }
+            else if prop == "border-bottom-width" { ("bottom", "border-", "-width") }
+            else if prop == "border-left-width" { ("left", "border-", "-width") }
+            else if prop == "border-top-style" { ("top", "border-", "-style") }
+            else if prop == "border-right-style" { ("right", "border-", "-style") }
+            else if prop == "border-bottom-style" { ("bottom", "border-", "-style") }
+            else if prop == "border-left-style" { ("left", "border-", "-style") }
+            else if prop == "border-top-color" { ("top", "border-", "-color") }
+            else if prop == "border-right-color" { ("right", "border-", "-color") }
+            else if prop == "border-bottom-color" { ("bottom", "border-", "-color") }
+            else if prop == "border-left-color" { ("left", "border-", "-color") }
+            else if prop == "padding-top" { ("top", "padding-", "") }
+            else if prop == "padding-right" { ("right", "padding-", "") }
+            else if prop == "padding-bottom" { ("bottom", "padding-", "") }
+            else if prop == "padding-left" { ("left", "padding-", "") }
+            else if prop == "margin-top" { ("top", "margin-", "") }
+            else if prop == "margin-right" { ("right", "margin-", "") }
+            else if prop == "margin-bottom" { ("bottom", "margin-", "") }
+            else if prop == "margin-left" { ("left", "margin-", "") }
+            else { ("", "", "") }
+        if !side_kind.is_empty() {
+            let wm_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1).trim())
+            let dir_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "direction", rules, depth + 1).trim())
+            let is_rtl = dir_v == "rtl"
+            let log_side = if wm_v == "vertical-lr" || wm_v == "sideways-lr" {
+                if side_kind == "top" { if is_rtl { "inline-end" } else { "inline-start" } }
+                else if side_kind == "bottom" { if is_rtl { "inline-start" } else { "inline-end" } }
+                else if side_kind == "left" { "block-start" }
+                else { "block-end" }
+            } else if wm_v == "vertical-rl" || wm_v == "sideways-rl" {
+                if side_kind == "top" { if is_rtl { "inline-end" } else { "inline-start" } }
+                else if side_kind == "bottom" { if is_rtl { "inline-start" } else { "inline-end" } }
+                else if side_kind == "right" { "block-start" }
+                else { "block-end" }
+            } else {
+                if side_kind == "top" { "block-start" }
+                else if side_kind == "bottom" { "block-end" }
+                else if side_kind == "left" { if is_rtl { "inline-end" } else { "inline-start" } }
+                else { if is_rtl { "inline-start" } else { "inline-end" } }
+            }
+            let log_prop = "$side_prefix$log_side$side_suffix"
+            if cmap.lookup(log_prop) is .Some(lv) {
+                if !css_is_wide_keyword(std.text.ascii_lower_str(lv.trim())) {
+                    raw_opt = .Some(lv)
+                }
+            }
+        }
+    }
     if raw_opt.is_none() {
         // Check shorthand expansion from cascaded map (substituting var()/if()/attr() first!)
         let decl_list: Vec<StyleDecl> = []
@@ -38602,6 +39825,23 @@ priv fn compute_element_css_prop_inner(
                 "none"
             } else {
                 if is_inherited_css_property(prop) {
+                    if prop == "stroke" && nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el)
+                        && (el.tag == "rect" || el.tag == "svg" || el.r#namespace == "http://www.w3.org/2000/svg")
+                    {
+                        let has_anc_stroke = false
+                        let pcur_s = dom.nodes[nid.index()].parent
+                        while pcur_s is .Some(pa) {
+                            if pa.index() < dom.nodes.len() && dom.nodes[pa.index()].kind is .Element(_) {
+                                let pmap = css_collect_element_cascaded_map(dom, pa, .None, rules)
+                                if pmap.lookup("stroke").is_some() { has_anc_stroke = true; break }
+                            }
+                            pcur_s = if pa.index() < dom.nodes.len() { dom.nodes[pa.index()].parent } else { .None }
+                        }
+                        if !has_anc_stroke { return "" }
+                    }
+                    if prop == "font-style" && dom.quirks_mode && nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el) && html.eq_ignore_ascii_case(el.tag, "table") {
+                        return "normal"
+                    }
                     if (prop == "writing-mode" || prop == "pointer-events") && nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el) {
                         if el.r#namespace == "http://www.w3.org/2000/svg" || el.tag == "rect" || el.tag == "svg" || el.tag == "circle" || el.tag == "path" || el.tag == "g" || el.tag == "symbol" {
                             // Inherit only if an ancestor explicitly declared this prop; otherwise use SVG initial value
@@ -38791,7 +40031,14 @@ priv fn compute_element_css_prop_inner(
         }
         let (s_vw, s_vh) = css_effective_viewport(vm, dom, nid)
         let (s_si, s_sc) = css_element_sibling_pos(dom, nid)
-        CssMathCtx { font_size: s_fs, root_font_size: 16.0, vw: s_vw, vh: s_vh, sibling_index: s_si, sibling_count: s_sc }
+        let (s_cqw, s_cqh, s_cqi, s_cqb) = if eff_raw_lw.contains("cq") {
+            let wm_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "writing-mode", rules, depth + 1).trim())
+            let is_v = wm_v == "vertical-rl" || wm_v == "vertical-lr" || wm_v == "sideways-rl" || wm_v == "sideways-lr"
+            css_compute_container_axes_ex(vm, dom, nid, rules, is_v, pseudo_opt.is_some())
+        } else {
+            (s_vw, s_vh, s_vw, s_vh)
+        }
+        CssMathCtx { font_size: s_fs, root_font_size: 16.0, vw: s_vw, vh: s_vh, cqw: s_cqw, cqh: s_cqh, cqi: s_cqi, cqb: s_cqb, sibling_index: s_si, sibling_count: s_sc }
     } else {
         let (s_si, s_sc) = css_element_sibling_pos(dom, nid)
         CssMathCtx { sibling_index: s_si, sibling_count: s_sc }
@@ -38913,7 +40160,13 @@ priv fn compute_element_css_prop_inner(
         return css_initial_value(dom, nid, prop)
     }
     if lw == "initial" {
-        return css_initial_value(dom, nid, prop)
+        let init_v = css_initial_value(dom, nid, prop)
+        if (prop == "min-width" || prop == "min-height") && init_v == "auto" {
+            if !dom_is_actual_flex_or_grid_item(vm, dom, nid, rules, depth + 1) {
+                return "0px"
+            }
+        }
+        return init_v
     }
     if lw == "revert" {
         return css_ua_revert_value(vm, dom, nid, pseudo_opt, prop, rules, depth + 1)
@@ -39693,6 +40946,85 @@ priv fn compute_element_css_prop_inner(
             } else { .None }
             if css_eval_calc_size_px(vm, dom, nid, is_h, canon, ctx, parent_pb, rules, depth + 1) is .Some(cpx) {
                 return "${css_format_f64(cpx)}px"
+            }
+        }
+        if prop == "width" && std.text.ascii_lower_str(canon) == "min-content" && pseudo_opt.is_none() && dom.is_connected(nid) && depth < 8 {
+            let ff_cur = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, dom, nid, .None, "font-family", rules, depth + 1).trim())
+            if !ff_cur.is_empty() {
+                let lp_ff: Vec<str> = []
+                let na_ff: u32 = 1u32
+                let ord_ff: u64 = 0
+                let ff_blocks: Vec<CssLayeredAtBlock> = []
+                for stxt in dom_collect_style_texts(dom) {
+                    if std.text.ascii_lower_str(stxt).contains("@font-face") {
+                        css_scan_layered_at_blocks(stxt, "", mut lp_ff, mut na_ff, mut ord_ff, mut ff_blocks)
+                    }
+                }
+                let best_rank: u32 = 0u32
+                let best_ord: u64 = 0
+                let best_found = false
+                let best_is_ahem = false
+                for b in ff_blocks {
+                    if b.kind != "font-face" { continue }
+                    let b_fam = ""
+                    let b_src = ""
+                    for rd in split_css_decls_top_level(b.body) {
+                        let cpos: Option<u64> = .None
+                        for ci in 0..rd.len() { if rd.byte(ci) == ':' { cpos = .Some(ci); break } }
+                        let .Some(cidx) = cpos else { continue }
+                        let dk = std.text.ascii_lower_str({ let v: view str = rd[0..cidx]; v.to_owned().trim() })
+                        let dv = { let v: view str = rd[(cidx + 1)..rd.len()]; v.to_owned().trim() }
+                        if dk == "font-family" {
+                            b_fam = std.text.ascii_lower_str(if dv.len() >= 2 && ((dv.starts_with("\"") && dv.ends_with("\"")) || (dv.starts_with("'") && dv.ends_with("'"))) {
+                                let v: view str = dv[1..(dv.len() - 1)]
+                                v.to_owned().trim()
+                            } else { dv })
+                        } else if dk == "src" {
+                            b_src = std.text.ascii_lower_str(dv)
+                        }
+                    }
+                    if !b_fam.is_empty() && ff_cur.contains(b_fam) {
+                        let rk: u32 = if b.layer_path.is_empty() {
+                            u32.MAX
+                        } else {
+                            let found_i: u32 = 0u32
+                            for li in 0..lp_ff.len() {
+                                if lp_ff[li] == b.layer_path {
+                                    found_i = (li + 1).to_u32()
+                                    break
+                                }
+                            }
+                            found_i
+                        }
+                        if !best_found || rk > best_rank || (rk == best_rank && b.order >= best_ord) {
+                            best_found = true
+                            best_rank = rk
+                            best_ord = b.order
+                            best_is_ahem = b_src.contains("ahem")
+                        }
+                    }
+                }
+                if best_found {
+                    let fs_s = compute_element_css_prop_inner(vm, dom, nid, .None, "font-size", rules, depth + 1)
+                    let fs_px = if css_parse_number_and_unit(fs_s) is .Some((fv, "px")) { fv } else { 16.0 }
+                    let txt = dom.text_content(nid)
+                    let max_word: u64 = 0
+                    let cur_w: u64 = 0
+                    for ti in 0..txt.len() {
+                        let tb = txt.byte(ti)
+                        if tb == ' ' || tb == '\t' || tb == '\n' || tb == '\r' {
+                            if cur_w > max_word { max_word = cur_w }
+                            cur_w = 0
+                        } else {
+                            cur_w += 1
+                        }
+                    }
+                    if cur_w > max_word { max_word = cur_w }
+                    if max_word > 0 {
+                        let cw = max_word.to_f64() * (if best_is_ahem { fs_px } else { fs_px * 0.55 })
+                        return "${css_format_f64(cw)}px"
+                    }
+                }
             }
         }
         if (prop == "width" || prop == "height") && std.text.ascii_lower_str(canon) == "auto" && pseudo_opt.is_none() && dom.is_connected(nid) && depth < 8 {
@@ -40489,6 +41821,36 @@ priv fn compute_element_css_prop(
             let cur_parts = css_split_ws_top_level(part_attr)
             let cur_root = tree_root
             let next_ord = rules.len() + 1000
+            // Check `:host::part(...)` / `:host(...)::part(...)` rules in the element's own shadow root!
+            if dom_shadow_host_of(vm, dom, cur_root) is .Some(own_host) {
+                let own_rules_snap = rules.clone()
+                for srule in own_rules_snap {
+                    if (try srule.selector.find("::part(")).ok() is .Some(pp) {
+                        let host_sel = { let hv: view str = srule.selector[0..pp]; hv.to_owned().trim() }
+                        if css_is_host_selector(host_sel) && css_matches_host_selector(dom, own_host, host_sel) {
+                            let rest = { let rv: view str = srule.selector[(pp + 7)..srule.selector.len()]; rv.to_owned() }
+                            if (try rest.find(")")).ok() is .Some(pe) {
+                                let pname = { let pv: view str = rest[0..pe]; pv.to_owned().trim() }
+                                let after_part = { let av: view str = rest[(pe + 1)..rest.len()]; av.to_owned().trim() }
+                                if cur_parts.contains(pname) {
+                                    let mapped_part_sel = if after_part.is_empty() { "*" } else { "*$after_part" }
+                                    rules.push(CssRawRule {
+                                        selector: mapped_part_sel
+                                        decls: srule.decls.clone()
+                                        order: next_ord
+                                        layer_order: srule.layer_order
+                                        container_cond: srule.container_cond.clone()
+                                        extra_container_conds: srule.extra_container_conds.clone()
+                                        tree_level: 2u8
+                                        spec_override: .Some(css_approx_specificity(host_sel) + 1u64)
+                                    })
+                                    next_ord += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let shadow_hops: u32 = 0
             while shadow_hops < 16 && !cur_parts.is_empty() && dom_is_shadow_root_in(vm, dom, cur_root) {
                 let .Some(hnid) = dom_shadow_host_of(vm, dom, cur_root) else { break }
@@ -40564,7 +41926,8 @@ priv fn compute_element_css_prop(
                 shadow_hops += 1
             }
         }
-    } else {
+    }
+    if true {
         if dom_shadow_root_of_host(vm, dom, nid) is .Some(sr_nid) {
             let sr_rules = collect_document_css_rules_for_root(vm, dom, sr_nid)
             let next_ord = rules.len() + 1000
@@ -44183,6 +45546,9 @@ priv fn call_s6_webapi_native(
                 for (dk, dv) in cur_pairs {
                     let (clean_v, _) = strip_css_important(dv)
                     if dk == k { found_v = clean_v }
+                    else if dk == "animation" && k == "animation-name" && std.text.ascii_lower_str(clean_v.trim()) == "none" {
+                        found_v = "none"
+                    }
                     else if css_shorthand_covers_prop(dk, k) && css_is_wide_keyword(std.text.ascii_lower_str(clean_v.trim())) {
                         found_v = std.text.ascii_lower_str(clean_v.trim())
                     }
@@ -44427,13 +45793,15 @@ priv fn call_s6_webapi_native(
     if native_id == NAT_FONTS_LOAD {
         let font_spec = if !args.is_empty() { to_string_vm(mut vm, args[0], mut dom, has_dom)? } else { "" }
         let loaded_arr = vm.heap.alloc_array()
+        let fslw = std.text.ascii_lower_str(font_spec)
+        let matched_fams: Set<str> = Set.new()
         if receiver is .Object(ffs_oid) {
             if vm.heap.get_own_prop(ffs_oid, "\0added_fonts") is .Some(.Object(af_oid)) {
                 if vm.heap.get_own_prop(vm.global_obj, "\0loaded_fonts") is .Some(.Object(lf_oid)) {
-                    let fslw = std.text.ascii_lower_str(font_spec)
                     for fk in vm.heap.object_keys(af_oid) {
                         if fslw.contains(fk) {
                             vm.heap.set_prop(lf_oid, fk, .Bool(true))
+                            let _ = matched_fams.insert(fk.clone())
                             if vm.heap.get_own_prop(af_oid, fk) is .Some(.Object(ff_oid)) {
                                 vm.heap.set_prop(ff_oid, "status", .Str(vm.heap.alloc_str("loaded")))
                                 let _ = vm.heap.array_push(loaded_arr, .Object(ff_oid))
@@ -44441,6 +45809,57 @@ priv fn call_s6_webapi_native(
                             vm.dom_mutation_epoch += 1
                         }
                     }
+                }
+            }
+        }
+        // Also match CSS `@font-face` rules declared in document stylesheets (including inside `@container`)
+        if has_dom {
+            let lp_ff: Vec<str> = []
+            let na_ff: u32 = 1u32
+            let ord_ff: u64 = 0
+            let ff_blocks: Vec<CssLayeredAtBlock> = []
+            for stxt in dom_collect_style_texts(dom) {
+                css_scan_layered_at_blocks(stxt, "", mut lp_ff, mut na_ff, mut ord_ff, mut ff_blocks)
+            }
+            for b in ff_blocks {
+                if b.kind != "font-face" { continue }
+                let ff_raw = ""
+                let ff_stretch = "normal"
+                let ff_weight = "normal"
+                let ff_style = "normal"
+                for rd in split_css_decls_top_level(b.body) {
+                    let cpos: Option<u64> = .None
+                    for ci in 0..rd.len() { if rd.byte(ci) == ':' { cpos = .Some(ci); break } }
+                    let .Some(cidx) = cpos else { continue }
+                    let dk = std.text.ascii_lower_str({ let v: view str = rd[0..cidx]; v.to_owned().trim() })
+                    let dv = { let v: view str = rd[(cidx + 1)..rd.len()]; v.to_owned().trim() }
+                    if dk == "font-family" {
+                        ff_raw = if dv.len() >= 2 && ((dv.starts_with("\"") && dv.ends_with("\"")) || (dv.starts_with("'") && dv.ends_with("'"))) {
+                            let v: view str = dv[1..(dv.len() - 1)]
+                            v.to_owned().trim()
+                        } else { dv }
+                    } else if dk == "font-stretch" || dk == "font-width" {
+                        ff_stretch = dv
+                    } else if dk == "font-weight" {
+                        ff_weight = dv
+                    } else if dk == "font-style" {
+                        ff_style = dv
+                    }
+                }
+                let ff_lw = std.text.ascii_lower_str(ff_raw)
+                if !ff_lw.is_empty() && fslw.contains(ff_lw) && !matched_fams.contains(ff_lw) {
+                    let _ = matched_fams.insert(ff_lw.clone())
+                    if vm.heap.get_own_prop(vm.global_obj, "\0loaded_fonts") is .Some(.Object(lf_oid)) {
+                        vm.heap.set_prop(lf_oid, ff_lw, .Bool(true))
+                    }
+                    let ff_obj = vm.heap.alloc_object()
+                    vm.heap.set_prop(ff_obj, "family", .Str(vm.heap.alloc_str(ff_raw)))
+                    vm.heap.set_prop(ff_obj, "stretch", .Str(vm.heap.alloc_str(ff_stretch)))
+                    vm.heap.set_prop(ff_obj, "weight", .Str(vm.heap.alloc_str(ff_weight)))
+                    vm.heap.set_prop(ff_obj, "style", .Str(vm.heap.alloc_str(ff_style)))
+                    vm.heap.set_prop(ff_obj, "status", .Str(vm.heap.alloc_str("loaded")))
+                    let _ = vm.heap.array_push(loaded_arr, .Object(ff_obj))
+                    vm.dom_mutation_epoch += 1
                 }
             }
         }
@@ -44769,10 +46188,7 @@ priv fn call_s6_webapi_native(
             if vm.heap.get_own_prop(so, "\0selector_text").is_some() {
                 break
             }
-            sc_walk = match vm.heap.get_own_prop(so, "parentRule") {
-                .Some(.Object(po)) => .Some(po)
-                _ => .None
-            }
+            sc_walk = s13_rule_get_parent_rule(vm, so)
         }
         let eff_in_style = if is_in_scope_grp { false } else { in_style }
         let new_rules = css_build_cssom_rules_ex(mut vm, rule_s, snid, rs_proto, 1, parent_sheet, .Some(grp_oid), eff_in_style)
@@ -44838,11 +46254,8 @@ priv fn call_s6_webapi_native(
             while cur_u is .Some(ro) && ug < 32 {
                 ug += 1
                 let updated_ct = css_serialize_cssom_rule(vm, ro)
-                vm.heap.set_prop(ro, "cssText", .Str(vm.heap.alloc_str(updated_ct)))
-                cur_u = match vm.heap.get_own_prop(ro, "parentRule") {
-                    .Some(.Object(pr)) => .Some(pr)
-                    _ => .None
-                }
+                vm.heap.set_prop(ro, "\0rule_css_text", .Str(vm.heap.alloc_str(updated_ct)))
+                cur_u = s13_rule_get_parent_rule(vm, ro)
             }
             let updated_ct = css_serialize_cssom_rule(vm, grp_oid)
             vm.heap.set_prop(grp_oid, "\0rule_css_text", .Str(vm.heap.alloc_str(updated_ct)))
@@ -44860,13 +46273,17 @@ priv fn call_s6_webapi_native(
         let .Object(r_oid) = receiver else { return .Some(.Undefined) }
         let new_sel = if args.is_empty() { "" } else { to_string_vm(mut vm, args[0], mut dom, has_dom)? }
         let trimmed = new_sel.trim()
+        let is_scope_child = match s13_rule_get_parent_rule(vm, r_oid) {
+            .Some(pr) => vm.heap.get_own_prop(pr, "\0is_scope_rule") == .Some(.Bool(true))
+            .None => false
+        }
         let need_amp = match s13_rule_get_parent_rule(vm, r_oid) {
             .Some(pr) =>
                 vm.heap.get_own_prop(pr, "\0in_style_ctx") == .Some(.Bool(true))
                     && vm.heap.get_own_prop(pr, "\0is_scope_rule") != .Some(.Bool(true))
             .None => false
         }
-        let sel_ok = if need_amp { css_is_valid_style_selector(trimmed) } else { s13_is_valid_selector_strict(trimmed) }
+        let sel_ok = if need_amp || is_scope_child { css_is_valid_style_selector(trimmed) } else { s13_is_valid_selector_strict(trimmed) }
         if !trimmed.is_empty() && !trimmed.contains("{") && !trimmed.contains("}") && sel_ok {
             let norm_sel = if need_amp {
                 let parts = css_split_top_level(trimmed, ',')
@@ -45051,7 +46468,9 @@ priv fn call_s6_webapi_native(
     if native_id == NAT_EL_SHOW_MODAL {
         if !has_dom { return .Some(.Undefined) }
         let .Some(nid) = js_value_to_dom_node(vm, receiver) else { return .Some(.Undefined) }
+        css_sync_transitions_for_el(mut vm, dom, nid)
         dom.set_element_attr(nid, "open", "")
+        let _ = dom.modal_dialogs.insert(nid.raw)
         vm.heap.set_prop(vm.global_obj, "\0modal_${nid.raw}", .Bool(true))
         vm.dom_mutation_epoch += 1
         return .Some(.Undefined)
@@ -45059,9 +46478,65 @@ priv fn call_s6_webapi_native(
     if native_id == NAT_EL_CLOSE {
         if !has_dom { return .Some(.Undefined) }
         let .Some(nid) = js_value_to_dom_node(vm, receiver) else { return .Some(.Undefined) }
+        css_sync_transitions_for_el(mut vm, dom, nid)
         dom_remove_element_attr(mut dom, nid, "open")
+        let _ = dom.modal_dialogs.remove(nid.raw)
         vm.heap.set_prop(vm.global_obj, "\0modal_${nid.raw}", .Bool(false))
         vm.dom_mutation_epoch += 1
+        return .Some(.Undefined)
+    }
+    if native_id == NAT_EL_SHOW_POPOVER || native_id == NAT_EL_HIDE_POPOVER || native_id == NAT_EL_TOGGLE_POPOVER {
+        if !has_dom { return .Some(.Undefined) }
+        let .Some(nid) = js_value_to_dom_node(vm, receiver) else {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
+        }
+        let p_attr = dom.get_element_attr(nid, "popover")
+        if p_attr.is_none() {
+            fail ExecError.JsThrow(make_dom_exception(mut vm, "NotSupportedError", "Element is not a popover"))
+        }
+        let p_mode = std.text.ascii_lower_str((p_attr ?? "").trim())
+        let is_manual = p_mode == "manual"
+        let is_open = dom.open_popovers.contains(nid.raw)
+        let want_open = if native_id == NAT_EL_SHOW_POPOVER {
+            true
+        } else if native_id == NAT_EL_HIDE_POPOVER {
+            false
+        } else {
+            if !args.is_empty() && !(args[0] is .Undefined) {
+                args[0].is_truthy(vm.heap)
+            } else {
+                !is_open
+            }
+        }
+        if want_open && !is_open {
+            // Capture before-change transition snapshot on this popover and any auto popovers being closed
+            css_sync_transitions_for_el(mut vm, dom, nid)
+            if !is_manual {
+                let to_close: Vec<u32> = []
+                for pid_raw in dom.open_popovers.items_view() {
+                    if pid_raw == nid.raw { continue }
+                    let pnid = html.NodeId { raw: pid_raw }
+                    let pm = std.text.ascii_lower_str((dom.get_element_attr(pnid, "popover") ?? "").trim())
+                    if pm != "manual" && !dom_is_ancestor_or_self(dom, pnid, nid) {
+                        to_close.push(pid_raw)
+                    }
+                }
+                for cid_raw in to_close {
+                    let cnid = html.NodeId { raw: cid_raw }
+                    css_sync_transitions_for_el(mut vm, dom, cnid)
+                    let _ = dom.open_popovers.remove(cid_raw)
+                }
+            }
+            let _ = dom.open_popovers.insert(nid.raw)
+            vm.dom_mutation_epoch += 1
+        } else if !want_open && is_open {
+            css_sync_transitions_for_el(mut vm, dom, nid)
+            let _ = dom.open_popovers.remove(nid.raw)
+            vm.dom_mutation_epoch += 1
+        }
+        if native_id == NAT_EL_TOGGLE_POPOVER {
+            return .Some(.Bool(dom.open_popovers.contains(nid.raw)))
+        }
         return .Some(.Undefined)
     }
     if native_id == NAT_EL_SET_HTML_UNSAFE {
@@ -45755,13 +47230,15 @@ priv fn call_s6_webapi_native(
     if native_id == NAT_FONTS_LOAD {
         let font_spec = if !args.is_empty() { to_string_vm(mut vm, args[0], mut dom, has_dom)? } else { "" }
         let loaded_arr = vm.heap.alloc_array()
+        let fslw = std.text.ascii_lower_str(font_spec)
+        let matched_fams: Set<str> = Set.new()
         if receiver is .Object(ffs_oid) {
             if vm.heap.get_own_prop(ffs_oid, "\0added_fonts") is .Some(.Object(af_oid)) {
                 if vm.heap.get_own_prop(vm.global_obj, "\0loaded_fonts") is .Some(.Object(lf_oid)) {
-                    let fslw = std.text.ascii_lower_str(font_spec)
                     for fk in vm.heap.object_keys(af_oid) {
                         if fslw.contains(fk) {
                             vm.heap.set_prop(lf_oid, fk, .Bool(true))
+                            let _ = matched_fams.insert(fk.clone())
                             if vm.heap.get_own_prop(af_oid, fk) is .Some(.Object(ff_oid)) {
                                 vm.heap.set_prop(ff_oid, "status", .Str(vm.heap.alloc_str("loaded")))
                                 let _ = vm.heap.array_push(loaded_arr, .Object(ff_oid))
@@ -45769,6 +47246,57 @@ priv fn call_s6_webapi_native(
                             vm.dom_mutation_epoch += 1
                         }
                     }
+                }
+            }
+        }
+        // Also match CSS `@font-face` rules declared in document stylesheets (including inside `@container`)
+        if has_dom {
+            let lp_ff: Vec<str> = []
+            let na_ff: u32 = 1u32
+            let ord_ff: u64 = 0
+            let ff_blocks: Vec<CssLayeredAtBlock> = []
+            for stxt in dom_collect_style_texts(dom) {
+                css_scan_layered_at_blocks(stxt, "", mut lp_ff, mut na_ff, mut ord_ff, mut ff_blocks)
+            }
+            for b in ff_blocks {
+                if b.kind != "font-face" { continue }
+                let ff_raw = ""
+                let ff_stretch = "normal"
+                let ff_weight = "normal"
+                let ff_style = "normal"
+                for rd in split_css_decls_top_level(b.body) {
+                    let cpos: Option<u64> = .None
+                    for ci in 0..rd.len() { if rd.byte(ci) == ':' { cpos = .Some(ci); break } }
+                    let .Some(cidx) = cpos else { continue }
+                    let dk = std.text.ascii_lower_str({ let v: view str = rd[0..cidx]; v.to_owned().trim() })
+                    let dv = { let v: view str = rd[(cidx + 1)..rd.len()]; v.to_owned().trim() }
+                    if dk == "font-family" {
+                        ff_raw = if dv.len() >= 2 && ((dv.starts_with("\"") && dv.ends_with("\"")) || (dv.starts_with("'") && dv.ends_with("'"))) {
+                            let v: view str = dv[1..(dv.len() - 1)]
+                            v.to_owned().trim()
+                        } else { dv }
+                    } else if dk == "font-stretch" || dk == "font-width" {
+                        ff_stretch = dv
+                    } else if dk == "font-weight" {
+                        ff_weight = dv
+                    } else if dk == "font-style" {
+                        ff_style = dv
+                    }
+                }
+                let ff_lw = std.text.ascii_lower_str(ff_raw)
+                if !ff_lw.is_empty() && fslw.contains(ff_lw) && !matched_fams.contains(ff_lw) {
+                    let _ = matched_fams.insert(ff_lw.clone())
+                    if vm.heap.get_own_prop(vm.global_obj, "\0loaded_fonts") is .Some(.Object(lf_oid)) {
+                        vm.heap.set_prop(lf_oid, ff_lw, .Bool(true))
+                    }
+                    let ff_obj = vm.heap.alloc_object()
+                    vm.heap.set_prop(ff_obj, "family", .Str(vm.heap.alloc_str(ff_raw)))
+                    vm.heap.set_prop(ff_obj, "stretch", .Str(vm.heap.alloc_str(ff_stretch)))
+                    vm.heap.set_prop(ff_obj, "weight", .Str(vm.heap.alloc_str(ff_weight)))
+                    vm.heap.set_prop(ff_obj, "style", .Str(vm.heap.alloc_str(ff_style)))
+                    vm.heap.set_prop(ff_obj, "status", .Str(vm.heap.alloc_str("loaded")))
+                    let _ = vm.heap.array_push(loaded_arr, .Object(ff_obj))
+                    vm.dom_mutation_epoch += 1
                 }
             }
         }
@@ -47312,6 +48840,22 @@ priv fn css_normalize_cq_query(raw: str) -> str {
             while i < n && s.byte(i) == ' ' { i += 1 }
             continue
         }
+        if b == '<' {
+            // Preserve CSS syntax type tokens like `<length>`, `<custom-ident>`, `<number>` verbatim
+            let tj = i + 1
+            while tj < n {
+                let tc = s.byte(tj)
+                if (tc >= 'a' && tc <= 'z') || (tc >= 'A' && tc <= 'Z') || tc == '-' {
+                    tj += 1
+                } else { break }
+            }
+            if tj > i + 1 && tj < n && s.byte(tj) == '>' {
+                let tv: view str = s[i..(tj + 1)]
+                out.push_str(tv.to_owned())
+                i = tj + 1
+                continue
+            }
+        }
         if b == '<' || b == '>' || b == '=' {
             let cur_s = out.to_str() ?? ""
             if !cur_s.is_empty() && !cur_s.ends_with(" ") && !cur_s.ends_with("(") {
@@ -47388,6 +48932,46 @@ priv fn css_normalize_style_query_inner(raw: str) -> str {
     css_normalize_cq_query(rt)
 }
 
+priv fn css_is_cq_func_or_paren_token(tok: str) -> bool {
+    let tt = tok.trim()
+    if tt.len() < 2 || !tt.ends_with(")") { return false }
+    if tt.starts_with("(") { return css_has_balanced_delims(tt) }
+    // Check `<ident>(...)`
+    let i: u64 = 0
+    let n = tt.len()
+    while i < n && tt.byte(i) != '(' {
+        let c = tt.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+            i += 1
+        } else {
+            return false
+        }
+    }
+    i > 0 && i < n && tt.byte(i) == '(' && css_has_balanced_delims(tt)
+}
+
+priv fn css_is_valid_cq_condition_tokens(q: str) -> bool {
+    let toks = css_split_ws_top_level(q.trim())
+    if toks.is_empty() { return false }
+    let t0_lw = std.text.ascii_lower_str(toks[0])
+    if t0_lw == "not" {
+        // `not <query-in-parens>` — must have exactly 2 tokens, second must be paren/func!
+        return toks.len() == 2 && css_is_cq_func_or_paren_token(toks[1])
+    }
+    if !css_is_cq_func_or_paren_token(toks[0]) { return false }
+    if toks.len() == 1 { return true }
+    if toks.len() % 2 == 0 { return false }
+    let op = std.text.ascii_lower_str(toks[1])
+    if op != "and" && op != "or" { return false }
+    let k: u64 = 1
+    while k < toks.len() {
+        if std.text.ascii_lower_str(toks[k]) != op { return false }
+        if !css_is_cq_func_or_paren_token(toks[k + 1]) { return false }
+        k += 2
+    }
+    true
+}
+
 priv fn css_normalize_container_prelude_single(raw: str) -> Option<(str, str)> {
     let t = raw.trim()
     if t.is_empty() || !css_has_balanced_delims(t) { return .None }
@@ -47398,34 +48982,37 @@ priv fn css_normalize_container_prelude_single(raw: str) -> Option<(str, str)> {
         && !tlw.starts_with("style(") && !tlw.starts_with("scroll-state(")
         && !tlw.starts_with("font-tech(") && !tlw.starts_with("font-format(")
     {
-        // Split first token as container name
+        // Split first token; if immediately followed by `(`, it is a `<function-token>` (`<general-enclosed>`), NOT a container name!
         let i: u64 = 0
         let n = t.len()
         while i < n && t.byte(i) != ' ' && t.byte(i) != '\t' && t.byte(i) != '\n' && t.byte(i) != '\r' && t.byte(i) != '(' {
             i += 1
         }
-        let first = { let v: view str = t[0..i]; v.to_owned() }
-        let flw = std.text.ascii_lower_str(first)
-        if flw == "none" || flw == "and" || flw == "or" || flw == "not" || flw == "default" || css_is_wide_keyword(flw) {
-            return .None
+        if !(i < n && t.byte(i) == '(') {
+            let first = { let v: view str = t[0..i]; v.to_owned() }
+            let flw = std.text.ascii_lower_str(first)
+            if flw == "none" || flw == "and" || flw == "or" || flw == "not" || flw == "default" || css_is_wide_keyword(flw) {
+                return .None
+            }
+            if !css_is_valid_custom_ident(first) && flw != "auto" { return .None }
+            let rest = { let v: view str = t[i..n]; v.to_owned().trim() }
+            if rest.is_empty() {
+                // CSS Conditional 5: name-only `@container Name {}` is valid with empty query!
+                return .Some((first, ""))
+            }
+            // Must be followed by `(`, `not`, `style(`, `scroll-state(`, or `<general-enclosed>` function token
+            let rlw = std.text.ascii_lower_str(rest)
+            let rest_toks = css_split_ws_top_level(rest)
+            if !rest.starts_with("(") && !rlw.starts_with("not ") && !rlw.starts_with("not(")
+                && (rest_toks.is_empty() || !css_is_cq_func_or_paren_token(rest_toks[0]))
+            {
+                return .None
+            }
+            cname = first
+            q_part = rest
         }
-        if !css_is_valid_custom_ident(first) { return .None }
-        let rest = { let v: view str = t[i..n]; v.to_owned().trim() }
-        if rest.is_empty() {
-            // CSS Conditional 5: name-only `@container Name {}` is valid with empty query!
-            return .Some((first, ""))
-        }
-        // Must be followed by `(`, `not`, `style(`, `scroll-state(`, etc. (not a second bare name)
-        let rlw = std.text.ascii_lower_str(rest)
-        if !rest.starts_with("(") && !rlw.starts_with("not ") && !rlw.starts_with("not(")
-            && !rlw.starts_with("style(") && !rlw.starts_with("scroll-state(")
-            && !rlw.starts_with("font-tech(") && !rlw.starts_with("font-format(")
-        {
-            return .None
-        }
-        cname = first
-        q_part = rest
     }
+    if !css_is_valid_cq_condition_tokens(q_part) { return .None }
     let norm_q = css_normalize_cq_query(q_part)
     if norm_q.is_empty() { return .None }
     .Some((cname, norm_q))
@@ -48156,6 +49743,11 @@ priv fn css_make_nested_decls_rule(
         vm.heap.set_prop(st_obj, k, .Str(vs))
         let camel = css_kebab_to_camel(k)
         if camel != k { vm.heap.set_prop(st_obj, camel, .Str(vs)) }
+        if k == "animation" && std.text.ascii_lower_str(v.trim()) == "none" {
+            let ns = vm.heap.alloc_str("none")
+            vm.heap.set_prop(st_obj, "animation-name", .Str(ns))
+            vm.heap.set_prop(st_obj, "animationName", .Str(ns))
+        }
     }
     let dtxt = css_format_decl_pairs(valid_pairs)
     vm.heap.set_prop(st_obj, "\0decls_text", .Str(vm.heap.alloc_str(dtxt)))
@@ -48192,10 +49784,7 @@ priv fn css_build_cssom_rules_ex(
         if vm.heap.get_own_prop(pr, "\0selector_text").is_some() {
             break
         }
-        sp_walk = match vm.heap.get_own_prop(pr, "parentRule") {
-            .Some(.Object(po)) => .Some(po)
-            _ => .None
-        }
+        sp_walk = s13_rule_get_parent_rule(vm, pr)
     }
     if in_style_rule || is_scope_parent {
         // Inside a grouping rule nested within a style rule or @scope:
@@ -48659,6 +50248,18 @@ priv fn css_build_cssom_block_rule(
         let ct = css_serialize_cssom_rule(vm, rule_obj)
         s13_rule_set_meta(mut vm, rule_obj, 0.0, ct)
         return .Some(.Object(rule_obj))
+    }
+    if hlw.starts_with("@keyframes") || hlw.starts_with("@-webkit-keyframes") {
+        if in_style_rule { return .None }
+        let norm_h = if hlw.starts_with("@-webkit-keyframes") {
+            let rest: view str = header[18..header.len()]
+            "@keyframes${rest.to_owned()}"
+        } else { header.clone() }
+        if s12_build_keyframes_rule(mut vm, norm_h, body, parent_sheet) is .Some(kf_obj) {
+            css_attach_rule_links(mut vm, kf_obj, parent_sheet, parent_rule)
+            return .Some(.Object(kf_obj))
+        }
+        return .None
     }
     if hlw.starts_with("@position-try") {
         if in_style_rule { return .None }
@@ -49472,6 +51073,9 @@ priv fn css_expand_border_radius_corners(raw: str) -> Option<(str, str, str, str
 
 priv fn css_prop_matches_shorthand_for_origin(decl_k: str, target: str) -> bool {
     if decl_k == target { return true }
+    if decl_k == "all" && target != "direction" && target != "unicode-bidi" && !target.starts_with("--") {
+        return true
+    }
     if decl_k == "margin" && target.starts_with("margin-") { return true }
     if decl_k == "padding" && target.starts_with("padding-") { return true }
     if decl_k == "inset" && (target == "top" || target == "right" || target == "bottom" || target == "left") { return true }
@@ -49500,14 +51104,56 @@ priv fn css_find_winning_origin_ex(
         let scope_root: Option<html.NodeId> = .None
         let scope_dist: u32 = 0u32
         let is_scoped = !r.scopes.is_empty()
+        let matched = false
         if is_scoped {
             let sel_lw_sc = std.text.ascii_lower_str(sel_base)
             let mentions_scope = sel_base.is_empty() || sel_lw_sc.contains(":scope") || sel_base.contains("&")
-            let .Some((sr, sd)) = css_eval_scope_chain_ex(dom, nid, r.scopes, !mentions_scope) else { continue }
-            scope_root = .Some(sr)
-            scope_dist = sd
+            if r.scopes.len() == 1 && !sel_base.is_empty() && mentions_scope {
+                // Backtrack across nested matching @scope roots (nearest first) until selector matches!
+                let sf = r.scopes[0]
+                let cur_sc: Option<html.NodeId> = .Some(nid)
+                let dist_sc: u32 = 0u32
+                let path_sc: Vec<html.NodeId> = []
+                let g_sc: u32 = 0
+                while cur_sc is .Some(cand) && g_sc < 256 {
+                    g_sc += 1
+                    let is_m = match sf.start_sel {
+                        .Some(ssel) => css_matches_with_scope(dom, cand, ssel, .None)
+                        .None => match sf.implicit_root {
+                            .Some(ir) => cand == ir
+                            .None => true
+                        }
+                    }
+                    if is_m {
+                        let excluded = match sf.end_sel {
+                            .Some(esel) => {
+                                let ex_hit = for pnode in path_sc {
+                                    if css_matches_with_scope(dom, pnode, esel, .Some(cand)) { break true }
+                                } else { false }
+                                if !ex_hit && css_matches_with_scope(dom, cand, esel, .Some(cand)) { true } else { ex_hit }
+                            }
+                            .None => false
+                        }
+                        if !excluded && css_matches_with_scope(dom, nid, sel_base, .Some(cand)) {
+                            scope_root = .Some(cand)
+                            scope_dist = dist_sc
+                            matched = true
+                            break
+                        }
+                    }
+                    path_sc.push(cand)
+                    cur_sc = if cand.index() < dom.nodes.len() { dom.nodes[cand.index()].parent } else { .None }
+                    dist_sc += 1u32
+                }
+            } else {
+                let .Some((sr, sd)) = css_eval_scope_chain_ex(dom, nid, r.scopes, !mentions_scope) else { continue }
+                scope_root = .Some(sr)
+                scope_dist = sd
+                matched = if sel_base.is_empty() { true } else { css_matches_with_scope(dom, nid, sel_base, scope_root) }
+            }
+        } else {
+            matched = if sel_base.is_empty() { true } else { css_matches_with_scope(dom, nid, sel_base, .None) }
         }
-        let matched = if sel_base.is_empty() { true } else { css_matches_with_scope(dom, nid, sel_base, scope_root) }
         if !matched { continue }
         if !css_rule_all_cqs_match(dom, nid, r, rules, !want_pseudo.is_empty()) { continue }
         let spec = r.spec_override ?? css_approx_specificity(sel_base)
