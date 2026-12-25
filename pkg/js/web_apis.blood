@@ -2126,10 +2126,20 @@ priv fn tick_event_loop_fetch(
     }
     prune_cancelled_timers(mut vm)
 
+    // 1b. Web Animations / CSS Transitions / CSS Animations lifecycle tick
+    if vm.instructions <= vm.max_instructions {
+        s13_animation_frame_step(mut vm, dom)
+        if !vm.microtasks.is_empty() && vm.instructions <= vm.max_instructions {
+            let mt_a = try drain_microtasks_fetch(mut vm, mut dom, true)
+            if mt_a is .Err(e) {
+                errors.push(e.message())
+            }
+        }
+    }
+
     // 2. Snapshot current requestAnimationFrame queue and invoke each active callback with `now_ms`.
     //    Any rAF callbacks scheduled inside these callbacks stay queued for the next tick.
     if !vm.raf_tasks.is_empty() && vm.instructions <= vm.max_instructions {
-        css_sync_transitions_all(mut vm, dom)
         let snap_len = vm.raf_tasks.len()
         let ts_val = Value.Number(now_ms.to_f64())
         for i in 0..snap_len {
@@ -3105,7 +3115,7 @@ priv fn dom_selector_has_invalid_class_ident(sel: str) -> bool {
         if b == ']' && bracket_depth > 0 { bracket_depth -= 1; i += 1; continue }
         if b == '(' { paren_depth += 1; i += 1; continue }
         if b == ')' && paren_depth > 0 { paren_depth -= 1; i += 1; continue }
-        if b == '.' && bracket_depth == 0 && paren_depth == 0 {
+        if (b == '.' || b == '#') && bracket_depth == 0 && paren_depth == 0 {
             if i + 1 < n {
                 let b1 = sel.byte(i + 1)
                 if b1 >= '0' && b1 <= '9' { return true }
@@ -3743,8 +3753,10 @@ priv fn css_is_color_prop(key: str) -> bool {
     key == "color" || key == "background-color" || key == "border-color"
         || key == "border-top-color" || key == "border-right-color"
         || key == "border-bottom-color" || key == "border-left-color"
+        || key == "border-block-start-color" || key == "border-block-end-color"
+        || key == "border-inline-start-color" || key == "border-inline-end-color"
         || key == "outline-color" || key == "text-decoration-color"
-        || key == "caret-color" || key == "column-rule-color"
+        || key == "text-emphasis-color" || key == "caret-color" || key == "column-rule-color"
 }
 
 priv fn dom_style_read_value(key: str, val: str) -> str {
@@ -4221,6 +4233,9 @@ priv fn dom_style_get(dom: html.Arena, nid: html.NodeId, prop: str) -> str {
         }
         return ""
     }
+    if s13_dom_style_reconstruct_anim_trans(decls, key) is .Some(at_v) {
+        return at_v
+    }
     // Check shorthand expansion lookup (e.g. grid-row-start from grid-area / grid-row, background-color from background)
     // Per CSSOM / CSS Variables 1: shorthands containing var()/if()/attr() have pending-substitution longhands -> return ""!
     let plain_decls: Vec<StyleDecl> = []
@@ -4272,12 +4287,26 @@ priv fn dom_style_remove_keys(decls: Vec<StyleDecl>, keys: Vec<str>) -> Vec<Styl
 
 priv fn dom_style_set(mut dom: html.Arena, nid: html.NodeId, prop: str, val: str) {
     if prop == "cssText" {
-        dom_remove_element_attr(mut dom, nid, "style")
+        dom.set_element_attr(nid, "style", "")
         if val.trim().is_empty() {
             return
         }
         let decls = parse_inline_style(val)
         for d in decls {
+            let (_, new_imp) = strip_css_important(d.value)
+            if !new_imp {
+                let cur_raw = dom.get_element_attr(nid, "style") ?? ""
+                let cur_decls = parse_inline_style(cur_raw)
+                let blocked = for cd in cur_decls {
+                    let (_, old_imp) = strip_css_important(cd.value)
+                    if !old_imp { continue }
+                    if cd.name == d.name { break true }
+                    if cd.name == "padding" && (d.name == "padding-top" || d.name == "padding-right" || d.name == "padding-bottom" || d.name == "padding-left") { break true }
+                    if cd.name == "margin" && (d.name == "margin-top" || d.name == "margin-right" || d.name == "margin-bottom" || d.name == "margin-left") { break true }
+                    if cd.name == "border" && d.name.starts_with("border-") { break true }
+                } else { false }
+                if blocked { continue }
+            }
             dom_style_set(mut dom, nid, d.name, d.value)
         }
         return
@@ -4308,6 +4337,20 @@ priv fn dom_style_set(mut dom: html.Arena, nid: html.NodeId, prop: str, val: str
     let raw = dom.get_element_attr(nid, "style") ?? ""
     let decls = parse_inline_style(raw)
     if eff_val.is_empty() || (!is_custom && eff_val.trim().is_empty()) {
+        if key == "all" {
+            let kept_custom: Vec<StyleDecl> = []
+            for d in decls {
+                if d.name.starts_with("--") {
+                    kept_custom.push(StyleDecl { name: d.name.clone(), value: d.value.clone() })
+                }
+            }
+            if kept_custom.is_empty() {
+                dom.set_element_attr(nid, "style", "")
+            } else {
+                dom.set_element_attr(nid, "style", serialize_inline_style(kept_custom))
+            }
+            return
+        }
         // Remove property (including shorthand longhands when removing flex/flex-flow/size/min-size/max-size/background)
         let rem_keys: Vec<str> = if key == "flex" {
             ["flex", "flex-grow", "flex-shrink", "flex-basis"]
@@ -4335,6 +4378,17 @@ priv fn dom_style_set(mut dom: html.Arena, nid: html.NodeId, prop: str, val: str
             ["grid-row", "grid-row-start", "grid-row-end"]
         } else if key == "grid-column" {
             ["grid-column", "grid-column-start", "grid-column-end"]
+        } else if key == "animation-range" {
+            ["animation-range", "animation-range-start", "animation-range-end"]
+        } else if key == "transition" {
+            ["transition", "transition-property", "transition-duration", "transition-timing-function", "transition-delay", "transition-behavior"]
+        } else if key == "animation" {
+            [
+                "animation", "animation-duration", "animation-timing-function", "animation-delay",
+                "animation-iteration-count", "animation-direction", "animation-fill-mode",
+                "animation-play-state", "animation-name", "animation-timeline",
+                "animation-range-start", "animation-range-end",
+            ]
         } else if key.starts_with("animation-") {
             [key.clone(), "animation"]
         } else {
@@ -4342,7 +4396,7 @@ priv fn dom_style_set(mut dom: html.Arena, nid: html.NodeId, prop: str, val: str
         }
         let next = dom_style_remove_keys(decls, rem_keys)
         if next.is_empty() {
-            dom_remove_element_attr(mut dom, nid, "style")
+            dom.set_element_attr(nid, "style", "")
         } else {
             dom.set_element_attr(nid, "style", serialize_inline_style(next))
         }
@@ -4436,7 +4490,21 @@ priv fn dom_style_set(mut dom: html.Arena, nid: html.NodeId, prop: str, val: str
         dom.set_element_attr(nid, "style", serialize_inline_style(next))
         return
     }
-    let next = dom_style_set_one(mut decls, key, canon)
+    if (key == "animation" || key == "transition" || key == "animation-range") && !is_imp_final && !css_contains_subst_fn(canon_base) {
+        if s13_dom_style_expand_anim_trans(mut decls, key, canon_base) is .Some(next) {
+            dom.set_element_attr(nid, "style", serialize_inline_style(next))
+            return
+        }
+    }
+    let next = if key == "font" {
+        let nf = s13_normalize_font_shorthand(canon)
+        dom_style_set_one(mut decls, key, if nf.is_empty() { canon } else { nf })
+    } else if key.starts_with("border-") {
+        let cleaned = dom_style_remove_keys(decls, ["border"])
+        dom_style_set_one(mut cleaned, key, canon)
+    } else {
+        dom_style_set_one(mut decls, key, canon)
+    }
     dom.set_element_attr(nid, "style", serialize_inline_style(next))
 }
 
@@ -4464,7 +4532,7 @@ priv fn call_dom_style_method(
         if args.len() >= 2 {
             let old = dom.get_element_attr(nid, "style")
             let k = args[0].to_display(vm.heap)
-            let v = if args[1] is .Null || args[1] is .Undefined { "" } else { args[1].to_display(vm.heap) }
+            let v = if args[1] is .Null { "" } else { args[1].to_display(vm.heap) }
             let prio = if args.len() >= 3 && !(args[2] is .Null) && !(args[2] is .Undefined) {
                 std.text.ascii_lower_str(args[2].to_display(vm.heap).trim())
             } else { "" }
@@ -9362,6 +9430,7 @@ priv fn call_dom_native(
                         _ => .None
                     }
                     let cs_node = html.NodeId { raw: cs_n.to_u32() }
+                    s13_ensure_rules_cache(mut vm, dom, dom_get_root_node(vm, dom, cs_node, true))
                     if pseudo_opt.is_none() {
                         css_snapshot_prop_for_transition(mut vm, dom, cs_node, prop)
                     }
@@ -12563,11 +12632,13 @@ priv fn call_phase12_native(
     if native_id == NAT_CSS_STYLESHEET_CTOR {
         let oid = vm.heap.alloc_object_with_proto(.Some(vm.css_stylesheet_proto))
         vm.heap.set_prop(oid, "\0is_css_stylesheet", .Bool(true))
+        vm.heap.set_prop(oid, "\0is_constructed_sheet", .Bool(true))
         let empty = vm.heap.alloc_str("")
         vm.heap.set_prop(oid, "\0css_text", .Str(empty))
         vm.heap.set_prop(oid, "type", .Str(vm.heap.alloc_str("text/css")))
         vm.heap.set_prop(oid, "href", .Null)
         vm.heap.set_prop(oid, "ownerNode", .Null)
+        vm.heap.set_prop(oid, "ownerRule", .Null)
         vm.heap.set_prop(oid, "parentStyleSheet", .Null)
         vm.heap.set_prop(oid, "title", .Null)
         let disabled = false
@@ -12578,6 +12649,25 @@ priv fn call_phase12_native(
             }
             if s12_dict_opt(mut vm, args[0], "media", mut dom, has_dom)? is .Some(mv) {
                 media_raw = to_string_vm(mut vm, mv, mut dom, has_dom)?
+            }
+            if s12_dict_opt(mut vm, args[0], "baseURL", mut dom, has_dom)? is .Some(bv) {
+                if !(bv is .Null) && !(bv is .Undefined) {
+                    let bu = to_string_vm(mut vm, bv, mut dom, has_dom)?
+                    let loc_href = vm.heap.get_prop(vm.location_obj, "href").to_display(vm.heap)
+                    let base_for_parse = if loc_href.is_empty() || loc_href == "about:blank" {
+                        "file:///index.html"
+                    } else { loc_href }
+                    let resolved_res = try construct_url(mut vm, [.Str(vm.heap.alloc_str(bu)), .Str(vm.heap.alloc_str(base_for_parse))])
+                    match move resolved_res {
+                        .Ok(.Object(uobj)) => {
+                            let href_s = (vm.heap.get_own_prop(uobj, "href") ?? .Str(vm.heap.alloc_str(bu))).to_display(vm.heap)
+                            vm.heap.set_prop(oid, "\0base_url", .Str(vm.heap.alloc_str(href_s)))
+                        }
+                        _ => {
+                            fail ExecError.JsThrow(make_dom_exception(mut vm, "NotAllowedError", "Invalid baseURL for CSSStyleSheet"))
+                        }
+                    }
+                }
             }
         }
         vm.heap.set_prop(oid, "disabled", .Bool(disabled))
@@ -12594,7 +12684,25 @@ priv fn call_phase12_native(
         if !(vm.heap.get_own_prop(soid, "\0is_css_stylesheet") ?? .Bool(false)).is_truthy(vm.heap) {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on CSSStyleSheet"))
         }
-        let text = if args.is_empty() { "" } else { to_string_vm(mut vm, args[0], mut dom, has_dom)? }
+        if vm.heap.get_own_prop(soid, "\0is_constructed_sheet") != .Some(.Bool(true)) {
+            let err = make_dom_exception(mut vm, "NotAllowedError", "Can't call replace or replaceSync on a non-constructed CSSStyleSheet")
+            if native_id == NAT_CSS_STYLESHEET_REPLACE {
+                let pid = vm.heap.alloc_promise()
+                reject_promise(mut vm, pid, err)
+                return .Some(.Promise(pid))
+            }
+            fail ExecError.JsThrow(err)
+        }
+        if args.is_empty() {
+            let err = make_js_error(mut vm.heap, "TypeError", "Failed to execute 'replace' on 'CSSStyleSheet': 1 argument required, but only 0 present.")
+            if native_id == NAT_CSS_STYLESHEET_REPLACE {
+                let pid = vm.heap.alloc_promise()
+                reject_promise(mut vm, pid, err)
+                return .Some(.Promise(pid))
+            }
+            fail ExecError.JsThrow(err)
+        }
+        let text = to_string_vm(mut vm, args[0], mut dom, has_dom)?
         let tsid = vm.heap.alloc_str(text)
         vm.heap.set_prop(soid, "\0css_text", .Str(tsid))
         css_stylesheet_sync_rules_from_text(mut vm, soid, text)
@@ -12604,7 +12712,7 @@ priv fn call_phase12_native(
         vm.dom_mutation_epoch += 1
         if native_id == NAT_CSS_STYLESHEET_REPLACE {
             let pid = vm.heap.alloc_promise()
-            fulfill_promise(mut vm, pid, .Object(soid))
+            resolve_promise_vm(mut vm, pid, .Object(soid), mut dom, has_dom)?
             return .Some(.Promise(pid))
         }
         return .Some(.Undefined)
@@ -12620,6 +12728,9 @@ priv fn call_phase12_native(
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to execute 'insertRule' on 'CSSStyleSheet': 1 argument required, but only 0 present."))
         }
         let rule_txt = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+        if vm.heap.get_own_prop(soid, "\0is_constructed_sheet") == .Some(.Bool(true)) && std.text.ascii_lower_str(rule_txt.trim()).starts_with("@import") {
+            fail ExecError.JsThrow(make_dom_exception(mut vm, "SyntaxError", "@import rules are not allowed in constructed stylesheets"))
+        }
         let rules_aid = match vm.heap.get_own_prop(soid, "cssRules") {
             .Some(.Array(aid)) => aid
             _ => {
@@ -13425,8 +13536,9 @@ priv fn css_stylesheet_sync_text_from_rules(mut vm: Vm, soid: ObjId, rules_aid: 
     let parts: Vec<str> = Vec.with_capacity(len)
     for i in 0..len {
         if vm.heap.array_get(rules_aid, i) is .Object(roid) {
-            if vm.heap.get_own_prop(roid, "cssText") is .Some(.Str(sid)) {
-                parts.push(vm.heap.get_str(sid))
+            let ct = s13_rule_get_css_text(vm, roid)
+            if !ct.is_empty() {
+                parts.push(ct)
             }
         }
     }
@@ -13447,18 +13559,37 @@ priv fn css_stylesheet_sync_rules_from_text(mut vm: Vm, soid: ObjId, text: str) 
     }
     let aidx = rules_aid.raw.to_u64()
     if aidx >= vm.heap.arrays.len() || !vm.heap.arrays[aidx].alive { return }
+    s13_detach_sheet_rules(mut vm, rules_aid)
     vm.heap.arrays[aidx].items.clear()
     let trimmed = text.trim()
     if trimmed.is_empty() { return }
+    let is_constructed = vm.heap.get_own_prop(soid, "\0is_constructed_sheet") == .Some(.Bool(true))
+    let eff_css = if is_constructed {
+        if vm.heap.get_own_prop(soid, "\0base_url") is .Some(.Str(bs)) {
+            let b_str = vm.heap.get_str(bs)
+            if !b_str.is_empty() && trimmed.contains("url(") {
+                s13_resolve_css_urls_with_base(mut vm, trimmed, b_str)
+            } else { trimmed.clone() }
+        } else { trimmed.clone() }
+    } else { trimmed.clone() }
     let rs_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.global_obj, "\0css_rule_style_proto") {
         .Some(.Object(p)) => .Some(p)
         _ => .None
     }
-    let parsed = css_build_cssom_rules_ex(mut vm, trimmed, html.ROOT_NODE, rs_proto, 0, .Some(soid), .None, false)
+    let parsed = css_build_cssom_rules_ex(mut vm, eff_css, html.ROOT_NODE, rs_proto, 0, .Some(soid), .None, false)
     for r in parsed {
+        if is_constructed && r is .Object(ro) {
+            if vm.heap.get_own_prop(ro, "\0rule_type") == .Some(.Number(3.0)) {
+                vm.heap.set_prop(ro, "\0rule_parent_sheet", .Null)
+                continue
+            }
+        }
         let _ = vm.heap.array_push(rules_aid, r)
     }
     vm.heap.set_prop(soid, "rules", .Array(rules_aid))
+    if is_constructed {
+        css_stylesheet_sync_text_from_rules(mut vm, soid, rules_aid)
+    }
 }
 
 priv fn maybe_resync_adopted_array(
@@ -14711,6 +14842,7 @@ priv fn install_web_api_extensions(mut heap: Heap, sym_tag: SymId) {
     heap.set_prop(global_obj, "\0css_rule_style_proto", .Object(css_rule_style_proto))
     heap.set_prop(global_obj, "\0css_reg_props", .Object(heap.alloc_object()))
     install_s12_dom_extensions(mut heap, sym_tag)
+    install_s13_cssom_anim_extensions(mut heap, global_env, global_obj, sym_tag, sym_iter)
     init_s12_web_apis(mut heap, global_env, global_obj, sym_tag)
     init_web_crypto_apis(mut heap, global_env, global_obj, sym_tag)
     if lookup_global_ctor_proto(mut heap, global_env, "Request") is .Some((_, _, req_proto)) {
@@ -16376,6 +16508,11 @@ priv fn call_wpt_webapi_native(
     // --- Sprint 12B DOM / Shadow / Observers / CSSOM (3000..3499) ---
     if native_id >= NAT_S12_MIN && native_id <= NAT_S12_MAX {
         return call_s12_dom_native(mut vm, _fid, native_id, receiver, args, mut dom, has_dom)?
+    }
+
+    // --- Sprint 13A CSSOM, CSS Animations, CSS Transitions & Web Animations (4000..4199) ---
+    if native_id >= NAT_S13_MIN && native_id <= NAT_S13_MAX {
+        return call_s13_cssom_anim_native(mut vm, _fid, native_id, receiver, args, mut dom, has_dom)?
     }
 
     .None
@@ -19111,7 +19248,8 @@ priv fn supported_css_property_list() -> Vec<str> {
         "accent-color", "align-content", "align-items", "align-self", "all",
         "animation", "animation-composition", "animation-delay", "animation-direction", "animation-duration",
         "animation-fill-mode", "animation-iteration-count", "animation-name",
-        "animation-play-state", "animation-timeline", "animation-timing-function", "appearance", "aspect-ratio",
+        "animation-play-state", "animation-range", "animation-range-end", "animation-range-start",
+        "animation-timeline", "animation-timing-function", "appearance", "aspect-ratio",
         "backdrop-filter", "backface-visibility", "background", "background-attachment",
         "background-blend-mode", "background-clip", "background-color", "background-image",
         "background-origin", "background-position", "background-position-x", "background-position-y",
@@ -19327,7 +19465,15 @@ priv fn split_css_decls_top_level(raw: str) -> Vec<str> {
         else if b == '[' { depth_b += 1 }
         else if b == ']' && depth_b > 0 { depth_b -= 1 }
         else if b == '{' { depth_c += 1 }
-        else if b == '}' && depth_c > 0 { depth_c -= 1 }
+        else if b == '}' && depth_c > 0 {
+            depth_c -= 1
+            if depth_c == 0 && depth_p == 0 && depth_b == 0 {
+                let seg_v: view str = raw[start..(i + 1)]
+                if seg_v.to_owned().trim().starts_with("@") {
+                    start = i + 1
+                }
+            }
+        }
         else if b == ';' && depth_p == 0 && depth_b == 0 && depth_c == 0 {
             let v: view str = raw[start..i]
             let s = v.to_owned()
@@ -19432,6 +19578,28 @@ priv fn css_split_ws_top_level(s: str) -> Vec<str> {
             if b == '\\' && i + 1 < n { i += 2; continue }
             if b == in_q { in_q = 0u8 }
             i += 1
+            continue
+        }
+        if b == '\\' && i + 1 < n {
+            if start.is_none() { start = .Some(i) }
+            i += 1
+            let hex_n: u32 = 0
+            while i < n && hex_n < 6 {
+                let hb = s.byte(i)
+                if (hb >= '0' && hb <= '9') || (hb >= 'a' && hb <= 'f') || (hb >= 'A' && hb <= 'F') {
+                    i += 1
+                    hex_n += 1
+                } else {
+                    break
+                }
+            }
+            if hex_n > 0 {
+                if i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\n' || s.byte(i) == '\r') {
+                    i += 1
+                }
+            } else if i < n {
+                i += 1
+            }
             continue
         }
         if b == '"' || b == '\'' {
@@ -26160,6 +26328,19 @@ priv fn css_validate_and_canonicalize(prop_raw: str, val_raw: str) -> Option<str
             if (prop == "orphans" || prop == "widows" || prop == "column-count" || prop == "max-lines") && n < 1 { return .None }
             return .Some("$n")
         }
+        // Handle arbitrarily long CSS integers (e.g. 25-digit z-index) by clamping to 32-bit signed int
+        let is_big_int = !t.is_empty() && {
+            let si: u64 = if t.byte(0) == '+' || t.byte(0) == '-' { 1 } else { 0 }
+            si < t.len() && for di in si..t.len() {
+                let db = t.byte(di)
+                if db < '0' || db > '9' { break false }
+            } else { true }
+        }
+        if is_big_int {
+            let is_neg = t.byte(0) == '-'
+            if (prop == "orphans" || prop == "widows" || prop == "column-count" || prop == "max-lines") && is_neg { return .None }
+            return .Some(if is_neg { "-2147483648" } else { "2147483647" })
+        }
         if css_split_func_call(t) is .Some((fname, _)) && css_is_math_func_name(fname) {
             let .Some((cm, u)) = css_canon_math_specified(t) else { return .None }
             if u == .Number {
@@ -26397,25 +26578,8 @@ priv fn css_validate_and_canonicalize(prop_raw: str, val_raw: str) -> Option<str
         }
         return .Some(std.text.join(out, ", "))
     }
-    if prop == "transition-delay" || prop == "transition-duration" || prop == "animation-delay" || prop == "animation-duration" {
-        let non_neg = prop == "transition-duration" || prop == "animation-duration"
-        let parts = css_split_top_level(t, ',')
-        let out: Vec<str> = []
-        for p in parts {
-            let pt = p.trim()
-            if css_split_func_call(pt) is .Some((fn_n, _)) && css_is_math_func_name(fn_n) {
-                let .Some((cm, u)) = css_canon_math_specified(pt) else { return .None }
-                if u != .Sec { return .None }
-                out.push(cm)
-            } else if css_parse_number_and_unit(pt) is .Some((nv, nu)) && (nu == "s" || nu == "ms") {
-                if non_neg && nv < 0.0 { return .None }
-                let secs = if nu == "ms" { nv / 1000.0 } else { nv }
-                out.push("${css_format_f64(secs)}s")
-            } else {
-                return .None
-            }
-        }
-        return .Some(std.text.join(out, ", "))
+    if s13_validate_anim_trans_prop(prop, t) is .Some(at_res) {
+        return at_res
     }
     if prop == "font-style" {
         if lw == "normal" || lw == "italic" || lw == "oblique" { return .Some(lw) }
@@ -26563,27 +26727,10 @@ priv fn css_longhand_from_inline_decls(decls: Vec<StyleDecl>, target: str) -> Op
     }
     if target.starts_with("animation-") {
         for d in decls {
-            if d.name == "animation" {
-                let toks = css_split_ws_top_level(d.value)
-                let dur = "0s"
-                let delay = "0s"
-                let name = "none"
-                let saw_dur = false
-                for tk in toks {
-                    let tlw = std.text.ascii_lower_str(tk)
-                    if css_parse_number_and_unit(tk) is .Some((_, nu)) && (nu == "s" || nu == "ms") {
-                        if !saw_dur { dur = tk.clone(); saw_dur = true } else { delay = tk.clone() }
-                    } else if tlw != "ease" && tlw != "linear" && tlw != "ease-in" && tlw != "ease-out" && tlw != "ease-in-out"
-                        && tlw != "step-start" && tlw != "step-end" && tlw != "infinite" && tlw != "normal" && tlw != "reverse"
-                        && tlw != "alternate" && tlw != "alternate-reverse" && tlw != "forwards" && tlw != "backwards"
-                        && tlw != "both" && tlw != "running" && tlw != "paused" && !tlw.starts_with("steps(") && !tlw.starts_with("cubic-bezier(")
-                    {
-                        name = tk.clone()
-                    }
+            if d.name == "animation" || d.name == "animation-range" {
+                if s13_longhand_from_shorthand(d.name, d.value, target) is .Some(lv) {
+                    return .Some(lv)
                 }
-                if target == "animation-name" { return .Some(name) }
-                if target == "animation-duration" { return .Some(dur) }
-                if target == "animation-delay" { return .Some(delay) }
             }
         }
     }
@@ -26678,34 +26825,8 @@ priv fn css_longhand_from_inline_decls(decls: Vec<StyleDecl>, target: str) -> Op
     if target == "transition-duration" || target == "transition-delay" || target == "transition-property" || target == "transition-timing-function" || target == "transition-behavior" {
         for d in decls {
             if d.name == "transition" {
-                let items = css_split_top_level(d.value, ',')
-                let out_vals: Vec<str> = []
-                for it in items {
-                    let toks = css_split_ws_top_level(it)
-                    let times: Vec<str> = []
-                    let prop_s = "all"
-                    let tf_s = "ease"
-                    let bh_s = "normal"
-                    for tk in toks {
-                        let tlw = std.text.ascii_lower_str(tk)
-                        if tlw == "allow-discrete" || tlw == "normal" {
-                            bh_s = tlw
-                        } else if css_parse_number_and_unit(tk) is .Some((_, nu)) && (nu == "s" || nu == "ms") {
-                            times.push(tk.clone())
-                        } else if tlw == "ease" || tlw == "linear" || tlw == "ease-in" || tlw == "ease-out" || tlw == "ease-in-out" || tlw.starts_with("cubic-bezier(") || tlw.starts_with("steps(") {
-                            tf_s = tk.clone()
-                        } else {
-                            prop_s = tk.clone()
-                        }
-                    }
-                    if target == "transition-duration" { out_vals.push(if !times.is_empty() { times[0].clone() } else { "0s" }) }
-                    else if target == "transition-delay" { out_vals.push(if times.len() >= 2 { times[1].clone() } else { "0s" }) }
-                    else if target == "transition-property" { out_vals.push(prop_s) }
-                    else if target == "transition-behavior" { out_vals.push(bh_s) }
-                    else { out_vals.push(tf_s) }
-                }
-                if !out_vals.is_empty() {
-                    return .Some(std.text.join(out_vals, ", "))
+                if s13_longhand_from_shorthand("transition", d.value, target) is .Some(lv) {
+                    return .Some(lv)
                 }
             }
         }
@@ -27634,6 +27755,18 @@ priv fn css_split_decls_and_nested(body: str) -> (Vec<str>, Vec<str>) {
 }
 
 priv fn collect_document_css_rules_for_root(vm: Vm, dom: html.Arena, root: html.NodeId) -> Vec<CssRawRule> {
+    if vm.css_rules_cache_valid
+        && vm.css_rules_cache_epoch == vm.dom_mutation_epoch
+        && vm.css_rules_cache_root == root.raw
+        && vm.css_rules_cache_vw == vm.viewport_width
+        && vm.css_rules_cache_vh == vm.viewport_height
+    {
+        return vm.css_rules_cache.clone()
+    }
+    collect_document_css_rules_for_root_uncached(vm, dom, root)
+}
+
+priv fn collect_document_css_rules_for_root_uncached(vm: Vm, dom: html.Arena, root: html.NodeId) -> Vec<CssRawRule> {
     let out: Vec<CssRawRule> = []
     let ord: u64 = 0
     let vw = vm.viewport_width
@@ -27661,7 +27794,15 @@ priv fn collect_document_css_rules_for_root(vm: Vm, dom: html.Arena, root: html.
     let layer_paths: Vec<str> = []
     let next_anon: u32 = 1u32
     for snid in dom_collect_style_elements_from(dom, root) {
-        let css = dom.text_content(snid)
+        if vm.heap.get_own_prop(vm.global_obj, "\0el_sheet_${snid.raw}") is .Some(.Object(sh_o)) {
+            if vm.heap.get_own_prop(sh_o, "disabled") == .Some(.Bool(true)) { continue }
+        }
+        let css = if s13_is_stylesheet_link(dom, snid) {
+            s13_link_css_text(vm, dom, snid) ?? ""
+        } else {
+            if dom.get_element_attr(snid, "disabled").is_some() { continue }
+            dom.text_content(snid)
+        }
         if !css.trim().is_empty() {
             let owner_parent: Option<html.NodeId> = if snid.index() < dom.nodes.len() { dom.nodes[snid.index()].parent } else { .None }
             let sub = parse_raw_css_rules_nested(css, "", "", [], owner_parent, vw, vh, mut layer_paths, mut next_anon, mut ord)
@@ -28061,8 +28202,14 @@ priv fn css_cascade_insert_with_shorthand(
         ]
     } else if k == "transition" {
         ["transition-property", "transition-duration", "transition-timing-function", "transition-delay", "transition-behavior"]
-    } else if k == "animation" && css_contains_subst_fn(v) {
-        ["animation-name", "animation-duration", "animation-timing-function", "animation-delay", "animation-iteration-count", "animation-direction", "animation-fill-mode", "animation-play-state"]
+    } else if k == "animation-range" {
+        ["animation-range-start", "animation-range-end"]
+    } else if k == "animation" {
+        [
+            "animation-name", "animation-duration", "animation-timing-function", "animation-delay",
+            "animation-iteration-count", "animation-direction", "animation-fill-mode", "animation-play-state",
+            "animation-timeline", "animation-range-start", "animation-range-end",
+        ]
     } else {
         []
     }
@@ -28219,8 +28366,8 @@ priv fn css_scan_layered_at_blocks(
                 }
             } else if hlw.starts_with("@keyframes ") || hlw.starts_with("@keyframes\t") || hlw.starts_with("@keyframes\n") {
                 let kname = { let kv: view str = hdr[10..hdr.len()]; kv.to_owned().trim() }
-                if !kname.is_empty() {
-                    out.push(CssLayeredAtBlock { kind: "keyframes", name: kname, body, layer_path: cur_layer_path.clone(), order: ord })
+                if s13_validate_keyframes_name(kname, false) is .Some(valid_kn) {
+                    out.push(CssLayeredAtBlock { kind: "keyframes", name: valid_kn, body, layer_path: cur_layer_path.clone(), order: ord })
                     ord += 1
                 }
             } else if hlw.starts_with("@layer") && (hdr.len() == 6 || hdr.byte(6) == ' ' || hdr.byte(6) == '\t' || hdr.byte(6) == '\n') {
@@ -30011,8 +30158,17 @@ priv fn dom_collect_style_elements_from(dom: html.Arena, root: html.NodeId) -> V
         stack.truncate(last)
         if nid.index() >= dom.nodes.len() { continue }
         if dom.nodes[nid.index()].kind is .Element(el) {
-            if std.text.ascii_lower_str(el.tag) == "style" {
+            let tag_lw = std.text.ascii_lower_str(el.tag)
+            if tag_lw == "template" { continue }
+            if tag_lw == "style" {
                 out.push(nid)
+                continue
+            }
+            if tag_lw == "link" && s13_is_stylesheet_link(dom, nid) && el.attr("disabled").is_none() {
+                let has_href = !(el.attr("href") ?? "").trim().is_empty()
+                if has_href {
+                    out.push(nid)
+                }
                 continue
             }
         }
@@ -30498,6 +30654,7 @@ priv fn css_interpolate_values(
     let v0 = v0_raw.trim()
     let v1 = v1_raw.trim()
     if v0.is_empty() && v1.is_empty() { return .None }
+    if s13_is_not_animatable_prop(prop) { return .None }
     let syn = syntax_opt ?? ""
     let is_custom = prop.starts_with("--")
     // Unregistered custom properties are always discrete!
@@ -30555,13 +30712,19 @@ priv fn css_interpolate_values(
             }
         }
     }
-    // Transform-list interpolation (e.g. translateX(42px) -> translateX(0px))
+    // Transform-list interpolation (e.g. translateX(42px) -> translateX(0px) or translateX(0))
     if syn.contains("<transform-list>") || prop == "transform" {
         if css_split_func_call(v0) is .Some((f0, in0)) && css_split_func_call(v1) is .Some((f1, in1)) && f0 == f1 {
-            if css_eval_math_sum(in0, ctx, 0) is .Some(m0) && css_eval_math_sum(in1, ctx, 0) is .Some(m1) && m0.unit == m1.unit {
-                let iv = m0.val + (m1.val - m0.val) * p
-                let suf = match m0.unit { .Px => "px", .Percent => "%", .Deg => "deg", _ => "" }
-                return .Some("$f0(${css_format_f64(iv)}$suf)")
+            if css_eval_math_sum(in0, ctx, 0) is .Some(m0) && css_eval_math_sum(in1, ctx, 0) is .Some(m1) {
+                let compat = m0.unit == m1.unit
+                    || (m0.unit == .Number && m0.val == 0.0)
+                    || (m1.unit == .Number && m1.val == 0.0)
+                if compat {
+                    let u = if m0.unit == .Number && m0.val == 0.0 { m1.unit } else { m0.unit }
+                    let iv = m0.val + (m1.val - m0.val) * p
+                    let suf = match u { .Px => "px", .Percent => "%", .Deg => "deg", _ => "" }
+                    return .Some("$f0(${css_format_f64(iv)}$suf)")
+                }
             }
         }
     }
@@ -30614,25 +30777,31 @@ priv fn css_interpolate_values(
             }
         }
     }
-    // Numeric / Length / Angle / Percentage interpolation (including mixed <length> + <percentage>!)
-    if css_eval_math_sum(v0, ctx, 0) is .Some(m0) && css_eval_math_sum(v1, ctx, 0) is .Some(m1) && m0.unit == m1.unit {
-        let iv = m0.val + (m1.val - m0.val) * p
-        let iv_eff = if prop == "font-weight" {
-            css_clamp_finite(iv, 1.0, 1000.0)
-        } else if prop == "opacity" {
-            css_clamp_finite(iv, 0.0, 1.0)
-        } else if prop == "text-size-adjust" || prop == "border-spacing" {
-            css_clamp_min(iv, 0.0)
-        } else {
-            iv
-        }
-        return match m0.unit {
-            .Number => .Some(if prop == "order" || prop == "z-index" { "${std.f64.floor(iv_eff + 0.5).to_i64()}" } else { css_format_f64(iv_eff) })
-            .Px => .Some("${css_format_f64(iv_eff)}px")
-            .Percent => .Some("${css_format_f64(iv_eff)}%")
-            .Deg => .Some("${css_format_f64(iv_eff)}deg")
-            .Sec => .Some("${css_format_f64(iv_eff)}s")
-            .Dppx => .Some("${css_format_f64(iv_eff)}dppx")
+    // Numeric / Length / Angle / Percentage interpolation (including bare 0 with <length>/<angle>/<percentage>!)
+    if css_eval_math_sum(v0, ctx, 0) is .Some(m0) && css_eval_math_sum(v1, ctx, 0) is .Some(m1) {
+        let compat = m0.unit == m1.unit
+            || (m0.unit == .Number && m0.val == 0.0 && (m1.unit == .Px || m1.unit == .Deg || m1.unit == .Percent))
+            || (m1.unit == .Number && m1.val == 0.0 && (m0.unit == .Px || m0.unit == .Deg || m0.unit == .Percent))
+        if compat {
+            let u = if m0.unit == .Number && m0.val == 0.0 { m1.unit } else { m0.unit }
+            let iv = m0.val + (m1.val - m0.val) * p
+            let iv_eff = if prop == "font-weight" {
+                css_clamp_finite(iv, 1.0, 1000.0)
+            } else if prop == "opacity" {
+                css_clamp_finite(iv, 0.0, 1.0)
+            } else if prop == "text-size-adjust" || prop == "border-spacing" || prop == "column-width" {
+                css_clamp_min(iv, 0.0)
+            } else {
+                iv
+            }
+            return match u {
+                .Number => .Some(if prop == "order" || prop == "z-index" { "${std.f64.floor(iv_eff + 0.5).to_i64()}" } else { css_format_f64(iv_eff) })
+                .Px => .Some("${css_format_f64(iv_eff)}px")
+                .Percent => .Some("${css_format_f64(iv_eff)}%")
+                .Deg => .Some("${css_format_f64(iv_eff)}deg")
+                .Sec => .Some("${css_format_f64(iv_eff)}s")
+                .Dppx => .Some("${css_format_f64(iv_eff)}dppx")
+            }
         }
     }
     if css_parse_len_pct_pair(v0, ctx) is .Some((px0, pct0)) && css_parse_len_pct_pair(v1, ctx) is .Some((px1, pct1)) {
@@ -30869,8 +31038,14 @@ priv fn css_parse_all_css_animations(
     }
 
     for i in 0..names.len() {
-        let nm = names[i].trim()
-        if nm.is_empty() || std.text.ascii_lower_str(nm) == "none" { continue }
+        let nm_raw = names[i].trim()
+        if nm_raw.is_empty() || std.text.ascii_lower_str(nm_raw) == "none" { continue }
+        let nm = if nm_raw.len() >= 2 && (nm_raw.byte(0) == '"' || nm_raw.byte(0) == '\'') {
+            s13_unescape_css_string(nm_raw) ?? nm_raw
+        } else {
+            css_unescape_ident(nm_raw)
+        }
+        if nm.is_empty() { continue }
         if vm.heap.get_own_prop(vm.global_obj, "\0css_anim_cancelled_${nid.raw}_$i") is .Some(.Bool(true)) {
             continue
         }
@@ -30886,33 +31061,19 @@ priv fn css_parse_all_css_animations(
             .Some(.Number(v)) => .Some(v)
             _ => .None
         }
-        let eff_time_ms = match ct_override {
-            .Some(ct) => ct - delay_ms
-            .None => if anim_done { dur_ms + 1.0 } else { -delay_ms }
-        }
-        let is_finished = dur_ms > 0.0 && eff_time_ms >= dur_ms && (ct_override.is_some() || anim_done || -delay_ms >= dur_ms)
-        let active = false
-        let raw_t: f64 = 0.0
-        if is_finished {
-            if fl_s == "forwards" || fl_s == "both" {
-                active = true
-                raw_t = 1.0
-            }
-        } else if eff_time_ms < 0.0 {
-            if fl_s == "backwards" || fl_s == "both" {
-                active = true
-                raw_t = 0.0
-            }
-        } else if dur_ms > 0.0 {
-            active = true
-            raw_t = css_clamp_finite(eff_time_ms / dur_ms, 0.0, 1.0)
-        } else if pl_s == "paused" || fl_s == "both" || fl_s == "forwards" || fl_s == "backwards" {
-            active = true
-            raw_t = if fl_s == "forwards" || fl_s == "both" { 1.0 } else { 0.0 }
-        }
-        let progress = css_eval_easing(ea_s, raw_t)
         let it_val = if !iters_v.is_empty() { iters_v[i % iters_v.len()] } else { 1.0 }
         let dr_val = if !dirs_v.is_empty() { dirs_v[i % dirs_v.len()].clone() } else { "normal" }
+        let active_dur_ms = if dur_ms == 0.0 || it_val == 0.0 { 0.0 } else { dur_ms * it_val }
+        let eff_time_ms = match ct_override {
+            .Some(ct) => ct - delay_ms
+            .None => if anim_done { active_dur_ms + 1.0 } else { -delay_ms }
+        }
+        let is_finished = std.f64.is_finite(active_dur_ms) && eff_time_ms >= active_dur_ms
+            && (ct_override.is_some() || anim_done || -delay_ms >= active_dur_ms)
+        let lt_eff = eff_time_ms + delay_ms
+        let (prog_opt, _) = s13_compute_effect_timing(lt_eff, delay_ms, dur_ms, it_val, 0.0, dr_val, ea_s, fl_s)
+        let active = prog_opt.is_some()
+        let progress = prog_opt ?? 0.0
         out.push(CssAnimSpec {
             name: nm
             dur_ms
@@ -31073,6 +31234,7 @@ priv fn css_parse_all_transitions(cmap: Map<str, str>, vars: Map<str, str>, dom:
         behs = []
         for s in css_split_top_level(tb, ',') { behs.push(std.text.ascii_lower_str(s.trim())) }
     }
+    let raw_specs: Vec<CssTransSpec> = []
     for i in 0..props.len() {
         let pr = props[i].trim()
         if pr.is_empty() || pr == "none" { continue }
@@ -31082,14 +31244,34 @@ priv fn css_parse_all_transitions(cmap: Map<str, str>, vars: Map<str, str>, dom:
         let bh_s = if !behs.is_empty() { behs[i % behs.len()].clone() } else { "normal" }
         let dur_ms = css_parse_time_ms(du_s, vars, dom, nid)
         let delay_ms = css_parse_time_ms(dl_s, vars, dom, nid)
-        if dur_ms > 0.0 || delay_ms != 0.0 {
-            out.push(CssTransSpec {
+        // Last matching transition-property entry wins (even if its duration is 0s!)
+        let replaced = for ri in 0..raw_specs.len() {
+            if raw_specs[ri].prop == pr {
+                raw_specs[ri] = CssTransSpec {
+                    prop: pr.clone()
+                    dur_ms
+                    delay_ms
+                    easing: ea_s.clone()
+                    allow_discrete: bh_s == "allow-discrete"
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            raw_specs.push(CssTransSpec {
                 prop: pr
                 dur_ms
                 delay_ms
                 easing: ea_s
                 allow_discrete: bh_s == "allow-discrete"
             })
+        }
+    }
+    for sp in raw_specs {
+        if sp.dur_ms + sp.delay_ms > 0.0 {
+            out.push(sp.clone())
         }
     }
     out
@@ -33873,6 +34055,10 @@ priv fn css_initial_value(dom: html.Arena, nid: html.NodeId, prop: str) -> str {
     }
     if prop == "color" { return "rgb(0, 0, 0)" }
     if prop == "background-color" { return "rgba(0, 0, 0, 0)" }
+    if prop == "border-block-start-color" || prop == "border-block-end-color"
+        || prop == "border-inline-start-color" || prop == "border-inline-end-color"
+        || prop == "text-emphasis-color"
+    { return "currentcolor" }
     if prop == "font-size" { return "16px" }
     if prop == "line-height" { return "normal" }
     if prop == "font-weight" { return "400" }
@@ -33896,6 +34082,14 @@ priv fn css_initial_value(dom: html.Arena, nid: html.NodeId, prop: str) -> str {
     if prop == "empty-cells" { return "show" }
     if prop == "overlay" { return "none" }
     if prop == "animation-composition" { return "replace" }
+    if prop == "animation-delay" || prop == "animation-duration" || prop == "transition-delay" || prop == "transition-duration" { return "0s" }
+    if prop == "animation-direction" || prop == "animation-range" || prop == "animation-range-start" || prop == "animation-range-end" || prop == "transition-behavior" { return "normal" }
+    if prop == "animation-fill-mode" || prop == "animation-name" || prop == "animation" { return "none" }
+    if prop == "animation-iteration-count" { return "1" }
+    if prop == "animation-play-state" { return "running" }
+    if prop == "animation-timing-function" || prop == "transition-timing-function" { return "ease" }
+    if prop == "animation-timeline" { return "auto" }
+    if prop == "transition-property" || prop == "transition" { return "all" }
     if prop == "container-type" { return "normal" }
     if prop == "container-name" || prop == "container" { return "none" }
     if prop == "max-width" || prop == "max-height" || prop == "transform" || prop == "perspective"
@@ -35956,6 +36150,72 @@ priv fn compute_element_css_prop_inner(
         if rv == lv { return "$tv $rv $bv" }
         return "$tv $rv $bv $lv"
     }
+    if prop == "animation-range" {
+        let rs = compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "animation-range-start", rules, depth + 1)
+        let re = compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "animation-range-end", rules, depth + 1)
+        return s13_serialize_animation_range_lists(rs, re)
+    }
+    if prop == "transition" {
+        let tp = compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "transition-property", rules, depth + 1)
+        let td = compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "transition-duration", rules, depth + 1)
+        let te = compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "transition-timing-function", rules, depth + 1)
+        let tl = compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "transition-delay", rules, depth + 1)
+        let tb = compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "transition-behavior", rules, depth + 1)
+        let ps = css_split_top_level(tp, ',')
+        let ds = css_split_top_level(td, ',')
+        let es = css_split_top_level(te, ',')
+        let ls = css_split_top_level(tl, ',')
+        let bs = css_split_top_level(tb, ',')
+        if !ps.is_empty() {
+            let items: Vec<S13SingleTransition> = []
+            for i in 0..ps.len() {
+                items.push(S13SingleTransition {
+                    prop: ps[i].trim()
+                    dur: ds[i % ds.len()].trim()
+                    easing: es[i % es.len()].trim()
+                    delay: ls[i % ls.len()].trim()
+                    behavior: bs[i % bs.len()].trim()
+                })
+            }
+            return s13_serialize_transition_list(items)
+        }
+        return "all"
+    }
+    if prop == "animation" {
+        let an = compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "animation-name", rules, depth + 1)
+        let ad = compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "animation-duration", rules, depth + 1)
+        let ae = compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "animation-timing-function", rules, depth + 1)
+        let al = compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "animation-delay", rules, depth + 1)
+        let ai = compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "animation-iteration-count", rules, depth + 1)
+        let ar = compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "animation-direction", rules, depth + 1)
+        let af = compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "animation-fill-mode", rules, depth + 1)
+        let ap = compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "animation-play-state", rules, depth + 1)
+        let ns = css_split_top_level(an, ',')
+        let ds = css_split_top_level(ad, ',')
+        let es = css_split_top_level(ae, ',')
+        let ls = css_split_top_level(al, ',')
+        let is_l = css_split_top_level(ai, ',')
+        let rs = css_split_top_level(ar, ',')
+        let fs = css_split_top_level(af, ',')
+        let ps = css_split_top_level(ap, ',')
+        if !ns.is_empty() {
+            let items: Vec<S13SingleAnimation> = []
+            for i in 0..ns.len() {
+                items.push(S13SingleAnimation {
+                    dur: ds[i % ds.len()].trim()
+                    easing: es[i % es.len()].trim()
+                    delay: ls[i % ls.len()].trim()
+                    iters: is_l[i % is_l.len()].trim()
+                    dir: rs[i % rs.len()].trim()
+                    fill: fs[i % fs.len()].trim()
+                    play_state: ps[i % ps.len()].trim()
+                    name: ns[i].trim()
+                })
+            }
+            return s13_serialize_animation_list(items, true)
+        }
+        return "none"
+    }
     let cmap = css_collect_element_cascaded_map(dom, nid, pseudo_opt, rules)
     // Apply active CSS transitions, @keyframes animations, and Web Animations for standard properties!
     let (evw_a, evh_a) = css_effective_viewport(vm, dom, nid)
@@ -35992,15 +36252,21 @@ priv fn compute_element_css_prop_inner(
         sibling_count: sc_a
     }
     // 1. Active CSS transition on this standard property
-    if css_eval_active_transition(vm, nid, prop, .None, anim_ctx) is .Some((tr_v, _)) {
-        cmap.insert(prop.clone(), tr_v)
+    if !s13_is_not_animatable_prop(prop) {
+        if css_eval_active_transition(vm, nid, prop, .None, anim_ctx) is .Some((tr_v, _)) {
+            cmap.insert(prop.clone(), tr_v)
+        }
     }
     // 2. Active CSS @keyframes animations (multi-layer, real easing & interpolation!)
     let anim_done = match vm.heap.get_own_prop(vm.global_obj, "\0anim_done_${nid.raw}") {
         .Some(.Bool(true)) => true
         _ => false
     }
-    let css_anims = css_parse_all_css_animations(vm, nid, cmap, vars, dom, anim_done)
+    let css_anims = if s13_is_not_animatable_prop(prop) {
+        []
+    } else {
+        css_parse_all_css_animations(vm, nid, cmap, vars, dom, anim_done)
+    }
     for anim in css_anims {
         if !anim.active { continue }
         let .Some(stops) = keyframes.lookup(anim.name) else { continue }
@@ -36134,8 +36400,10 @@ priv fn compute_element_css_prop_inner(
         wa_init.clone()
     }
     let wa_vals = CssWaBaseVals { base_val: wa_base, init_val: wa_init, inh_val: wa_inh, ua_val: wa_ua }
-    if css_eval_wa_anims_for_prop(vm, nid, prop, .None, wa_vals, anim_ctx) is .Some(wa_v) {
-        cmap.insert(prop.clone(), wa_v)
+    if !s13_is_not_animatable_prop(prop) {
+        if css_eval_wa_anims_for_prop(vm, nid, prop, .None, wa_vals, anim_ctx) is .Some(wa_v) {
+            cmap.insert(prop.clone(), wa_v)
+        }
     }
     if prop == "overlay" {
         return "none"
@@ -36194,8 +36462,15 @@ priv fn compute_element_css_prop_inner(
                     if pseudo_opt.is_some() {
                         return compute_element_css_prop_inner(vm, dom, nid, .None, prop, rules, depth + 1)
                     }
-                    if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-                        return compute_element_css_prop_inner(vm, dom, p, .None, prop, rules, depth + 1)
+                    if dom.nodes[nid.index()].parent is .Some(p) {
+                        if dom.nodes[p.index()].kind is .Element(_) {
+                            return compute_element_css_prop_inner(vm, dom, p, .None, prop, rules, depth + 1)
+                        }
+                        if dom_is_shadow_root_in(vm, dom, p) {
+                            if dom_shadow_host_of(vm, dom, p) is .Some(host_nid) {
+                                return compute_element_css_prop(vm, dom, host_nid, .None, prop)
+                            }
+                        }
                     }
                 }
                 if prop == "min-width" || prop == "min-height" {
@@ -36244,7 +36519,11 @@ priv fn compute_element_css_prop_inner(
                     let fs = css_compute_font_size_px(vm, dom, nid, .None, rules, depth + 1)
                     return "${css_format_f64(fs * 0.67)}px"
                 }
-                return css_initial_value(dom, nid, prop)
+                let init_v = css_initial_value(dom, nid, prop)
+                if init_v == "currentcolor" && prop != "color" {
+                    return compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "color", rules, depth + 1)
+                }
+                return init_v
             }
         }
     }
@@ -36496,12 +36775,7 @@ priv fn compute_element_css_prop_inner(
     }
 
     // Color computed value resolution (pass un-quantized `subst` so relative colors keep origin space!)
-    if prop == "color" || prop == "background-color" || prop == "border-color"
-        || prop == "border-top-color" || prop == "border-right-color"
-        || prop == "border-bottom-color" || prop == "border-left-color"
-        || prop == "outline-color" || prop == "text-decoration-color"
-        || prop == "caret-color" || prop == "column-rule-color"
-    {
+    if css_is_color_prop(prop) {
         let cur_color = if prop == "color" {
             if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
                 compute_element_css_prop_inner(vm, dom, p, .None, "color", rules, depth + 1)
@@ -37039,7 +37313,7 @@ priv fn compute_element_css_prop_inner(
         let lh_ctx = CssMathCtx { pct_base: .Some(fs_px), ..ctx.clone() }
         if css_eval_math_sum(canon, lh_ctx, 0) is .Some(mv) {
             if mv.unit == .Px { return "${css_format_f64(css_clamp_min(mv.val, 0.0))}px" }
-            if mv.unit == .Number { return css_format_f64(css_clamp_min(mv.val, 0.0)) }
+            if mv.unit == .Number { return "${css_format_f64(css_clamp_min(mv.val * fs_px, 0.0))}px" }
         }
     }
     if prop == "background-position" {
@@ -37620,13 +37894,41 @@ priv fn compute_element_css_prop_inner(
         }
     }
     if prop == "transition-delay" || prop == "transition-duration" || prop == "animation-delay" || prop == "animation-duration" {
-        if css_eval_math_sum(canon, ctx, 0) is .Some(mv) && mv.unit == .Sec {
-            let non_neg = prop == "transition-duration" || prop == "animation-duration"
-            let v = if std.f64.is_nan(mv.val) { 0.0 }
-                else if std.f64.is_infinite(mv.val) {
-                    if mv.val > 0.0 { 33554432.0 } else if non_neg { 0.0 } else { -33554432.0 }
-                } else if non_neg && mv.val < 0.0 { 0.0 } else { mv.val }
-            return "${css_format_f64(v)}s"
+        let non_neg = prop == "transition-duration" || prop == "animation-duration"
+        let allow_auto_to_zero = if prop == "animation-duration" {
+            let tl_raw = (cmap.lookup("animation-timeline") ?? "auto").trim()
+            std.text.ascii_lower_str(tl_raw) == "auto"
+        } else {
+            false
+        }
+        let parts = css_split_top_level(canon, ',')
+        if !parts.is_empty() {
+            let out: Vec<str> = []
+            for p in parts {
+                out.push(s13_compute_single_time(p, non_neg, allow_auto_to_zero, ctx))
+            }
+            return std.text.join(out, ", ")
+        }
+    }
+    if prop == "animation-range-start" || prop == "animation-range-end" {
+        let is_end = prop == "animation-range-end"
+        let parts = css_split_top_level(canon, ',')
+        if !parts.is_empty() {
+            let out: Vec<str> = []
+            for p in parts {
+                out.push(s13_compute_single_range_bound(p, is_end, ctx))
+            }
+            return std.text.join(out, ", ")
+        }
+    }
+    if prop == "animation-timing-function" || prop == "transition-timing-function" {
+        let parts = css_split_top_level(canon, ',')
+        if !parts.is_empty() {
+            let out: Vec<str> = []
+            for p in parts {
+                out.push(s13_compute_single_easing(p, ctx))
+            }
+            return std.text.join(out, ", ")
         }
     }
     if prop == "background-position-x" || prop == "background-position-y" || prop == "background-size" {
@@ -37746,8 +38048,21 @@ priv fn compute_element_css_prop(
 ) -> str {
     let prop = dom_style_alias_key(css_prop_name(prop_raw))
     let tree_root = dom_get_root_node(vm, dom, nid, false)
+    let is_shadow = dom_is_shadow_root_in(vm, dom, tree_root)
+    let has_shadow_assoc = is_shadow
+        || dom_shadow_root_of_host(vm, dom, nid).is_some()
+        || (nid.index() < dom.nodes.len() && dom.nodes[nid.index()].parent is .Some(par_n) && dom_shadow_root_of_host(vm, dom, par_n).is_some())
+    if !has_shadow_assoc
+        && vm.css_rules_cache_valid
+        && vm.css_rules_cache_epoch == vm.dom_mutation_epoch
+        && vm.css_rules_cache_root == tree_root.raw
+        && vm.css_rules_cache_vw == vm.viewport_width
+        && vm.css_rules_cache_vh == vm.viewport_height
+    {
+        return compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, prop, vm.css_rules_cache, 0)
+    }
     let rules = collect_document_css_rules_for_root(vm, dom, tree_root)
-    if dom_is_shadow_root_in(vm, dom, tree_root) {
+    if is_shadow {
         if dom.get_element_attr(nid, "part") is .Some(part_attr) && !part_attr.trim().is_empty() {
             let cur_parts = css_split_ws_top_level(part_attr)
             let cur_root = tree_root
@@ -37893,7 +38208,9 @@ priv fn call_css_webapi_native(
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "parameter 1 is not of type 'Element'"))
         }
         if has_dom {
+            s13_ensure_rules_cache(mut vm, dom, dom_get_root_node(vm, dom, nid, true))
             css_sync_transitions_for_el(mut vm, dom, nid)
+            s13_sync_css_animations_lifecycle(mut vm, dom)
         }
         let cs_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.global_obj, "\0cs_proto") {
             .Some(.Object(p)) => .Some(p)
@@ -39007,6 +39324,8 @@ priv fn css_snapshot_prop_for_transition(mut vm: Vm, dom: html.Arena, nid: html.
     let prop = dom_style_alias_key(css_prop_name(prop_raw))
     if prop.is_empty() { return }
     let root = dom_get_root_node(vm, dom, nid, true)
+    s13_ensure_rules_cache(mut vm, dom, root)
+    s13_sync_css_animations_lifecycle(mut vm, dom)
     let rules = collect_document_css_rules_for_root(vm, dom, root)
     let cmap = css_collect_element_cascaded_map(dom, nid, .None, rules)
     let has_tr = cmap.lookup("transition").is_some() || cmap.lookup("transition-property").is_some()
@@ -39014,7 +39333,10 @@ priv fn css_snapshot_prop_for_transition(mut vm: Vm, dom: html.Arena, nid: html.
         css_sync_transitions_for_el(mut vm, dom, nid)
         return
     }
-    let val = compute_element_css_prop_inner(vm, dom, nid, .None, prop, rules, 0)
+    // Only snapshot extra cascaded properties when the document or element uses transitions,
+    // and never re-evaluate random() values during speculative snapshotting.
+    let raw_p_check = cmap.lookup(prop) ?? ""
+    if raw_p_check.contains("random(") { return }
     let snap_oid = match vm.heap.get_own_prop(vm.global_obj, "\0tr_snap_${nid.raw}") {
         .Some(.Object(o)) => o
         _ => {
@@ -39023,10 +39345,28 @@ priv fn css_snapshot_prop_for_transition(mut vm: Vm, dom: html.Arena, nid: html.
             o
         }
     }
+    let val = compute_element_css_prop_inner(vm, dom, nid, .None, prop, rules, 0)
     let entry = vm.heap.alloc_object_with_proto(.None)
     vm.heap.set_prop(entry, "v", .Str(vm.heap.alloc_str(val)))
     vm.heap.set_prop(entry, "t", .Bool(false))
     vm.heap.set_prop(snap_oid, prop, .Object(entry))
+    let has_any_tr_hint = vm.css_rules_cache_fp.contains("transition")
+        || (dom.get_element_attr(nid, "style") ?? "").contains("transition")
+        || prop.starts_with("transition")
+    if !has_any_tr_hint { return }
+    // Also snapshot all cascaded properties on the element (expanding shorthands) so flushing style
+    // via any property (e.g. `getComputedStyle(el).transitionProperty`) captures before-change values!
+    for ck in cmap.keys_view() {
+        if ck.starts_with("transition") || ck.starts_with("animation") || ck == "overlay" || ck == "all" { continue }
+        for sp in s13_expand_shorthand_for_transition(ck) {
+            if sp == prop { continue }
+            let sv = compute_element_css_prop_inner(vm, dom, nid, .None, sp, rules, 0)
+            let se = vm.heap.alloc_object_with_proto(.None)
+            vm.heap.set_prop(se, "v", .Str(vm.heap.alloc_str(sv)))
+            vm.heap.set_prop(se, "t", .Bool(false))
+            vm.heap.set_prop(snap_oid, sp, .Object(se))
+        }
+    }
 }
 
 priv fn iframe_maybe_schedule_resize(mut vm: Vm, dom: html.Arena, changed_nid: html.NodeId) {
@@ -39068,6 +39408,7 @@ priv fn css_sync_transitions_for_el(mut vm: Vm, dom: html.Arena, nid: html.NodeI
     if nid.index() >= dom.nodes.len() || !dom.is_connected(nid) { return }
     if !(dom.nodes[nid.index()].kind is .Element(_)) { return }
     let root = dom_get_root_node(vm, dom, nid, true)
+    s13_ensure_rules_cache(mut vm, dom, root)
     let rules = collect_document_css_rules_for_root(vm, dom, root)
     let reg_props = css_collect_registered_props(vm, dom)
     let keyframes = css_collect_keyframes_for_root(dom, root)
@@ -39093,7 +39434,35 @@ priv fn css_sync_transitions_for_el_cached(
     let cmap = css_collect_element_cascaded_map(dom, nid, .None, rules)
     let has_tr = cmap.lookup("transition").is_some() || cmap.lookup("transition-property").is_some()
     let has_snap = vm.heap.get_own_prop(vm.global_obj, "\0tr_snap_${nid.raw}").is_some()
-    if !has_tr && !has_snap { return }
+    let has_active = vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}").is_some()
+    if !has_tr && !has_snap && !has_active { return }
+    // If element or any ancestor is display: none, cancel all active transitions UNLESS display itself is transitioning (allow-discrete)!
+    let disp_v = compute_element_css_prop_inner(vm, dom, nid, .None, "display", rules, 0)
+    let after_res = css_resolve_custom_props_full(vm, dom, nid, .None, rules, reg_props, keyframes, false)
+    let tr_specs = css_parse_all_transitions(cmap, after_res.values, dom, nid)
+    let in_disp_none = disp_v == "none" || s13_is_in_display_none_subtree(vm, dom, nid, rules)
+    if in_disp_none {
+        let can_transition_display = disp_v == "none" && for ts in tr_specs {
+            if ts.allow_discrete && (ts.prop == "display" || ts.prop == "all") { break true }
+        } else { false }
+        let had_display_tr = if vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}") is .Some(.Object(tm)) {
+            if vm.heap.get_own_prop(tm, "display") is .Some(.Object(dr)) {
+                vm.heap.get_own_prop(dr, "done") != .Some(.Bool(true))
+            } else { false }
+        } else { false }
+        if !can_transition_display && !had_display_tr {
+            if vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}") is .Some(.Object(tr_map)) {
+                for ak in vm.heap.object_keys(tr_map) {
+                    if vm.heap.get_own_prop(vm.global_obj, "\0css_tr_anim_${nid.raw}_$ak") is .Some(.Object(ta)) {
+                        s13_cancel_anim_obj(mut vm, ta, nid, true)
+                    } else if vm.heap.get_own_prop(tr_map, ak) is .Some(.Object(cur_tr)) {
+                        vm.heap.set_prop(cur_tr, "done", .Bool(true))
+                    }
+                }
+            }
+            return
+        }
+    }
     let fs_tr = css_compute_font_size_px(vm, dom, nid, .None, rules, 0)
     let (vw_tr, vh_tr) = css_effective_viewport(vm, dom, nid)
     let (si_tr, sc_tr) = css_element_sibling_pos(dom, nid)
@@ -39106,16 +39475,13 @@ priv fn css_sync_transitions_for_el_cached(
         sibling_count: sc_tr
         doc_seed: root.raw
     }
-    // Resolve non-transitioned ("after-change") custom properties and taint, AND live-transitioned (for dependent vars like --s: var(--src))
-    let after_res = css_resolve_custom_props_full(vm, dom, nid, .None, rules, reg_props, keyframes, false)
     let live_res = css_resolve_custom_props_full(vm, dom, nid, .None, rules, reg_props, keyframes, true)
-    let tr_specs = css_parse_all_transitions(cmap, after_res.values, dom, nid)
     let snap_oid = match vm.heap.get_own_prop(vm.global_obj, "\0tr_snap_${nid.raw}") {
         .Some(.Object(o)) => o
         _ => {
             let o = vm.heap.alloc_object_with_proto(.None)
             vm.heap.set_prop(vm.global_obj, "\0tr_snap_${nid.raw}", .Object(o))
-            // Seed before-change style from @starting-style if present!
+            // Seed before-change style from @starting-style if present AND not display:none!
             let start_rules = css_collect_starting_style_rules(dom, root)
             if !start_rules.is_empty() {
                 let merged_rules = rules.clone()
@@ -39128,18 +39494,29 @@ priv fn css_sync_transitions_for_el_cached(
                         container_cond: .None
                     })
                 }
-                let start_res = css_resolve_custom_props_full(vm, dom, nid, .None, merged_rules, reg_props, keyframes, false)
-                for ts in tr_specs {
-                    let tp = ts.prop
-                    if tp.starts_with("--") {
-                        let sv = start_res.values.lookup(tp) ?? (match reg_props.lookup(tp) { .Some(rp) => rp.initial_value ?? "", .None => "" })
-                        let st = start_res.attr_tainted.lookup(tp) == .Some(true) || css_is_attr_tainted(sv, start_res.values, 0)
-                        let s_sub = css_subst_vars(sv, start_res.values, 0, [tp.clone()]) ?? sv
-                        let s_a = css_subst_attr_with_vars(s_sub, dom, nid, tr_ctx, 0, tp, start_res.values) ?? s_sub
-                        let entry = vm.heap.alloc_object_with_proto(.None)
-                        vm.heap.set_prop(entry, "v", .Str(vm.heap.alloc_str(s_a)))
-                        vm.heap.set_prop(entry, "t", .Bool(st))
-                        vm.heap.set_prop(o, tp, .Object(entry))
+                let start_disp = compute_element_css_prop_inner(vm, dom, nid, .None, "display", merged_rules, 0)
+                if start_disp != "none" {
+                    let start_res = css_resolve_custom_props_full(vm, dom, nid, .None, merged_rules, reg_props, keyframes, false)
+                    for ts in tr_specs {
+                        let tp = ts.prop
+                        if tp.starts_with("--") {
+                            let sv = start_res.values.lookup(tp) ?? (match reg_props.lookup(tp) { .Some(rp) => rp.initial_value ?? "", .None => "" })
+                            let st = start_res.attr_tainted.lookup(tp) == .Some(true) || css_is_attr_tainted(sv, start_res.values, 0)
+                            let s_sub = css_subst_vars(sv, start_res.values, 0, [tp.clone()]) ?? sv
+                            let s_a = css_subst_attr_with_vars(s_sub, dom, nid, tr_ctx, 0, tp, start_res.values) ?? s_sub
+                            let entry = vm.heap.alloc_object_with_proto(.None)
+                            vm.heap.set_prop(entry, "v", .Str(vm.heap.alloc_str(s_a)))
+                            vm.heap.set_prop(entry, "t", .Bool(st))
+                            vm.heap.set_prop(o, tp, .Object(entry))
+                        } else if tp != "all" {
+                            for sp in s13_expand_shorthand_for_transition(tp) {
+                                let sv = compute_element_css_prop_inner(vm, dom, nid, .None, sp, merged_rules, 0)
+                                let entry = vm.heap.alloc_object_with_proto(.None)
+                                vm.heap.set_prop(entry, "v", .Str(vm.heap.alloc_str(sv)))
+                                vm.heap.set_prop(entry, "t", .Bool(false))
+                                vm.heap.set_prop(o, sp, .Object(entry))
+                            }
+                        }
                     }
                 }
             }
@@ -39160,41 +39537,39 @@ priv fn css_sync_transitions_for_el_cached(
         if ts.prop == "all" {
             // `all` applies to all standard properties (NOT custom properties --*, NOT transition*/animation*, NOT overlay)
             let seen_all: Set<str> = Set.new()
-            for sp in cmap.keys_view() {
-                if !sp.starts_with("--") && !sp.starts_with("transition") && !sp.starts_with("animation") && sp != "overlay" && sp != "all" {
-                    if seen_all.insert(sp.clone()) {
-                        check_props.push((sp.clone(), ts.clone()))
-                        let _ = active_spec_props.insert(sp.clone())
+            for sp_raw in cmap.keys_view() {
+                if !sp_raw.starts_with("--") && !sp_raw.starts_with("transition") && !sp_raw.starts_with("animation") && sp_raw != "overlay" && sp_raw != "all" {
+                    for sp in s13_expand_shorthand_for_transition(sp_raw) {
+                        if seen_all.insert(sp.clone()) {
+                            check_props.push((sp.clone(), ts.clone()))
+                            let _ = active_spec_props.insert(sp.clone())
+                        }
                     }
                 }
             }
-            for sp in vm.heap.object_keys(snap_oid) {
-                if !sp.starts_with("--") && !sp.starts_with("transition") && sp != "overlay" && sp != "all" {
-                    if seen_all.insert(sp.clone()) {
-                        check_props.push((sp.clone(), ts.clone()))
-                        let _ = active_spec_props.insert(sp.clone())
+            for sp_raw in vm.heap.object_keys(snap_oid) {
+                if !sp_raw.starts_with("--") && !sp_raw.starts_with("transition") && !sp_raw.starts_with("animation") && sp_raw != "overlay" && sp_raw != "all" {
+                    for sp in s13_expand_shorthand_for_transition(sp_raw) {
+                        if seen_all.insert(sp.clone()) {
+                            check_props.push((sp.clone(), ts.clone()))
+                            let _ = active_spec_props.insert(sp.clone())
+                        }
                     }
                 }
             }
-        } else if ts.prop == "margin" || ts.prop == "padding" || ts.prop == "inset" {
-            let subs: Vec<str> = if ts.prop == "inset" {
-                ["top", "right", "bottom", "left"]
-            } else {
-                ["${ts.prop}-top", "${ts.prop}-right", "${ts.prop}-bottom", "${ts.prop}-left"]
-            }
-            for sp in subs {
+        } else {
+            for sp in s13_expand_shorthand_for_transition(ts.prop) {
                 check_props.push((sp.clone(), ts.clone()))
                 let _ = active_spec_props.insert(sp.clone())
             }
-        } else {
-            check_props.push((ts.prop.clone(), ts.clone()))
-            let _ = active_spec_props.insert(ts.prop.clone())
         }
     }
     // Cancel active transitions whose property is no longer in transition-property (e.g. `transition: none`)
     for ak in vm.heap.object_keys(tr_active) {
         if !active_spec_props.contains(ak) {
-            if vm.heap.get_own_prop(tr_active, ak) is .Some(.Object(cur_tr)) {
+            if vm.heap.get_own_prop(vm.global_obj, "\0css_tr_anim_${nid.raw}_$ak") is .Some(.Object(ta)) {
+                s13_cancel_anim_obj(mut vm, ta, nid, true)
+            } else if vm.heap.get_own_prop(tr_active, ak) is .Some(.Object(cur_tr)) {
                 vm.heap.set_prop(cur_tr, "done", .Bool(true))
             }
         }
@@ -39263,11 +39638,13 @@ priv fn css_sync_transitions_for_el_cached(
             let old_v = (vm.heap.get_own_prop(prev, "v") ?? .Undefined).to_display(vm.heap)
             let old_t = vm.heap.get_own_prop(prev, "t") == .Some(.Bool(true))
             if new_v != old_v || new_t != old_t {
-                // Check if transitioning property is interpolable or allow-discrete
+                // Check if transitioning property is interpolable or allow-discrete, and combined duration > 0
                 let syn_opt: Option<str> = if prop.starts_with("--") {
                     match reg_props.lookup(prop) { .Some(rp) => .Some(rp.syntax.clone()), .None => .None }
                 } else { .None }
-                let can_tr = ts.allow_discrete || css_interpolate_values(prop, syn_opt, old_v, new_v, 0.5, tr_ctx, false).is_some()
+                let combined_dur = ts.dur_ms + ts.delay_ms
+                let can_tr = combined_dur > 0.0
+                    && (ts.allow_discrete || css_interpolate_values(prop, syn_opt, old_v, new_v, 0.5, tr_ctx, false).is_some())
                 if can_tr {
                     // Preserve taint from currently displayed transition if retargeting mid-transition!
                     let from_v = old_v.clone()
@@ -39278,9 +39655,11 @@ priv fn css_sync_transitions_for_el_cached(
                                 from_v = cur_tr_val.0
                                 from_t = cur_tr_val.1 || old_t
                             }
+                            if vm.heap.get_own_prop(vm.global_obj, "\0css_tr_anim_${nid.raw}_$prop") is .Some(.Object(prev_ta)) {
+                                s13_cancel_anim_obj(mut vm, prev_ta, nid, true)
+                            }
                         }
                     }
-                    // Also check if `old_v` came from an active transition on a referenced var (e.g. --s: var(--src))
                     let rec = vm.heap.alloc_object_with_proto(.None)
                     vm.heap.set_prop(rec, "from", .Str(vm.heap.alloc_str(from_v)))
                     vm.heap.set_prop(rec, "to", .Str(vm.heap.alloc_str(new_v)))
@@ -39292,29 +39671,22 @@ priv fn css_sync_transitions_for_el_cached(
                     vm.heap.set_prop(rec, "easing", .Str(vm.heap.alloc_str(ts.easing)))
                     vm.heap.set_prop(rec, "discrete", .Bool(ts.allow_discrete))
                     vm.heap.set_prop(rec, "done", .Bool(false))
+                    vm.heap.set_prop(rec, "\0tr_gen", .Number(s13_next_tr_gen(mut vm)))
                     vm.heap.set_prop(tr_active, prop, .Object(rec))
-                    // Schedule transitionend timer for finite short transitions (e.g. 1s)
-                    if ts.dur_ms > 0.0 && ts.dur_ms <= 5000.0 && ts.delay_ms >= 0.0 {
-                        let holder = vm.heap.alloc_object_with_proto(.None)
-                        vm.heap.set_prop(holder, "\0nid", .Number(nid.raw.to_f64()))
-                        vm.heap.set_prop(holder, "\0prop", .Str(vm.heap.alloc_str(prop)))
-                        vm.heap.set_prop(holder, "\0dur", .Number(ts.dur_ms / 1000.0))
-                        let cb_fid = vm.heap.alloc_native_fn_meta(NAT_TRANS_END_TIMER, "", 0, false)
-                        vm.heap.functions[cb_fid.raw.to_u64()].bound_data = .Some(.Object(holder))
-                        let tid = vm.next_timer_id
-                        vm.next_timer_id += 1
-                        let ord = vm.timer_seq
-                        vm.timer_seq += 1
-                        let fire_at = vm.now_ms + (ts.dur_ms + ts.delay_ms).to_u64()
-                        vm.timers.push(TimerTask {
-                            id: tid
-                            callback: .Function(cb_fid)
-                            delay_ms: (ts.dur_ms + ts.delay_ms).to_u64()
-                            fire_at_ms: fire_at
-                            interval_ms: .None
-                            cancelled: false
-                            order: ord
-                        })
+                    let ta = s12_make_css_transition_anim(mut vm, nid, prop, rec)
+                    s13_schedule_anim_lifecycle(mut vm, ta, 0)
+                    if ts.delay_ms > 0.0 && ts.delay_ms <= 5000.0 {
+                        s13_schedule_anim_lifecycle(mut vm, ta, ts.delay_ms.to_u64())
+                    }
+                    if combined_dur > 0.0 && combined_dur <= 5000.0 {
+                        s13_schedule_anim_lifecycle(mut vm, ta, combined_dur.to_u64())
+                    }
+                } else {
+                    // Non-interpolable change or zero combined duration cancels any running transition
+                    if vm.heap.get_own_prop(vm.global_obj, "\0css_tr_anim_${nid.raw}_$prop") is .Some(.Object(prev_ta)) {
+                        s13_cancel_anim_obj(mut vm, prev_ta, nid, true)
+                    } else if vm.heap.get_own_prop(tr_active, prop) is .Some(.Object(cur_tr)) {
+                        vm.heap.set_prop(cur_tr, "done", .Bool(true))
                     }
                 }
             }
@@ -39354,6 +39726,7 @@ priv fn css_sync_transitions_all(mut vm: Vm, dom: html.Arena) {
         false
     }
     if !any_tr { return }
+    s13_ensure_rules_cache(mut vm, dom, html.ROOT_NODE)
     let rules = collect_document_css_rules_for_root(vm, dom, html.ROOT_NODE)
     let reg_props = css_collect_registered_props(vm, dom)
     let keyframes = css_collect_keyframes_for_root(dom, html.ROOT_NODE)
@@ -39401,17 +39774,20 @@ priv fn wa_make_animation_obj(
     let eff_oid = vm.heap.alloc_object_with_proto(kfe_proto)
     vm.heap.set_prop(eff_oid, "target", .DomNode(nid))
     s12_kfe_init_props(mut vm, eff_oid, dur_ms, delay_ms, easing, fill, kfs_aid, .Some(aoid))
+    let is_css_or_tr = kind == "css" || kind == "transition"
+    let start_pending = is_css_or_tr && play_state != "idle"
+    let ct_norm = if cur_time == 0.0 { 0.0 } else { cur_time }
     vm.heap.set_prop(aoid, "\0anim_effect", .Object(eff_oid))
-    vm.heap.set_prop(aoid, "\0anim_pending", .Bool(false))
+    vm.heap.set_prop(aoid, "\0anim_pending", .Bool(start_pending))
+    vm.heap.set_prop(aoid, "\0anim_phase", .Str(vm.heap.alloc_str("idle")))
+    vm.heap.set_prop(aoid, "\0anim_wall_start", .Number(vm.now_ms.to_f64()))
+    vm.heap.set_prop(aoid, "\0anim_base_ct", .Number(ct_norm))
     if vm.heap.get_own_prop(vm.global_obj, "\0doc_timeline") is .Some(tl) {
-        vm.heap.set_prop(aoid, "timeline", tl)
+        vm.heap.set_prop(aoid, "\0anim_timeline", tl)
     }
     vm.heap.set_prop(aoid, "id", .Str(vm.heap.alloc_str("")))
     vm.heap.set_prop(aoid, "playbackRate", .Number(1.0))
-    vm.heap.set_prop(aoid, "startTime", .Number(0.0))
-    if vm.heap.get_own_prop(vm.global_obj, "\0doc_timeline") is .Some(tl_v) {
-        vm.heap.set_prop(aoid, "timeline", tl_v)
-    }
+    vm.heap.set_prop(aoid, "startTime", if start_pending { .Null } else { .Number(0.0) })
     vm.heap.set_prop(aoid, "replaceState", .Str(vm.heap.alloc_str("active")))
     if !anim_name.is_empty() {
         vm.heap.set_prop(aoid, "animationName", .Str(vm.heap.alloc_str(anim_name)))
@@ -39424,12 +39800,14 @@ priv fn wa_make_animation_obj(
     vm.heap.set_prop(aoid, "\0anim_easing", .Str(vm.heap.alloc_str(easing)))
     vm.heap.set_prop(aoid, "\0anim_fill", .Str(vm.heap.alloc_str(fill)))
     vm.heap.set_prop(aoid, "\0anim_playstate", .Str(vm.heap.alloc_str(play_state)))
-    vm.heap.set_prop(aoid, "\0anim_curtime", .Number(cur_time))
+    vm.heap.set_prop(aoid, "\0anim_curtime", .Number(ct_norm))
     if kfs_aid is .Some(ka) {
         vm.heap.set_prop(aoid, "\0anim_kfs", .Array(ka))
     }
     let ready_p = vm.heap.alloc_promise()
-    resolve_promise(mut vm, ready_p, .Object(aoid))
+    if !start_pending {
+        resolve_promise(mut vm, ready_p, .Object(aoid))
+    }
     vm.heap.set_prop(aoid, "\0anim_ready", .Promise(ready_p))
     let fin_p = vm.heap.alloc_promise()
     if play_state == "finished" {
@@ -39449,15 +39827,36 @@ priv fn wa_collect_el_animations_cached(
 ) -> Vec<Value> {
     let out: Vec<Value> = []
     if nid.index() >= dom.nodes.len() || !(dom.nodes[nid.index()].kind is .Element(_)) { return out }
-    // 1. Active CSS Transitions (CSSTransition)
+    if s13_is_in_display_none_subtree(vm, dom, nid, rules) { return out }
+    // 1. Active CSS Transitions (CSSTransition), sorted by (generation, transitionProperty)
     if vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}") is .Some(.Object(tr_map)) {
+        let tr_items: Vec<(f64, str, ObjId)> = []
         for tprop in vm.heap.object_keys(tr_map) {
             if vm.heap.get_own_prop(tr_map, tprop) is .Some(.Object(rec)) {
                 if vm.heap.get_own_prop(rec, "done") != .Some(.Bool(true)) {
                     let ta = s12_make_css_transition_anim(mut vm, nid, tprop, rec)
-                    out.push(.Object(ta))
+                    let tps = (vm.heap.get_own_prop(ta, "\0anim_playstate") ?? .Str(vm.heap.alloc_str("running"))).to_display(vm.heap)
+                    if tps == "idle" || tps == "finished" { continue }
+                    let gen = (vm.heap.get_own_prop(rec, "\0tr_gen") ?? .Number(0.0)).to_number(vm.heap)
+                    tr_items.push((gen, tprop.clone(), ta))
                 }
             }
+        }
+        // Sort by (gen asc, prop asc) via index vector
+        let tr_order: Vec<u64> = []
+        for i in 0..tr_items.len() { tr_order.push(i) }
+        for i in 0..tr_order.len() {
+            for j in (i + 1)..tr_order.len() {
+                let ii = tr_order[i]
+                let jj = tr_order[j]
+                if tr_items[jj].0 < tr_items[ii].0 || (tr_items[jj].0 == tr_items[ii].0 && tr_items[jj].1 < tr_items[ii].1) {
+                    tr_order[i] = jj
+                    tr_order[j] = ii
+                }
+            }
+        }
+        for oi in tr_order {
+            out.push(.Object(tr_items[oi].2))
         }
     }
     // 2. Active CSS Animations (CSSAnimation)
@@ -39468,24 +39867,42 @@ priv fn wa_collect_el_animations_cached(
         let anim_done = vm.heap.get_own_prop(vm.global_obj, "\0anim_done_${nid.raw}") == .Some(.Bool(true))
         let css_anims = css_parse_all_css_animations(vm, nid, cmap, vars, dom, anim_done)
         for ca in css_anims {
-            if keyframes.lookup(ca.name).is_none() { continue }
+            let .Some(stops) = keyframes.lookup(ca.name) else { continue }
+            if vm.heap.get_own_prop(vm.global_obj, "\0css_anim_cancelled_${nid.raw}_${ca.idx}") == .Some(.Bool(true)) {
+                continue
+            }
             let cache_k = "\0css_anim_obj_${nid.raw}_${ca.idx}"
             let aoid = match vm.heap.get_own_prop(vm.global_obj, cache_k) {
                 .Some(.Object(o)) => o
                 _ => {
                     let ps = if ca.is_finished { "finished" } else { ca.play_state.clone() }
-                    let ct = -ca.delay_ms
-                    let o = wa_make_animation_obj(mut vm, "css", nid, ca.idx, ca.dur_ms, ca.delay_ms, ca.easing, ca.fill, ps, ct, .None, ca.name)
+                    let kfs_aid = s13_build_css_anim_keyframes_array(mut vm, stops, ca.easing, ca.composite)
+                    let o = wa_make_animation_obj(mut vm, "css", nid, ca.idx, ca.dur_ms, ca.delay_ms, ca.easing, ca.fill, ps, 0.0, .Some(kfs_aid), ca.name)
                     if vm.heap.get_own_prop(o, "\0anim_effect") is .Some(.Object(eff_o)) {
                         vm.heap.set_prop(eff_o, "\0kfe_iters", .Number(ca.iterations))
                         vm.heap.set_prop(eff_o, "\0kfe_dir", .Str(vm.heap.alloc_str(ca.direction)))
                         vm.heap.set_prop(eff_o, "\0kfe_easing", .Str(vm.heap.alloc_str("linear")))
                     }
                     vm.heap.set_prop(vm.global_obj, cache_k, .Object(o))
+                    s13_register_active_anim(mut vm, o)
+                    s13_schedule_anim_lifecycle(mut vm, o, 0)
+                    let active_dur = if ca.dur_ms == 0.0 || ca.iterations == 0.0 { 0.0 } else { ca.dur_ms * ca.iterations }
+                    if ca.delay_ms > 0.0 && ca.delay_ms <= 5000.0 {
+                        s13_schedule_anim_lifecycle(mut vm, o, ca.delay_ms.to_u64())
+                    }
+                    if std.f64.is_finite(active_dur) {
+                        let total_ms = ca.delay_ms + active_dur
+                        if total_ms > 0.0 && total_ms <= 5000.0 {
+                            s13_schedule_anim_lifecycle(mut vm, o, total_ms.to_u64())
+                        }
+                    }
                     o
                 }
             }
-            out.push(.Object(aoid))
+            let cur_ps = (vm.heap.get_own_prop(aoid, "\0anim_playstate") ?? .Str(vm.heap.alloc_str("running"))).to_display(vm.heap)
+            if cur_ps != "idle" {
+                out.push(.Object(aoid))
+            }
         }
     }
     // 3. Web Animations (el.animate())
@@ -39504,8 +39921,10 @@ priv fn wa_collect_el_animations_cached(
 
 priv fn wa_collect_el_animations(mut vm: Vm, dom: html.Arena, nid: html.NodeId) -> Vec<Value> {
     if nid.index() >= dom.nodes.len() || !(dom.nodes[nid.index()].kind is .Element(_)) { return [] }
-    css_sync_transitions_for_el(mut vm, dom, nid)
     let root = dom_get_root_node(vm, dom, nid, true)
+    s13_ensure_rules_cache(mut vm, dom, root)
+    css_sync_transitions_for_el(mut vm, dom, nid)
+    s13_sync_css_animations_lifecycle(mut vm, dom)
     let rules = collect_document_css_rules_for_root(vm, dom, root)
     let reg_props = css_collect_registered_props(vm, dom)
     let keyframes = css_collect_keyframes_for_root(dom, root)
@@ -39608,8 +40027,13 @@ priv fn ce_upgrade_subtree(
         stack.truncate(last)
         if cur.index() >= dom.nodes.len() { continue }
         ce_upgrade_node(mut vm, mut dom, cur, fire_connected)?
-        if fire_connected && cur.index() < dom.nodes.len() && dom.tag_of(cur) == .Some("iframe") && dom_is_shadow_connected(vm, dom, cur) {
-            s12_schedule_iframe_load(mut vm, mut dom, cur, false)
+        if fire_connected && cur.index() < dom.nodes.len() && dom_is_shadow_connected(vm, dom, cur) {
+            let ctag = std.text.ascii_lower_str(dom.tag_of(cur) ?? "")
+            if ctag == "iframe" {
+                s12_schedule_iframe_load(mut vm, mut dom, cur, false)
+            } else if ctag == "link" || ctag == "style" {
+                s13_load_and_schedule_link_or_style(mut vm, dom, cur, false)
+            }
         }
         if cur.index() < dom.nodes.len() {
             // Traverse shadow root if present
@@ -41126,12 +41550,28 @@ priv fn call_s6_webapi_native(
     if native_id == NAT_DOC_STYLE_SHEETS_GET {
         let sheets: Vec<Value> = []
         if has_dom {
+            let root_nid = match receiver {
+                .Object(doid) => is_js_document_obj(vm, doid) ?? html.ROOT_NODE
+                _ => html.ROOT_NODE
+            }
             let rs_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.global_obj, "\0css_rule_style_proto") {
                 .Some(.Object(p)) => .Some(p)
                 _ => .None
             }
-            let style_nids = dom_collect_style_elements(dom)
+            let style_nids = dom_collect_style_elements_from(dom, root_nid)
             for snid in style_nids {
+                if dom.get_element_attr(snid, "data-js-adopted").is_some() { continue }
+                if s13_is_stylesheet_link(dom, snid) {
+                    if dom.get_element_attr(snid, "disabled").is_some() { continue }
+                    let href = (dom.get_element_attr(snid, "href") ?? "").trim()
+                    if !href.is_empty() && vm.heap.get_own_prop(vm.global_obj, "\0link_css_${snid.raw}").is_none() {
+                        if s13_decode_data_css_url(href) is .Some(dcss) {
+                            vm.heap.set_prop(vm.global_obj, "\0link_css_${snid.raw}", .Str(vm.heap.alloc_str(dcss)))
+                        } else if (try Fetch.fetch(href, "GET", "")).ok() is .Some(rep) {
+                            vm.heap.set_prop(vm.global_obj, "\0link_css_${snid.raw}", .Str(vm.heap.alloc_str(rep.body)))
+                        }
+                    }
+                }
                 let sheet_obj = css_make_style_element_sheet(mut vm, dom, snid, rs_proto)
                 sheets.push(.Object(sheet_obj))
             }
@@ -41191,6 +41631,14 @@ priv fn call_s6_webapi_native(
                     return .Some(.Undefined)
                 }
                 if is_pt && (!css_is_position_try_prop(k_raw) || prio == "important" || v_raw.contains("!important")) {
+                    return .Some(.Undefined)
+                }
+                if vm.heap.get_own_prop(st_oid, "\0is_page_rule") == .Some(.Bool(true)) && s13_is_page_disallowed_prop(k_raw) {
+                    return .Some(.Undefined)
+                }
+                if vm.heap.get_own_prop(st_oid, "\0is_keyframe_rule") == .Some(.Bool(true))
+                    && (s13_is_disallowed_keyframe_prop(k_raw) || prio == "important" || v_raw.contains("!important"))
+                {
                     return .Some(.Undefined)
                 }
                 let stored_v = if prio == "important" && !v_raw.is_empty() { "$v_raw !important" } else { v_raw.clone() }
@@ -41415,10 +41863,20 @@ priv fn call_s6_webapi_native(
         let .Some(snid) = js_value_to_dom_node(vm, receiver) else { return .Some(.Null) }
         if snid.index() >= dom.nodes.len() { return .Some(.Null) }
         let is_style = match dom.nodes[snid.index()].kind {
-            .Element(el) => el.tag == "style"
+            .Element(el) => std.text.ascii_lower_str(el.tag) == "style"
             _ => false
         }
-        if !is_style || !dom_is_shadow_connected(vm, dom, snid) { return .Some(.Null) }
+        let is_link = s13_is_stylesheet_link(dom, snid) && dom.get_element_attr(snid, "disabled").is_none()
+            && !(dom.get_element_attr(snid, "href") ?? "").trim().is_empty()
+        if (!is_style && !is_link) || !dom_is_shadow_connected(vm, dom, snid) { return .Some(.Null) }
+        if is_link && vm.heap.get_own_prop(vm.global_obj, "\0link_css_${snid.raw}").is_none() {
+            let href = (dom.get_element_attr(snid, "href") ?? "").trim()
+            if s13_decode_data_css_url(href) is .Some(dcss) {
+                vm.heap.set_prop(vm.global_obj, "\0link_css_${snid.raw}", .Str(vm.heap.alloc_str(dcss)))
+            } else if (try Fetch.fetch(href, "GET", "")).ok() is .Some(rep) {
+                vm.heap.set_prop(vm.global_obj, "\0link_css_${snid.raw}", .Str(vm.heap.alloc_str(rep.body)))
+            }
+        }
         let rs_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.global_obj, "\0css_rule_style_proto") {
             .Some(.Object(p)) => .Some(p)
             _ => .None
@@ -41428,7 +41886,10 @@ priv fn call_s6_webapi_native(
     }
     if native_id == NAT_SHEET_INSERT_RULE {
         let .Object(sh_oid) = receiver else { fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation")) }
-        let raw_rule_s = if args.is_empty() { "" } else { to_string_vm(mut vm, args[0], mut dom, has_dom)? }
+        if args.is_empty() {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to execute 'insertRule' on 'CSSStyleSheet': 1 argument required, but only 0 present."))
+        }
+        let raw_rule_s = to_string_vm(mut vm, args[0], mut dom, has_dom)?
         // CSS Syntax 3 §5.4: unclosed `{` blocks auto-close at EOF; unmatched `}` or `)` or `]` is invalid!
         let open_braces: i32 = 0
         let open_parens: i32 = 0
@@ -41499,6 +41960,108 @@ priv fn call_s6_webapi_native(
         if new_rules.len() != 1 {
             fail ExecError.JsThrow(make_dom_exception(mut vm, "SyntaxError", "Failed to parse CSS rule"))
         }
+        // Reject trailing garbage after rule block/statement (e.g. `p { color: red; } garbage`)
+        let rule_clean = css_strip_comments(rule_s).trim()
+        let first_end: Option<u64> = .None
+        let bd_chk: i32 = 0
+        let q_chk: u8 = 0u8
+        let ci_chk: u64 = 0
+        while ci_chk < rule_clean.len() {
+            let b = rule_clean.byte(ci_chk)
+            if q_chk != 0u8 {
+                if b == '\\' && ci_chk + 1 < rule_clean.len() { ci_chk += 2; continue }
+                if b == q_chk { q_chk = 0u8 }
+                ci_chk += 1
+                continue
+            }
+            if b == '"' || b == '\'' { q_chk = b; ci_chk += 1; continue }
+            if b == '{' { bd_chk += 1 }
+            else if b == '}' && bd_chk > 0 {
+                bd_chk -= 1
+                if bd_chk == 0 { first_end = .Some(ci_chk + 1); break }
+            } else if b == ';' && bd_chk == 0 {
+                first_end = .Some(ci_chk + 1)
+                break
+            }
+            ci_chk += 1
+        }
+        if first_end is .Some(fe) && fe < rule_clean.len() {
+            let tail_v: view str = rule_clean[fe..rule_clean.len()]
+            if !tail_v.to_owned().trim().is_empty() {
+                fail ExecError.JsThrow(make_dom_exception(mut vm, "SyntaxError", "Unexpected trailing tokens in CSS rule"))
+            }
+        }
+        // Reject undeclared namespace prefix in selector (e.g. `myhtml|div { ... }`)
+        if new_rules[0] is .Object(nr_ns) && vm.heap.get_own_prop(nr_ns, "\0rule_type") == .Some(.Number(1.0)) {
+            let sel_txt = (vm.heap.get_own_prop(nr_ns, "selectorText") ?? .Undefined).to_display(vm.heap)
+            if sel_txt.contains("|") && !sel_txt.contains("[") {
+                for sp in css_split_top_level(sel_txt, ',') {
+                    let spt = sp.trim()
+                    if (try spt.find("|")).ok() is .Some(bar_i) && bar_i > 0 {
+                        let pfx_v: view str = spt[0..bar_i]
+                        let pfx = pfx_v.to_owned().trim()
+                        if !pfx.is_empty() && pfx != "*" && !pfx.contains(" ") && !pfx.contains(":") {
+                            let declared = for ri2 in 0..cur_len {
+                                if vm.heap.array_get(rules_aid, ri2) is .Object(ex_o)
+                                    && vm.heap.get_own_prop(ex_o, "\0rule_type") == .Some(.Number(10.0))
+                                    && (vm.heap.get_own_prop(ex_o, "prefix") ?? .Undefined).to_display(vm.heap) == pfx
+                                {
+                                    break true
+                                }
+                            } else { false }
+                            if !declared {
+                                fail ExecError.JsThrow(make_dom_exception(mut vm, "SyntaxError", "Undeclared namespace prefix '$pfx'"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Validate @import / @namespace ordering constraints (CSSOM §6.4.1)
+        if new_rules[0] is .Object(nr_o) {
+            let new_t = (vm.heap.get_own_prop(nr_o, "\0rule_type") ?? .Number(0.0)).to_number(vm.heap)
+            if new_t == 3.0 {
+                // @import cannot be inserted after any rule other than @import or @layer statement
+                for ci in 0..idx_u {
+                    if vm.heap.array_get(rules_aid, ci) is .Object(ex_o) {
+                        let et = (vm.heap.get_own_prop(ex_o, "\0rule_type") ?? .Number(0.0)).to_number(vm.heap)
+                        let ek = (vm.heap.get_own_prop(ex_o, "\0rule_kind") ?? .Undefined).to_display(vm.heap)
+                        if et != 3.0 && ek != "layer_stmt" {
+                            fail ExecError.JsThrow(make_dom_exception(mut vm, "HierarchyRequestError", "Cannot insert @import rule here"))
+                        }
+                    }
+                }
+            } else if new_t == 10.0 {
+                // @namespace cannot be inserted if any non-@import/@namespace/@layer_stmt rule exists
+                for ci in 0..cur_len {
+                    if vm.heap.array_get(rules_aid, ci) is .Object(ex_o) {
+                        let et = (vm.heap.get_own_prop(ex_o, "\0rule_type") ?? .Number(0.0)).to_number(vm.heap)
+                        let ek = (vm.heap.get_own_prop(ex_o, "\0rule_kind") ?? .Undefined).to_display(vm.heap)
+                        if et != 3.0 && et != 10.0 && ek != "layer_stmt" {
+                            fail ExecError.JsThrow(make_dom_exception(mut vm, "InvalidStateError", "Cannot insert @namespace rule after other rules"))
+                        }
+                    }
+                }
+                for ci in idx_u..cur_len {
+                    if vm.heap.array_get(rules_aid, ci) is .Object(ex_o) {
+                        let et = (vm.heap.get_own_prop(ex_o, "\0rule_type") ?? .Number(0.0)).to_number(vm.heap)
+                        if et == 3.0 {
+                            fail ExecError.JsThrow(make_dom_exception(mut vm, "HierarchyRequestError", "Cannot insert @namespace before @import"))
+                        }
+                    }
+                }
+            } else if new_t != 0.0 || (vm.heap.get_own_prop(nr_o, "\0rule_kind") ?? .Undefined).to_display(vm.heap) != "layer_stmt" {
+                // Normal rule cannot be inserted before @import or @namespace
+                for ci in idx_u..cur_len {
+                    if vm.heap.array_get(rules_aid, ci) is .Object(ex_o) {
+                        let et = (vm.heap.get_own_prop(ex_o, "\0rule_type") ?? .Number(0.0)).to_number(vm.heap)
+                        if et == 3.0 || et == 10.0 {
+                            fail ExecError.JsThrow(make_dom_exception(mut vm, "HierarchyRequestError", "Cannot insert rule before @import or @namespace"))
+                        }
+                    }
+                }
+            }
+        }
         let aidx = rules_aid.raw.to_u64()
         if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
             let next: Vec<Value> = Vec.with_capacity(cur_len + 1)
@@ -41512,11 +42075,31 @@ priv fn call_s6_webapi_native(
     }
     if native_id == NAT_SHEET_DELETE_RULE {
         let .Object(sh_oid) = receiver else { fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation")) }
-        let idx = if args.is_empty() { 0 } else { args[0].to_number(vm.heap).to_i64() }
+        if args.is_empty() {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to execute 'deleteRule' on 'CSSStyleSheet': 1 argument required, but only 0 present."))
+        }
+        let idx = to_number_vm(mut vm, args[0], mut dom, has_dom)?.to_i64()
         if vm.heap.get_own_prop(sh_oid, "cssRules") is .Some(.Array(aid)) {
             let cur_len = vm.heap.array_len(aid)
             if idx < 0 || idx.to_u64() >= cur_len {
                 fail ExecError.JsThrow(make_dom_exception(mut vm, "IndexSizeError", "Index out of range"))
+            }
+            if vm.heap.array_get(aid, idx.to_u64()) is .Object(del_o) {
+                let del_t = (vm.heap.get_own_prop(del_o, "\0rule_type") ?? .Number(0.0)).to_number(vm.heap)
+                if del_t == 10.0 {
+                    // Cannot delete @namespace if any rule other than @import/@namespace/@layer_stmt exists
+                    for ci in 0..cur_len {
+                        if ci == idx.to_u64() { continue }
+                        if vm.heap.array_get(aid, ci) is .Object(ex_o) {
+                            let et = (vm.heap.get_own_prop(ex_o, "\0rule_type") ?? .Number(0.0)).to_number(vm.heap)
+                            let ek = (vm.heap.get_own_prop(ex_o, "\0rule_kind") ?? .Undefined).to_display(vm.heap)
+                            if et != 3.0 && et != 10.0 && ek != "layer_stmt" {
+                                fail ExecError.JsThrow(make_dom_exception(mut vm, "InvalidStateError", "Cannot delete @namespace rule while other rules exist"))
+                            }
+                        }
+                    }
+                }
+                s13_detach_single_rule(mut vm, del_o, 0)
             }
             let aidx = aid.raw.to_u64()
             if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
@@ -41554,10 +42137,7 @@ priv fn call_s6_webapi_native(
             .Some(.Object(p)) => .Some(p)
             _ => .None
         }
-        let parent_sheet: Option<ObjId> = match vm.heap.get_own_prop(grp_oid, "parentStyleSheet") {
-            .Some(.Object(so)) => .Some(so)
-            _ => .None
-        }
+        let parent_sheet = s13_rule_get_parent_sheet(vm, grp_oid)
         let snid = if parent_sheet is .Some(so) && vm.heap.get_own_prop(so, "\0sheet_nid") is .Some(.Number(nf)) {
             html.NodeId { raw: nf.to_u32() }
         } else {
@@ -41609,11 +42189,8 @@ priv fn call_s6_webapi_native(
         while cur_u is .Some(ro) && ug < 32 {
             ug += 1
             let updated_ct = css_serialize_cssom_rule(vm, ro)
-            vm.heap.set_prop(ro, "cssText", .Str(vm.heap.alloc_str(updated_ct)))
-            cur_u = match vm.heap.get_own_prop(ro, "parentRule") {
-                .Some(.Object(pr)) => .Some(pr)
-                _ => .None
-            }
+            vm.heap.set_prop(ro, "\0rule_css_text", .Str(vm.heap.alloc_str(updated_ct)))
+            cur_u = s13_rule_get_parent_rule(vm, ro)
         }
         if parent_sheet is .Some(so) {
             css_sync_sheet_or_dom(mut vm, mut dom, has_dom, so)
@@ -41628,13 +42205,17 @@ priv fn call_s6_webapi_native(
             if idx < 0 || idx.to_u64() >= cur_len {
                 fail ExecError.JsThrow(make_dom_exception(mut vm, "IndexSizeError", "Index out of range"))
             }
+            if vm.heap.array_get(aid, idx.to_u64()) is .Object(del_o) {
+                vm.heap.set_prop(del_o, "\0rule_parent_rule", .Null)
+                s13_detach_single_rule(mut vm, del_o, 0)
+            }
             let aidx = aid.raw.to_u64()
             if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
                 let _ = vm.heap.arrays[aidx].items.try_remove(idx.to_u64())
             }
             let updated_ct = css_serialize_cssom_rule(vm, grp_oid)
-            vm.heap.set_prop(grp_oid, "cssText", .Str(vm.heap.alloc_str(updated_ct)))
-            if vm.heap.get_own_prop(grp_oid, "parentStyleSheet") is .Some(.Object(so)) {
+            vm.heap.set_prop(grp_oid, "\0rule_css_text", .Str(vm.heap.alloc_str(updated_ct)))
+            if s13_rule_get_parent_sheet(vm, grp_oid) is .Some(so) {
                 css_sync_sheet_or_dom(mut vm, mut dom, has_dom, so)
             }
         }
@@ -41648,13 +42229,14 @@ priv fn call_s6_webapi_native(
         let .Object(r_oid) = receiver else { return .Some(.Undefined) }
         let new_sel = if args.is_empty() { "" } else { to_string_vm(mut vm, args[0], mut dom, has_dom)? }
         let trimmed = new_sel.trim()
-        if !trimmed.is_empty() && !trimmed.contains("{") && !trimmed.contains("}") && css_is_valid_style_selector(trimmed) {
-            let need_amp = match vm.heap.get_own_prop(r_oid, "parentRule") {
-                .Some(.Object(pr)) =>
-                    vm.heap.get_own_prop(pr, "\0in_style_ctx") == .Some(.Bool(true))
-                        && vm.heap.get_own_prop(pr, "\0is_scope_rule") != .Some(.Bool(true))
-                _ => false
-            }
+        let need_amp = match s13_rule_get_parent_rule(vm, r_oid) {
+            .Some(pr) =>
+                vm.heap.get_own_prop(pr, "\0in_style_ctx") == .Some(.Bool(true))
+                    && vm.heap.get_own_prop(pr, "\0is_scope_rule") != .Some(.Bool(true))
+            .None => false
+        }
+        let sel_ok = if need_amp { css_is_valid_style_selector(trimmed) } else { s13_is_valid_selector_strict(trimmed) }
+        if !trimmed.is_empty() && !trimmed.contains("{") && !trimmed.contains("}") && sel_ok {
             let norm_sel = if need_amp {
                 let parts = css_split_top_level(trimmed, ',')
                 let norm_parts: Vec<str> = []
@@ -41677,13 +42259,10 @@ priv fn call_s6_webapi_native(
             while cur_u is .Some(ro) && ug < 32 {
                 ug += 1
                 let updated_ct = css_serialize_cssom_rule(vm, ro)
-                vm.heap.set_prop(ro, "cssText", .Str(vm.heap.alloc_str(updated_ct)))
-                cur_u = match vm.heap.get_own_prop(ro, "parentRule") {
-                    .Some(.Object(pr)) => .Some(pr)
-                    _ => .None
-                }
+                vm.heap.set_prop(ro, "\0rule_css_text", .Str(vm.heap.alloc_str(updated_ct)))
+                cur_u = s13_rule_get_parent_rule(vm, ro)
             }
-            if vm.heap.get_own_prop(r_oid, "parentStyleSheet") is .Some(.Object(so)) {
+            if s13_rule_get_parent_sheet(vm, r_oid) is .Some(so) {
                 css_sync_sheet_or_dom(mut vm, mut dom, has_dom, so)
             }
         }
@@ -42065,7 +42644,9 @@ priv fn call_s6_webapi_native(
     }
     if native_id == NAT_DOC_GET_ANIMATIONS {
         if !has_dom { return .Some(.Array(vm.heap.alloc_array())) }
+        s13_ensure_rules_cache(mut vm, dom, html.ROOT_NODE)
         css_sync_transitions_all(mut vm, dom)
+        s13_sync_css_animations_lifecycle(mut vm, dom)
         let rules = collect_document_css_rules_for_root(vm, dom, html.ROOT_NODE)
         let reg_props = css_collect_registered_props(vm, dom)
         let keyframes = css_collect_keyframes_for_root(dom, html.ROOT_NODE)
@@ -42086,36 +42667,76 @@ priv fn call_s6_webapi_native(
         let .Object(aoid) = receiver else { return .Some(.Undefined) }
         let kind = (vm.heap.get_own_prop(aoid, "\0anim_kind") ?? .Undefined).to_display(vm.heap)
         let nid_raw = (vm.heap.get_own_prop(aoid, "\0anim_nid") ?? .Number(0.0)).to_number(vm.heap).to_u32()
+        let nid = html.NodeId { raw: nid_raw }
         let cidx = (vm.heap.get_own_prop(aoid, "\0anim_idx") ?? .Number(0.0)).to_number(vm.heap).to_u64()
         let dur = (vm.heap.get_own_prop(aoid, "\0anim_dur") ?? .Number(0.0)).to_number(vm.heap)
         let delay = (vm.heap.get_own_prop(aoid, "\0anim_delay") ?? .Number(0.0)).to_number(vm.heap)
+        let iters = match vm.heap.get_own_prop(aoid, "\0anim_effect") {
+            .Some(.Object(eo)) => (vm.heap.get_own_prop(eo, "\0kfe_iters") ?? .Number(1.0)).to_number(vm.heap)
+            _ => 1.0
+        }
+        let active_dur = if dur == 0.0 || iters == 0.0 { 0.0 } else { dur * iters }
+        let prev_ps = (vm.heap.get_own_prop(aoid, "\0anim_playstate") ?? .Str(vm.heap.alloc_str("idle"))).to_display(vm.heap)
         if native_id == NAT_ANIM_PLAY {
+            let restart = prev_ps == "idle" || prev_ps == "finished"
             vm.heap.set_prop(aoid, "\0anim_playstate", .Str(vm.heap.alloc_str("running")))
+            vm.heap.set_prop(aoid, "\0css_ps_override", .Bool(true))
+            if restart {
+                vm.heap.set_prop(aoid, "\0anim_curtime", .Number(0.0))
+                vm.heap.set_prop(aoid, "\0anim_base_ct", .Number(0.0))
+                vm.heap.set_prop(aoid, "\0anim_wall_start", .Number(vm.now_ms.to_f64()))
+                vm.heap.set_prop(aoid, "\0anim_phase", .Str(vm.heap.alloc_str("idle")))
+                vm.heap.set_prop(aoid, "\0anim_pending", .Bool(true))
+                let fresh_r = vm.heap.alloc_promise()
+                vm.heap.set_prop(aoid, "\0anim_ready", .Promise(fresh_r))
+                if prev_ps == "finished" {
+                    let fresh_f = vm.heap.alloc_promise()
+                    vm.heap.set_prop(aoid, "\0anim_finished", .Promise(fresh_f))
+                }
+                if kind == "transition" {
+                    if vm.heap.get_own_prop(aoid, "\0tr_rec") is .Some(.Object(rec)) {
+                        vm.heap.set_prop(rec, "done", .Bool(false))
+                        vm.heap.set_prop(rec, "start", .Number(vm.now_ms.to_f64()))
+                        vm.heap.set_prop(rec, "\0tr_seek_ct", .Undefined)
+                    }
+                } else if kind == "css" {
+                    vm.heap.set_prop(vm.global_obj, "\0css_anim_cancelled_${nid_raw}_$cidx", .Bool(false))
+                }
+                s13_register_active_anim(mut vm, aoid)
+                s13_schedule_anim_lifecycle(mut vm, aoid, 0)
+            }
             if kind == "css" { vm.heap.set_prop(vm.global_obj, "\0css_anim_ps_${nid_raw}_$cidx", .Str(vm.heap.alloc_str("running"))) }
         } else if native_id == NAT_ANIM_PAUSE {
+            let cur_ct = (vm.heap.get_own_prop(aoid, "\0anim_curtime") ?? .Number(0.0)).to_number(vm.heap)
+            vm.heap.set_prop(aoid, "\0anim_base_ct", .Number(cur_ct))
             vm.heap.set_prop(aoid, "\0anim_playstate", .Str(vm.heap.alloc_str("paused")))
+            vm.heap.set_prop(aoid, "\0css_ps_override", .Bool(true))
             if kind == "css" { vm.heap.set_prop(vm.global_obj, "\0css_anim_ps_${nid_raw}_$cidx", .Str(vm.heap.alloc_str("paused"))) }
         } else if native_id == NAT_ANIM_CANCEL {
-            vm.heap.set_prop(aoid, "\0anim_playstate", .Str(vm.heap.alloc_str("idle")))
-            if kind == "css" { vm.heap.set_prop(vm.global_obj, "\0css_anim_cancelled_${nid_raw}_$cidx", .Bool(true)) }
-            if kind == "transition" {
-                if vm.heap.get_own_prop(aoid, "\0tr_rec") is .Some(.Object(rec)) {
-                    vm.heap.set_prop(rec, "done", .Bool(true))
-                }
-                let tprop = (vm.heap.get_own_prop(aoid, "\0tr_prop") ?? .Undefined).to_display(vm.heap)
-                s12_schedule_anim_event(mut vm, html.NodeId { raw: nid_raw }, "transitioncancel", tprop, 0.0)
-            }
+            s13_cancel_anim_obj(mut vm, aoid, nid, true)
         } else if native_id == NAT_ANIM_FINISH {
+            if !std.f64.is_finite(active_dur) {
+                fail ExecError.JsThrow(make_dom_exception(mut vm, "InvalidStateError", "Cannot finish an animation with infinite duration"))
+            }
+            let end_time = std.f64.max(0.0, delay + active_dur)
             vm.heap.set_prop(aoid, "\0anim_playstate", .Str(vm.heap.alloc_str("finished")))
-            vm.heap.set_prop(aoid, "\0anim_curtime", .Number(delay + dur))
-            if kind == "css" { vm.heap.set_prop(vm.global_obj, "\0css_anim_ct_${nid_raw}_$cidx", .Number(dur)) }
-            if kind == "transition" {
+            vm.heap.set_prop(aoid, "\0anim_curtime", .Number(end_time))
+            vm.heap.set_prop(aoid, "\0anim_base_ct", .Number(end_time))
+            vm.heap.set_prop(aoid, "\0anim_pending", .Bool(false))
+            if vm.heap.get_own_prop(aoid, "\0anim_ready") is .Some(.Promise(rp)) {
+                resolve_promise(mut vm, rp, .Object(aoid))
+            }
+            if kind == "css" {
+                vm.heap.set_prop(vm.global_obj, "\0css_anim_ct_${nid_raw}_$cidx", .Number(end_time))
+                let aname = (vm.heap.get_own_prop(aoid, "animationName") ?? .Undefined).to_display(vm.heap)
+                s13_advance_css_anim_phase(mut vm, aoid, nid, aname, dur, delay, iters, "after", std.f64.max(0.0, iters - 1.0))
+            } else if kind == "transition" {
                 if vm.heap.get_own_prop(aoid, "\0tr_rec") is .Some(.Object(rec)) {
-                    vm.heap.set_prop(rec, "\0tr_seek_ct", .Number(delay + dur))
+                    vm.heap.set_prop(rec, "\0tr_seek_ct", .Number(end_time))
                     vm.heap.set_prop(rec, "done", .Bool(true))
                 }
                 let tprop = (vm.heap.get_own_prop(aoid, "\0tr_prop") ?? .Undefined).to_display(vm.heap)
-                s12_schedule_anim_event(mut vm, html.NodeId { raw: nid_raw }, "transitionend", tprop, dur / 1000.0)
+                s13_advance_transition_phase(mut vm, aoid, nid, tprop, dur, delay, "after")
             }
             if vm.heap.get_own_prop(aoid, "\0anim_finished") is .Some(.Promise(fp)) {
                 resolve_promise(mut vm, fp, .Object(aoid))
@@ -42134,28 +42755,47 @@ priv fn call_s6_webapi_native(
                 fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot set currentTime to null when animation is active"))
             }
         }
-        let ct = if args.is_empty() || args[0] is .Null { 0.0 } else { to_number_vm(mut vm, args[0], mut dom, has_dom)? }
+        let ct_raw = if args.is_empty() || args[0] is .Null { 0.0 } else { to_number_vm(mut vm, args[0], mut dom, has_dom)? }
+        let ct = if ct_raw == 0.0 { 0.0 } else { ct_raw }
         vm.heap.set_prop(aoid, "\0anim_curtime", .Number(ct))
+        vm.heap.set_prop(aoid, "\0anim_base_ct", .Number(ct))
+        vm.heap.set_prop(aoid, "\0anim_wall_start", .Number(vm.now_ms.to_f64()))
         let kind = (vm.heap.get_own_prop(aoid, "\0anim_kind") ?? .Undefined).to_display(vm.heap)
+        let nid_raw = (vm.heap.get_own_prop(aoid, "\0anim_nid") ?? .Number(0.0)).to_number(vm.heap).to_u32()
+        let nid = html.NodeId { raw: nid_raw }
+        let dur = (vm.heap.get_own_prop(aoid, "\0anim_dur") ?? .Number(0.0)).to_number(vm.heap)
+        let delay = (vm.heap.get_own_prop(aoid, "\0anim_delay") ?? .Number(0.0)).to_number(vm.heap)
+        let iters = match vm.heap.get_own_prop(aoid, "\0anim_effect") {
+            .Some(.Object(eo)) => (vm.heap.get_own_prop(eo, "\0kfe_iters") ?? .Number(1.0)).to_number(vm.heap)
+            _ => 1.0
+        }
+        let active_dur = if dur == 0.0 || iters == 0.0 { 0.0 } else { dur * iters }
         if kind == "css" {
-            let nid_raw = (vm.heap.get_own_prop(aoid, "\0anim_nid") ?? .Number(0.0)).to_number(vm.heap).to_u32()
             let cidx = (vm.heap.get_own_prop(aoid, "\0anim_idx") ?? .Number(0.0)).to_number(vm.heap).to_u64()
             vm.heap.set_prop(vm.global_obj, "\0css_anim_ct_${nid_raw}_$cidx", .Number(ct))
+            let aname = (vm.heap.get_own_prop(aoid, "animationName") ?? .Undefined).to_display(vm.heap)
+            let phase = if ct < delay { "before" } else if std.f64.is_finite(active_dur) && ct >= delay + active_dur { "after" } else { "active" }
+            let cur_iter = if phase == "active" && dur > 0.0 { std.f64.floor((ct - delay) / dur) } else { 0.0 }
+            s13_advance_css_anim_phase(mut vm, aoid, nid, aname, dur, delay, iters, phase, cur_iter)
+            if phase == "after" {
+                vm.heap.set_prop(aoid, "\0anim_playstate", .Str(vm.heap.alloc_str("finished")))
+                if vm.heap.get_own_prop(aoid, "\0anim_finished") is .Some(.Promise(fp)) {
+                    resolve_promise(mut vm, fp, .Object(aoid))
+                }
+            }
         } else if kind == "transition" {
-            let nid_raw = (vm.heap.get_own_prop(aoid, "\0anim_nid") ?? .Number(0.0)).to_number(vm.heap).to_u32()
-            let dur = (vm.heap.get_own_prop(aoid, "\0anim_dur") ?? .Number(0.0)).to_number(vm.heap)
-            let delay = (vm.heap.get_own_prop(aoid, "\0anim_delay") ?? .Number(0.0)).to_number(vm.heap)
             if vm.heap.get_own_prop(aoid, "\0tr_rec") is .Some(.Object(rec)) {
                 vm.heap.set_prop(rec, "\0tr_seek_ct", .Number(ct))
+                let phase = s13_transition_phase_for_time(ct, delay, dur)
+                let tprop = (vm.heap.get_own_prop(aoid, "\0tr_prop") ?? .Undefined).to_display(vm.heap)
+                s13_advance_transition_phase(mut vm, aoid, nid, tprop, dur, delay, phase)
                 let was_done = vm.heap.get_own_prop(rec, "done") == .Some(.Bool(true))
-                if ct >= delay + dur && !was_done {
+                if phase == "after" && !was_done {
                     vm.heap.set_prop(rec, "done", .Bool(true))
                     vm.heap.set_prop(aoid, "\0anim_playstate", .Str(vm.heap.alloc_str("finished")))
                     if vm.heap.get_own_prop(aoid, "\0anim_finished") is .Some(.Promise(fp)) {
                         resolve_promise(mut vm, fp, .Object(aoid))
                     }
-                    let tprop = (vm.heap.get_own_prop(aoid, "\0tr_prop") ?? .Undefined).to_display(vm.heap)
-                    s12_schedule_anim_event(mut vm, html.NodeId { raw: nid_raw }, "transitionend", tprop, dur / 1000.0)
                 }
             }
         }
@@ -42163,6 +42803,32 @@ priv fn call_s6_webapi_native(
     }
     if native_id == NAT_ANIM_PLAYSTATE_GET {
         let .Object(aoid) = receiver else { return .Some(.Str(vm.heap.alloc_str("idle"))) }
+        if has_dom && (vm.heap.get_own_prop(aoid, "\0anim_kind") ?? .Undefined).to_display(vm.heap) == "css" {
+            let cur_ps = (vm.heap.get_own_prop(aoid, "\0anim_playstate") ?? .Str(vm.heap.alloc_str("running"))).to_display(vm.heap)
+            if cur_ps != "idle" && vm.heap.get_own_prop(aoid, "\0css_ps_override") != .Some(.Bool(true)) {
+                let nid_raw = (vm.heap.get_own_prop(aoid, "\0anim_nid") ?? .Number(0.0)).to_number(vm.heap).to_u32()
+                let cidx = (vm.heap.get_own_prop(aoid, "\0anim_idx") ?? .Number(0.0)).to_number(vm.heap).to_u64()
+                let nid = html.NodeId { raw: nid_raw }
+                if nid.index() < dom.nodes.len() && dom_is_shadow_connected(vm, dom, nid) {
+                    let root = dom_get_root_node(vm, dom, nid, true)
+                    s13_ensure_rules_cache(mut vm, dom, root)
+                    let rules = collect_document_css_rules_for_root(vm, dom, root)
+                    let reg_props = css_collect_registered_props(vm, dom)
+                    let keyframes = css_collect_keyframes_for_root(dom, root)
+                    let cmap = css_collect_element_cascaded_map(dom, nid, .None, rules)
+                    let vars = css_resolve_custom_props(vm, dom, nid, .None, rules, reg_props, keyframes)
+                    let anim_done = vm.heap.get_own_prop(vm.global_obj, "\0anim_done_${nid.raw}") == .Some(.Bool(true))
+                    for ca in css_parse_all_css_animations(vm, nid, cmap, vars, dom, anim_done) {
+                        if ca.idx == cidx {
+                            if cur_ps != "finished" {
+                                vm.heap.set_prop(aoid, "\0anim_playstate", .Str(vm.heap.alloc_str(ca.play_state.clone())))
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+        }
         return .Some(vm.heap.get_own_prop(aoid, "\0anim_playstate") ?? .Str(vm.heap.alloc_str("running")))
     }
     if native_id == NAT_ANIM_READY_GET {
@@ -42281,7 +42947,7 @@ priv fn call_s6_webapi_native(
                     .Some(.Str(s)) => vm.heap.get_str(s).clone()
                     _ => "transitionend"
                 }
-                if ev_type.starts_with("transition") {
+                if ev_type == "transitionend" {
                     if vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}") is .Some(.Object(tr_map)) {
                         if vm.heap.get_own_prop(tr_map, prop) is .Some(.Object(rec)) {
                             vm.heap.set_prop(rec, "done", .Bool(true))
@@ -42291,13 +42957,14 @@ priv fn call_s6_webapi_native(
                 let ev_oid = make_event_object(mut vm, ev_type, true, true, false, false, .Null, true)
                 if ev_type.starts_with("animation") {
                     if s12_proto_of(vm, "AnimationEvent") is .Some(ap) { vm.heap.set_proto(ev_oid, .Some(ap)) }
-                    vm.heap.set_prop(ev_oid, "animationName", .Str(vm.heap.alloc_str(prop)))
+                    vm.heap.set_prop(ev_oid, "\0ev_anim_name", .Str(vm.heap.alloc_str(prop)))
                 } else {
                     if s12_proto_of(vm, "TransitionEvent") is .Some(tp) { vm.heap.set_proto(ev_oid, .Some(tp)) }
-                    vm.heap.set_prop(ev_oid, "propertyName", .Str(vm.heap.alloc_str(prop)))
+                    vm.heap.set_prop(ev_oid, "\0ev_prop_name", .Str(vm.heap.alloc_str(prop)))
                 }
-                vm.heap.set_prop(ev_oid, "elapsedTime", .Number(dur_s))
-                vm.heap.set_prop(ev_oid, "pseudoElement", .Str(vm.heap.alloc_str("")))
+                vm.heap.set_prop(ev_oid, "\0ev_elapsed", .Number(dur_s))
+                let pe_s = (vm.heap.get_own_prop(holder, "\0pseudo") ?? .Str(vm.heap.alloc_str(""))).to_display(vm.heap)
+                vm.heap.set_prop(ev_oid, "\0ev_pseudo", .Str(vm.heap.alloc_str(pe_s)))
                 let _ = dom_dispatch_event(mut vm, nid, [.Object(ev_oid)], mut dom, has_dom)?
             }
         }
@@ -44283,7 +44950,7 @@ priv fn css_serialize_cssom_rule(vm: Vm, rule_oid: ObjId) -> str {
         for sl in sub_lines { lines.push(sl.clone()) }
         return "$sel {\n${std.text.join(lines, "\n")}\n}"
     }
-    if kind == "scope" || kind == "container" || kind == "media" || kind == "supports" || kind == "layer_block" {
+    if kind == "scope" || kind == "container" || kind == "media" || kind == "supports" || kind == "layer_block" || kind == "starting_style" {
         let hdr = match vm.heap.get_own_prop(rule_oid, "\0at_header") {
             .Some(.Str(sid)) => vm.heap.get_str(sid)
             _ => ""
@@ -44303,10 +44970,7 @@ priv fn css_serialize_cssom_rule(vm: Vm, rule_oid: ObjId) -> str {
         }
         return "$hdr {\n${std.text.join(sub_lines, "\n")}\n}"
     }
-    match vm.heap.get_own_prop(rule_oid, "cssText") {
-        .Some(.Str(sid)) => vm.heap.get_str(sid)
-        _ => ""
-    }
+    s13_rule_get_css_text(vm, rule_oid)
 }
 
 priv fn css_sync_sheet_or_dom(mut vm: Vm, mut dom: html.Arena, has_dom: bool, sheet_oid: ObjId) {
@@ -44337,7 +45001,12 @@ priv fn css_sync_sheet_or_dom(mut vm: Vm, mut dom: html.Arena, has_dom: bool, sh
 }
 
 priv fn css_make_style_element_sheet(mut vm: Vm, dom: html.Arena, snid: html.NodeId, rs_proto: Option<ObjId>) -> ObjId {
-    let raw_css = dom.text_content(snid)
+    let is_link = s13_is_stylesheet_link(dom, snid)
+    let raw_css = if is_link {
+        s13_link_css_text(vm, dom, snid) ?? ""
+    } else {
+        dom.text_content(snid)
+    }
     let cache_k = "\0el_sheet_${snid.raw}"
     if vm.heap.get_own_prop(vm.global_obj, cache_k) is .Some(.Object(existing)) {
         let cached_txt = match vm.heap.get_own_prop(existing, "\0cached_css_text") {
@@ -44360,12 +45029,19 @@ priv fn css_make_style_element_sheet(mut vm: Vm, dom: html.Arena, snid: html.Nod
     vm.heap.set_prop(sheet_obj, "\0sheet_nid", .Number(snid.raw.to_f64()))
     vm.heap.set_prop(sheet_obj, "\0cached_css_text", .Str(vm.heap.alloc_str(raw_css)))
     vm.heap.set_prop(sheet_obj, "type", .Str(vm.heap.alloc_str("text/css")))
-    vm.heap.set_prop(sheet_obj, "href", .Null)
+    let href_v: Value = if is_link {
+        match dom.get_element_attr(snid, "href") {
+            .Some(h) => .Str(vm.heap.alloc_str(h))
+            .None => .Null
+        }
+    } else { .Null }
+    vm.heap.set_prop(sheet_obj, "href", href_v)
     vm.heap.set_prop(sheet_obj, "disabled", .Bool(false))
+    vm.heap.set_prop(sheet_obj, "ownerRule", .Null)
     vm.heap.set_prop(sheet_obj, "parentStyleSheet", .Null)
     let title_v: Value = match dom.get_element_attr(snid, "title") {
-        .Some(t) => .Str(vm.heap.alloc_str(t))
-        .None => .Null
+        .Some(t) if !t.is_empty() => .Str(vm.heap.alloc_str(t))
+        _ => .Null
     }
     vm.heap.set_prop(sheet_obj, "title", title_v)
     let media_attr = dom.get_element_attr(snid, "media") ?? ""
@@ -44396,12 +45072,12 @@ priv fn css_build_cssom_rules(
 
 priv fn css_attach_rule_links(mut vm: Vm, rule_obj: ObjId, parent_sheet: Option<ObjId>, parent_rule: Option<ObjId>) {
     match parent_sheet {
-        .Some(so) => vm.heap.set_prop(rule_obj, "parentStyleSheet", .Object(so))
-        .None => vm.heap.set_prop(rule_obj, "parentStyleSheet", .Null)
+        .Some(so) => vm.heap.set_prop(rule_obj, "\0rule_parent_sheet", .Object(so))
+        .None => vm.heap.set_prop(rule_obj, "\0rule_parent_sheet", .Null)
     }
     match parent_rule {
-        .Some(pr) => vm.heap.set_prop(rule_obj, "parentRule", .Object(pr))
-        .None => vm.heap.set_prop(rule_obj, "parentRule", .Null)
+        .Some(pr) => vm.heap.set_prop(rule_obj, "\0rule_parent_rule", .Object(pr))
+        .None => vm.heap.set_prop(rule_obj, "\0rule_parent_rule", .Null)
     }
 }
 
@@ -44413,7 +45089,7 @@ priv fn css_own_decls_sync_owner(mut vm: Vm, mut dom: html.Arena, has_dom: bool,
                 .Some(.Str(ns)) => vm.heap.get_str(ns)
                 _ => ""
             }
-            vm.heap.set_prop(owner_oid, "cssText", .Str(vm.heap.alloc_str("@position-try $nm { $ndtxt }")))
+            vm.heap.set_prop(owner_oid, "\0rule_css_text", .Str(vm.heap.alloc_str("@position-try $nm { $ndtxt }")))
         } else {
             vm.heap.set_prop(owner_oid, "\0decls_text", .Str(vm.heap.alloc_str(ndtxt)))
             // Walk up parentRule chain refreshing cssText on this rule and all ancestor rules!
@@ -44422,14 +45098,11 @@ priv fn css_own_decls_sync_owner(mut vm: Vm, mut dom: html.Arena, has_dom: bool,
             while cur is .Some(ro) && guard < 32 {
                 guard += 1
                 let ct = css_serialize_cssom_rule(vm, ro)
-                vm.heap.set_prop(ro, "cssText", .Str(vm.heap.alloc_str(ct)))
-                cur = match vm.heap.get_own_prop(ro, "parentRule") {
-                    .Some(.Object(pr)) => .Some(pr)
-                    _ => .None
-                }
+                vm.heap.set_prop(ro, "\0rule_css_text", .Str(vm.heap.alloc_str(ct)))
+                cur = s13_rule_get_parent_rule(vm, ro)
             }
         }
-        if vm.heap.get_own_prop(owner_oid, "parentStyleSheet") is .Some(.Object(sh_oid)) {
+        if s13_rule_get_parent_sheet(vm, owner_oid) is .Some(sh_oid) {
             css_sync_sheet_or_dom(mut vm, mut dom, has_dom, sh_oid)
         }
     }
@@ -44489,6 +45162,8 @@ priv fn css_own_decls_set_prop(mut vm: Vm, mut dom: html.Arena, has_dom: bool, s
 
 priv fn css_own_decls_set_csstext(mut vm: Vm, mut dom: html.Arena, has_dom: bool, st_oid: ObjId, raw_ct: str) {
     let is_pt = vm.heap.get_own_prop(st_oid, "\0is_pos_try") == .Some(.Bool(true))
+    let is_page = vm.heap.get_own_prop(st_oid, "\0is_page_rule") == .Some(.Bool(true))
+    let is_kf = vm.heap.get_own_prop(st_oid, "\0is_keyframe_rule") == .Some(.Bool(true))
     let cur_txt = match vm.heap.get_own_prop(st_oid, "\0decls_text") {
         .Some(.Str(sid)) => vm.heap.get_str(sid)
         _ => ""
@@ -44500,10 +45175,28 @@ priv fn css_own_decls_set_csstext(mut vm: Vm, mut dom: html.Arena, has_dom: bool
         if ch is .Decls(d) {
             for (k, v) in css_parse_decl_block_pairs(d) {
                 if is_pt && (!css_is_position_try_prop(k) || v.contains("!important")) { continue }
-                if k.starts_with("--") {
-                    next_pairs.push((k.clone(), v.clone()))
-                } else if css_validate_and_canonicalize(k, v) is .Some(cv) {
-                    next_pairs.push((k.clone(), cv))
+                if is_page && s13_is_page_disallowed_prop(k) { continue }
+                if is_kf && (s13_is_disallowed_keyframe_prop(k) || v.contains("!important")) { continue }
+                let stored_opt: Option<str> = if k.starts_with("--") {
+                    .Some(v.clone())
+                } else {
+                    css_validate_and_canonicalize(k, v)
+                }
+                if stored_opt is .Some(cv) {
+                    let (_, new_imp) = strip_css_important(cv)
+                    let dup_i: Option<u64> = .None
+                    for pi in 0..next_pairs.len() {
+                        if next_pairs[pi].0 == k { dup_i = .Some(pi); break }
+                    }
+                    match dup_i {
+                        .Some(di) => {
+                            let (_, old_imp) = strip_css_important(next_pairs[di].1)
+                            if !old_imp || new_imp {
+                                next_pairs[di] = (k.clone(), cv)
+                            }
+                        }
+                        .None => next_pairs.push((k.clone(), cv))
+                    }
                 }
             }
         }
@@ -44612,24 +45305,30 @@ priv fn css_shorthand_covers_prop(sh: str, prop: str) -> bool {
 
 priv fn css_media_list_set_text(mut vm: Vm, mut dom: html.Arena, has_dom: bool, media_oid: ObjId, rule_oid: ObjId, new_cond: str) {
     let ct_s = new_cond.trim()
-    vm.heap.set_prop(media_oid, "mediaText", .Str(vm.heap.alloc_str(ct_s)))
-    let m_len: f64 = if ct_s.is_empty() { 0.0 } else { css_split_top_level(ct_s, ',').len().to_f64() }
-    vm.heap.set_prop(media_oid, "length", .Number(m_len))
-    vm.heap.set_prop(rule_oid, "conditionText", .Str(vm.heap.alloc_str(ct_s)))
-    let at_hdr = if ct_s.is_empty() { "@media" } else { "@media $ct_s" }
+    let next: Vec<Value> = []
+    if !ct_s.is_empty() {
+        for part in ct_s.split(",") {
+            if s12_normalize_media_query(part) is .Some(norm) {
+                next.push(.Str(vm.heap.alloc_str(norm)))
+            }
+        }
+    }
+    let new_aid = vm.heap.alloc_array_with(move next)
+    vm.heap.set_prop(media_oid, "\0ml_items", .Array(new_aid))
+    s12_media_list_sync_indices(mut vm, media_oid, new_aid)
+    let norm_ct = s12_media_list_serialize(vm, new_aid)
+    vm.heap.set_prop(rule_oid, "\0cond_text", .Str(vm.heap.alloc_str(norm_ct)))
+    let at_hdr = if norm_ct.is_empty() { "@media" } else { "@media $norm_ct" }
     vm.heap.set_prop(rule_oid, "\0at_header", .Str(vm.heap.alloc_str(at_hdr)))
     let cur_u: Option<ObjId> = .Some(rule_oid)
     let ug: u32 = 0
     while cur_u is .Some(ro) && ug < 32 {
         ug += 1
         let updated_ct = css_serialize_cssom_rule(vm, ro)
-        vm.heap.set_prop(ro, "cssText", .Str(vm.heap.alloc_str(updated_ct)))
-        cur_u = match vm.heap.get_own_prop(ro, "parentRule") {
-            .Some(.Object(pr)) => .Some(pr)
-            _ => .None
-        }
+        vm.heap.set_prop(ro, "\0rule_css_text", .Str(vm.heap.alloc_str(updated_ct)))
+        cur_u = s13_rule_get_parent_rule(vm, ro)
     }
-    if vm.heap.get_own_prop(rule_oid, "parentStyleSheet") is .Some(.Object(so)) {
+    if s13_rule_get_parent_sheet(vm, rule_oid) is .Some(so) {
         css_sync_sheet_or_dom(mut vm, mut dom, has_dom, so)
     }
 }
@@ -44691,7 +45390,7 @@ priv fn css_make_nested_decls_rule(
     vm.heap.set_prop(rule_obj, "\0style_obj", .Object(st_obj))
     vm.heap.set_prop(rule_obj, "\0rule_kind", .Str(vm.heap.alloc_str("nested_decls")))
     vm.heap.set_prop(rule_obj, "\0decls_text", .Str(vm.heap.alloc_str(dtxt)))
-    vm.heap.set_prop(rule_obj, "cssText", .Str(vm.heap.alloc_str(dtxt)))
+    s13_rule_set_meta(mut vm, rule_obj, 0.0, dtxt)
     css_attach_rule_links(mut vm, rule_obj, parent_sheet, parent_rule)
     .Some(.Object(rule_obj))
 }
@@ -44801,9 +45500,10 @@ priv fn css_build_cssom_rules_ex(
                 let rest: view str = header[18..header.len()]
                 "@keyframes${rest.to_owned()}"
             } else { header.clone() }
-            let kf_obj = s12_build_keyframes_rule(mut vm, norm_h, body)
-            css_attach_rule_links(mut vm, kf_obj, parent_sheet, parent_rule)
-            out.push(.Object(kf_obj))
+            if s12_build_keyframes_rule(mut vm, norm_h, body, parent_sheet) is .Some(kf_obj) {
+                css_attach_rule_links(mut vm, kf_obj, parent_sheet, parent_rule)
+                out.push(.Object(kf_obj))
+            }
         } else if css_build_cssom_block_rule(mut vm, header, body, snid, rs_proto, depth, style_rule_idx, parent_sheet, parent_rule, false) is .Some(rv) {
             if !header.starts_with("@") { style_rule_idx += 1 }
             out.push(rv)
@@ -44819,6 +45519,10 @@ priv fn css_build_cssom_stmt_rule(
     parent_rule: Option<ObjId>,
 ) -> Option<Value> {
     let slw = std.text.ascii_lower_str(stmt)
+    if slw.starts_with("@namespace") {
+        if parent_rule.is_some() { return .None }
+        return s13_build_namespace_rule(mut vm, stmt, parent_sheet, parent_rule)
+    }
     if slw.starts_with("@layer") {
         if stmt.len() > 6 && stmt.byte(6) != ' ' && stmt.byte(6) != '\t' && stmt.byte(6) != '\n' {
             return .None
@@ -44843,12 +45547,12 @@ priv fn css_build_cssom_stmt_rule(
         let joined = std.text.join(names, ", ")
         vm.heap.set_prop(rule_obj, "nameList", .Array(vm.heap.alloc_array_with(move js_names)))
         vm.heap.set_prop(rule_obj, "\0rule_kind", .Str(vm.heap.alloc_str("layer_stmt")))
-        vm.heap.set_prop(rule_obj, "cssText", .Str(vm.heap.alloc_str("@layer $joined;")))
-        vm.heap.set_prop(rule_obj, "type", .Number(0.0))
+        s13_rule_set_meta(mut vm, rule_obj, 0.0, "@layer $joined;")
         css_attach_rule_links(mut vm, rule_obj, parent_sheet, parent_rule)
         return .Some(.Object(rule_obj))
     }
     if slw.starts_with("@import") {
+        if parent_rule.is_some() { return .None }
         let rest = if stmt.len() > 7 { { let v: view str = stmt[7..stmt.len()]; v.to_owned().trim() } } else { "" }
         if rest.is_empty() { return .None }
         // Parse href (string or url(...))
@@ -44941,11 +45645,41 @@ priv fn css_build_cssom_stmt_rule(
             .Some(st) => vm.heap.set_prop(rule_obj, "supportsText", .Str(vm.heap.alloc_str(st)))
             .None => vm.heap.set_prop(rule_obj, "supportsText", .Null)
         }
-        let media_obj = vm.heap.alloc_object()
-        let m_len: f64 = if media_text.is_empty() { 0.0 } else { css_split_top_level(media_text, ',').len().to_f64() }
-        vm.heap.set_prop(media_obj, "mediaText", .Str(vm.heap.alloc_str(media_text)))
-        vm.heap.set_prop(media_obj, "length", .Number(m_len))
-        vm.heap.set_prop(rule_obj, "media", .Object(media_obj))
+        let ml_oid = s12_make_media_list(mut vm, media_text, .None)
+        vm.heap.set_prop(rule_obj, "media", .Object(ml_oid))
+        // Create associated child CSSStyleSheet with shared MediaList identity
+        let child_sheet = vm.heap.alloc_object_with_proto(.Some(vm.css_stylesheet_proto))
+        vm.heap.set_prop(child_sheet, "\0is_css_stylesheet", .Bool(true))
+        vm.heap.set_prop(child_sheet, "type", .Str(vm.heap.alloc_str("text/css")))
+        vm.heap.set_prop(child_sheet, "href", .Str(vm.heap.alloc_str(href)))
+        vm.heap.set_prop(child_sheet, "ownerNode", .Null)
+        vm.heap.set_prop(child_sheet, "ownerRule", .Object(rule_obj))
+        vm.heap.set_prop(child_sheet, "title", .Null)
+        vm.heap.set_prop(child_sheet, "disabled", .Bool(false))
+        vm.heap.set_prop(child_sheet, "media", .Object(ml_oid))
+        match parent_sheet {
+            .Some(ps) => vm.heap.set_prop(child_sheet, "parentStyleSheet", .Object(ps))
+            .None => vm.heap.set_prop(child_sheet, "parentStyleSheet", .Null)
+        }
+        let imp_css = s13_decode_data_css_url(href) ?? ""
+        let imp_rs_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.global_obj, "\0css_rule_style_proto") {
+            .Some(.Object(p)) => .Some(p)
+            _ => .None
+        }
+        let imp_rules = if !imp_css.trim().is_empty() {
+            css_build_cssom_rules_ex(mut vm, imp_css, html.ROOT_NODE, imp_rs_proto, 1, .Some(child_sheet), .None, false)
+        } else {
+            []
+        }
+        let imp_aid = css_alloc_rule_list(mut vm, move imp_rules)
+        vm.heap.set_prop(child_sheet, "cssRules", .Array(imp_aid))
+        vm.heap.set_prop(child_sheet, "rules", .Array(imp_aid))
+        vm.heap.set_prop(child_sheet, "\0css_text", .Str(vm.heap.alloc_str(imp_css)))
+        let imp_ins_fn = vm.heap.alloc_native_fn_meta(NAT_SHEET_INSERT_RULE, "insertRule", 1, false)
+        let imp_del_fn = vm.heap.alloc_native_fn_meta(NAT_SHEET_DELETE_RULE, "deleteRule", 1, false)
+        vm.heap.set_prop(child_sheet, "insertRule", .Function(imp_ins_fn))
+        vm.heap.set_prop(child_sheet, "deleteRule", .Function(imp_del_fn))
+        vm.heap.set_prop(rule_obj, "styleSheet", .Object(child_sheet))
         let ct = std.bytes.Bytes.new()
         ct.push_str("@import url(\"$href\")")
         if layer_name is .Some(ln) {
@@ -44960,8 +45694,7 @@ priv fn css_build_cssom_stmt_rule(
         ct.push_byte(';')
         let ct_s = ct.to_str() ?? "$stmt;"
         vm.heap.set_prop(rule_obj, "\0rule_kind", .Str(vm.heap.alloc_str("import")))
-        vm.heap.set_prop(rule_obj, "cssText", .Str(vm.heap.alloc_str(ct_s)))
-        vm.heap.set_prop(rule_obj, "type", .Number(3.0))
+        s13_rule_set_meta(mut vm, rule_obj, 3.0, ct_s)
         css_attach_rule_links(mut vm, rule_obj, parent_sheet, parent_rule)
         return .Some(.Object(rule_obj))
     }
@@ -45003,8 +45736,7 @@ priv fn css_build_cssom_block_rule(
             _ => .None
         }
         let rule_obj = vm.heap.alloc_object_with_proto(sup_proto)
-        vm.heap.set_prop(rule_obj, "conditionText", .Str(vm.heap.alloc_str(cond)))
-        vm.heap.set_prop(rule_obj, "type", .Number(12.0))
+        vm.heap.set_prop(rule_obj, "\0cond_text", .Str(vm.heap.alloc_str(cond)))
         vm.heap.set_prop(rule_obj, "\0rule_kind", .Str(vm.heap.alloc_str("supports")))
         vm.heap.set_prop(rule_obj, "\0at_header", .Str(vm.heap.alloc_str("@supports $cond")))
         if in_style_rule { vm.heap.set_prop(rule_obj, "\0in_style_ctx", .Bool(true)) }
@@ -45012,7 +45744,7 @@ priv fn css_build_cssom_block_rule(
         let inner_rules = css_build_cssom_rules_ex(mut vm, body, snid, rs_proto, depth + 1, parent_sheet, .Some(rule_obj), in_style_rule)
         vm.heap.set_prop(rule_obj, "cssRules", .Array(css_alloc_rule_list(mut vm, move inner_rules)))
         let ct = css_serialize_cssom_rule(vm, rule_obj)
-        vm.heap.set_prop(rule_obj, "cssText", .Str(vm.heap.alloc_str(ct)))
+        s13_rule_set_meta(mut vm, rule_obj, 12.0, ct)
         return .Some(.Object(rule_obj))
     }
     if hlw.starts_with("@media") {
@@ -45022,21 +45754,19 @@ priv fn css_build_cssom_block_rule(
             _ => .None
         }
         let rule_obj = vm.heap.alloc_object_with_proto(med_proto)
-        let media_obj = vm.heap.alloc_object()
-        vm.heap.set_prop(media_obj, "mediaText", .Str(vm.heap.alloc_str(cond)))
+        let media_obj = s12_make_media_list(mut vm, cond, .None)
         vm.heap.set_prop(media_obj, "\0owner_media_rule", .Object(rule_obj))
         vm.heap.set_prop(rule_obj, "media", .Object(media_obj))
-        vm.heap.set_prop(rule_obj, "conditionText", .Str(vm.heap.alloc_str(cond)))
-        vm.heap.set_prop(rule_obj, "type", .Number(4.0))
+        vm.heap.set_prop(rule_obj, "\0cond_text", .Str(vm.heap.alloc_str(cond)))
         vm.heap.set_prop(rule_obj, "\0rule_kind", .Str(vm.heap.alloc_str("media")))
-        let at_hdr = if cond.is_empty() { "@media" } else { "@media $cond" }
+        let at_hdr = if cond.is_empty() { "@media " } else { "@media $cond" }
         vm.heap.set_prop(rule_obj, "\0at_header", .Str(vm.heap.alloc_str(at_hdr)))
         if in_style_rule { vm.heap.set_prop(rule_obj, "\0in_style_ctx", .Bool(true)) }
         css_attach_rule_links(mut vm, rule_obj, parent_sheet, parent_rule)
         let inner_rules = css_build_cssom_rules_ex(mut vm, body, snid, rs_proto, depth + 1, parent_sheet, .Some(rule_obj), in_style_rule)
         vm.heap.set_prop(rule_obj, "cssRules", .Array(css_alloc_rule_list(mut vm, move inner_rules)))
         let ct = css_serialize_cssom_rule(vm, rule_obj)
-        vm.heap.set_prop(rule_obj, "cssText", .Str(vm.heap.alloc_str(ct)))
+        s13_rule_set_meta(mut vm, rule_obj, 4.0, ct)
         return .Some(.Object(rule_obj))
     }
     if hlw.starts_with("@container") {
@@ -45063,8 +45793,7 @@ priv fn css_build_cssom_block_rule(
         vm.heap.set_prop(rule_obj, "conditions", .Array(vm.heap.alloc_array_with(move cond_objs)))
         vm.heap.set_prop(rule_obj, "containerName", .Str(vm.heap.alloc_str(single_name)))
         vm.heap.set_prop(rule_obj, "containerQuery", .Str(vm.heap.alloc_str(single_query)))
-        vm.heap.set_prop(rule_obj, "conditionText", .Str(vm.heap.alloc_str(full_cond)))
-        vm.heap.set_prop(rule_obj, "type", .Number(0.0))
+        vm.heap.set_prop(rule_obj, "\0cond_text", .Str(vm.heap.alloc_str(full_cond)))
         vm.heap.set_prop(rule_obj, "\0rule_kind", .Str(vm.heap.alloc_str("container")))
         vm.heap.set_prop(rule_obj, "\0at_header", .Str(vm.heap.alloc_str("@container $full_cond")))
         if in_style_rule { vm.heap.set_prop(rule_obj, "\0in_style_ctx", .Bool(true)) }
@@ -45072,7 +45801,7 @@ priv fn css_build_cssom_block_rule(
         let inner_rules = css_build_cssom_rules_ex(mut vm, body, snid, rs_proto, depth + 1, parent_sheet, .Some(rule_obj), in_style_rule)
         vm.heap.set_prop(rule_obj, "cssRules", .Array(css_alloc_rule_list(mut vm, move inner_rules)))
         let ct = css_serialize_cssom_rule(vm, rule_obj)
-        vm.heap.set_prop(rule_obj, "cssText", .Str(vm.heap.alloc_str(ct)))
+        s13_rule_set_meta(mut vm, rule_obj, 0.0, ct)
         return .Some(.Object(rule_obj))
     }
     if hlw.starts_with("@scope") {
@@ -45103,7 +45832,6 @@ priv fn css_build_cssom_block_rule(
             .None => vm.heap.set_prop(rule_obj, "end", .Null)
         }
         let hdr_s = at_hdr.to_str() ?? "@scope"
-        vm.heap.set_prop(rule_obj, "type", .Number(0.0))
         vm.heap.set_prop(rule_obj, "\0rule_kind", .Str(vm.heap.alloc_str("scope")))
         vm.heap.set_prop(rule_obj, "\0at_header", .Str(vm.heap.alloc_str(hdr_s)))
         vm.heap.set_prop(rule_obj, "\0is_scope_rule", .Bool(true))
@@ -45112,7 +45840,7 @@ priv fn css_build_cssom_block_rule(
         let inner_rules = css_build_cssom_rules_ex(mut vm, body, snid, rs_proto, depth + 1, parent_sheet, .Some(rule_obj), false)
         vm.heap.set_prop(rule_obj, "cssRules", .Array(css_alloc_rule_list(mut vm, move inner_rules)))
         let ct = css_serialize_cssom_rule(vm, rule_obj)
-        vm.heap.set_prop(rule_obj, "cssText", .Str(vm.heap.alloc_str(ct)))
+        s13_rule_set_meta(mut vm, rule_obj, 0.0, ct)
         return .Some(.Object(rule_obj))
     }
     if hlw.starts_with("@layer") {
@@ -45127,7 +45855,6 @@ priv fn css_build_cssom_block_rule(
         }
         let rule_obj = vm.heap.alloc_object_with_proto(lb_proto)
         vm.heap.set_prop(rule_obj, "name", .Str(vm.heap.alloc_str(lname)))
-        vm.heap.set_prop(rule_obj, "type", .Number(0.0))
         vm.heap.set_prop(rule_obj, "\0rule_kind", .Str(vm.heap.alloc_str("layer_block")))
         let at_hdr = if lname.is_empty() { "@layer" } else { "@layer $lname" }
         vm.heap.set_prop(rule_obj, "\0at_header", .Str(vm.heap.alloc_str(at_hdr)))
@@ -45136,7 +45863,7 @@ priv fn css_build_cssom_block_rule(
         let inner_rules = css_build_cssom_rules_ex(mut vm, body, snid, rs_proto, depth + 1, parent_sheet, .Some(rule_obj), in_style_rule)
         vm.heap.set_prop(rule_obj, "cssRules", .Array(css_alloc_rule_list(mut vm, move inner_rules)))
         let ct = css_serialize_cssom_rule(vm, rule_obj)
-        vm.heap.set_prop(rule_obj, "cssText", .Str(vm.heap.alloc_str(ct)))
+        s13_rule_set_meta(mut vm, rule_obj, 0.0, ct)
         return .Some(.Object(rule_obj))
     }
     if hlw.starts_with("@position-try") {
@@ -45149,7 +45876,6 @@ priv fn css_build_cssom_block_rule(
         }
         let rule_obj = vm.heap.alloc_object_with_proto(pt_proto)
         vm.heap.set_prop(rule_obj, "name", .Str(vm.heap.alloc_str(nm)))
-        vm.heap.set_prop(rule_obj, "type", .Number(0.0))
         vm.heap.set_prop(rule_obj, "\0rule_kind", .Str(vm.heap.alloc_str("position_try")))
         let st_obj = vm.heap.alloc_object_with_proto(rs_proto)
         vm.heap.set_prop(st_obj, "\0own_decls", .Bool(true))
@@ -45169,59 +45895,132 @@ priv fn css_build_cssom_block_rule(
         vm.heap.set_prop(st_obj, "\0decls_text", .Str(vm.heap.alloc_str(dtxt)))
         vm.heap.set_prop(st_obj, "length", .Number(decl_pairs.len().to_f64()))
         vm.heap.set_prop(rule_obj, "style", .Object(st_obj))
-        vm.heap.set_prop(rule_obj, "cssText", .Str(vm.heap.alloc_str("@position-try $nm { $dtxt }")))
+        s13_rule_set_meta(mut vm, rule_obj, 0.0, "@position-try $nm { $dtxt }")
         css_attach_rule_links(mut vm, rule_obj, parent_sheet, parent_rule)
         return .Some(.Object(rule_obj))
     }
-    if hlw.starts_with("@page") || hlw.starts_with("@font-face") {
+    if hlw.starts_with("@page") {
         if in_style_rule { return .None }
-        let rule_obj = vm.heap.alloc_object()
-        let st_obj = vm.heap.alloc_object()
-        let pairs = css_parse_decl_block_pairs(body)
-        for (k, v) in pairs {
-            if css_descriptor_has_forbidden_fn(v) { continue }
+        let page_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.global_obj, "\0css_page_rule_proto") {
+            .Some(.Object(p)) => .Some(p)
+            _ => .None
+        }
+        let rule_obj = vm.heap.alloc_object_with_proto(page_proto)
+        let sel = if header.len() > 5 { { let v: view str = header[5..header.len()]; v.to_owned().trim() } } else { "" }
+        vm.heap.set_prop(rule_obj, "selectorText", .Str(vm.heap.alloc_str(sel)))
+        let st_obj = vm.heap.alloc_object_with_proto(rs_proto)
+        vm.heap.set_prop(st_obj, "\0own_decls", .Bool(true))
+        vm.heap.set_prop(st_obj, "\0is_page_rule", .Bool(true))
+        vm.heap.set_prop(st_obj, "\0owner_rule", .Object(rule_obj))
+        let kept: Vec<(str, str)> = []
+        for (k, v) in css_parse_decl_block_pairs(body) {
+            if css_descriptor_has_forbidden_fn(v) || s13_is_page_disallowed_prop(k) { continue }
+            kept.push((k.clone(), v.clone()))
             let vs = vm.heap.alloc_str(v)
             vm.heap.set_prop(st_obj, k, .Str(vs))
             let camel = css_kebab_to_camel(k)
             if camel != k { vm.heap.set_prop(st_obj, camel, .Str(vs)) }
         }
+        let dtxt = css_format_decl_pairs(kept)
+        vm.heap.set_prop(st_obj, "\0decls_text", .Str(vm.heap.alloc_str(dtxt)))
+        vm.heap.set_prop(st_obj, "length", .Number(kept.len().to_f64()))
         vm.heap.set_prop(rule_obj, "style", .Object(st_obj))
+        vm.heap.set_prop(rule_obj, "cssRules", .Array(css_alloc_rule_list(mut vm, [])))
+        let hdr_s = if sel.is_empty() { "@page" } else { "@page $sel" }
+        let ct = if dtxt.is_empty() { "$hdr_s { }" } else { "$hdr_s { $dtxt }" }
+        s13_rule_set_meta(mut vm, rule_obj, 6.0, ct)
+        css_attach_rule_links(mut vm, rule_obj, parent_sheet, parent_rule)
+        return .Some(.Object(rule_obj))
+    }
+    if hlw.starts_with("@font-face") {
+        if in_style_rule { return .None }
+        let ff_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.global_obj, "\0css_font_face_rule_proto") {
+            .Some(.Object(p)) => .Some(p)
+            _ => .None
+        }
+        let rule_obj = vm.heap.alloc_object_with_proto(ff_proto)
+        let st_obj = vm.heap.alloc_object_with_proto(rs_proto)
+        set_to_string_tag(mut vm.heap, st_obj, vm.sym_to_string_tag, "CSSFontFaceDescriptors")
+        vm.heap.set_prop(st_obj, "\0own_decls", .Bool(true))
+        vm.heap.set_prop(st_obj, "\0owner_rule", .Object(rule_obj))
+        let kept: Vec<(str, str)> = []
+        for (k, v) in css_parse_decl_block_pairs(body) {
+            if css_descriptor_has_forbidden_fn(v) { continue }
+            let (_, has_imp) = strip_css_important(v)
+            if has_imp { continue }
+            let qv = s13_quote_unquoted_css_urls(v)
+            kept.push((k.clone(), qv.clone()))
+            let vs = vm.heap.alloc_str(qv)
+            vm.heap.set_prop(st_obj, k, .Str(vs))
+            let camel = css_kebab_to_camel(k)
+            if camel != k { vm.heap.set_prop(st_obj, camel, .Str(vs)) }
+        }
+        let dtxt = css_format_decl_pairs(kept)
+        vm.heap.set_prop(st_obj, "\0decls_text", .Str(vm.heap.alloc_str(dtxt)))
+        vm.heap.set_prop(st_obj, "length", .Number(kept.len().to_f64()))
+        vm.heap.set_prop(rule_obj, "style", .Object(st_obj))
+        let ct = if dtxt.is_empty() { "@font-face { }" } else { "@font-face { $dtxt }" }
+        s13_rule_set_meta(mut vm, rule_obj, 5.0, ct)
         css_attach_rule_links(mut vm, rule_obj, parent_sheet, parent_rule)
         return .Some(.Object(rule_obj))
     }
     if hlw.starts_with("@font-palette-values") {
         let nm = if header.len() > 20 { { let v: view str = header[20..header.len()]; v.to_owned().trim() } } else { "" }
-        let rule_obj = vm.heap.alloc_object()
+        let fp_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.global_obj, "\0css_font_palette_values_rule_proto") {
+            .Some(.Object(p)) => .Some(p)
+            _ => .None
+        }
+        let rule_obj = vm.heap.alloc_object_with_proto(fp_proto)
         vm.heap.set_prop(rule_obj, "name", .Str(vm.heap.alloc_str(nm)))
+        let kept: Vec<(str, str)> = []
         let pairs = css_parse_decl_block_pairs(body)
         for (k, v) in pairs {
             if css_descriptor_has_forbidden_fn(v) { continue }
+            kept.push((k.clone(), v.clone()))
             let camel = css_kebab_to_camel(k)
             vm.heap.set_prop(rule_obj, camel, .Str(vm.heap.alloc_str(v)))
         }
+        let dtxt = css_format_decl_pairs(kept)
+        let ct = if dtxt.is_empty() { "@font-palette-values $nm { }" } else { "@font-palette-values $nm { $dtxt }" }
+        s13_rule_set_meta(mut vm, rule_obj, 0.0, ct)
         css_attach_rule_links(mut vm, rule_obj, parent_sheet, parent_rule)
         return .Some(.Object(rule_obj))
     }
     if hlw.starts_with("@counter-style") {
         let nm = if header.len() > 14 { { let v: view str = header[14..header.len()]; v.to_owned().trim() } } else { "" }
-        let rule_obj = vm.heap.alloc_object()
+        let cs_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.global_obj, "\0css_counter_style_rule_proto") {
+            .Some(.Object(p)) => .Some(p)
+            _ => .None
+        }
+        let rule_obj = vm.heap.alloc_object_with_proto(cs_proto)
         vm.heap.set_prop(rule_obj, "name", .Str(vm.heap.alloc_str(nm)))
+        let kept: Vec<(str, str)> = []
         let pairs = css_parse_decl_block_pairs(body)
         for (k, v) in pairs {
             if css_descriptor_has_forbidden_fn(v) { continue }
+            let (_, has_imp) = strip_css_important(v)
+            if has_imp { continue }
             let vlw = std.text.ascii_lower_str(v)
             if (k == "negative" || k == "prefix" || k == "suffix" || k == "pad" || k == "symbols") && vlw.contains("linear-gradient(") {
                 continue
             }
+            kept.push((k.clone(), v.clone()))
             let camel = css_kebab_to_camel(k)
             vm.heap.set_prop(rule_obj, camel, .Str(vm.heap.alloc_str(v)))
         }
+        let dtxt = css_format_decl_pairs(kept)
+        let ct = if dtxt.is_empty() { "@counter-style $nm { }" } else { "@counter-style $nm { $dtxt }" }
+        s13_rule_set_meta(mut vm, rule_obj, 11.0, ct)
         css_attach_rule_links(mut vm, rule_obj, parent_sheet, parent_rule)
         return .Some(.Object(rule_obj))
     }
     if hlw.starts_with("@font-feature-values") {
         let fam = if header.len() > 20 { { let v: view str = header[20..header.len()]; v.to_owned().trim() } } else { "" }
-        let rule_obj = vm.heap.alloc_object()
+        let ffv_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.global_obj, "\0css_font_feature_values_rule_proto") {
+            .Some(.Object(p)) => .Some(p)
+            _ => .None
+        }
+        let rule_obj = vm.heap.alloc_object_with_proto(ffv_proto)
         vm.heap.set_prop(rule_obj, "fontFamily", .Str(vm.heap.alloc_str(fam)))
         let swash_map = vm.heap.alloc_map()
         let bi: u64 = 0
@@ -45263,12 +46062,31 @@ priv fn css_build_cssom_block_rule(
             }
         }
         vm.heap.set_prop(rule_obj, "swash", .Map(swash_map))
+        s13_rule_set_meta(mut vm, rule_obj, 14.0, "@font-feature-values $fam { }")
         css_attach_rule_links(mut vm, rule_obj, parent_sheet, parent_rule)
+        return .Some(.Object(rule_obj))
+    }
+    if hlw == "@starting-style" || hlw.starts_with("@starting-style ") {
+        let rest_ss = if header.len() > 15 { { let v: view str = header[15..header.len()]; v.to_owned().trim() } } else { "" }
+        if !rest_ss.is_empty() { return .None }
+        let ss_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.global_obj, "\0css_starting_style_rule_proto") {
+            .Some(.Object(p)) => .Some(p)
+            _ => .None
+        }
+        let rule_obj = vm.heap.alloc_object_with_proto(ss_proto)
+        vm.heap.set_prop(rule_obj, "\0rule_kind", .Str(vm.heap.alloc_str("starting_style")))
+        vm.heap.set_prop(rule_obj, "\0at_header", .Str(vm.heap.alloc_str("@starting-style")))
+        if in_style_rule { vm.heap.set_prop(rule_obj, "\0in_style_ctx", .Bool(true)) }
+        css_attach_rule_links(mut vm, rule_obj, parent_sheet, parent_rule)
+        let inner_rules = css_build_cssom_rules_ex(mut vm, body, snid, rs_proto, depth + 1, parent_sheet, .Some(rule_obj), in_style_rule)
+        vm.heap.set_prop(rule_obj, "cssRules", .Array(css_alloc_rule_list(mut vm, move inner_rules)))
+        let ct = css_serialize_cssom_rule(vm, rule_obj)
+        s13_rule_set_meta(mut vm, rule_obj, 0.0, ct)
         return .Some(.Object(rule_obj))
     }
     if hlw.starts_with("@") {
         let rule_obj = vm.heap.alloc_object()
-        vm.heap.set_prop(rule_obj, "cssText", .Str(vm.heap.alloc_str("$header { $body }")))
+        s13_rule_set_meta(mut vm, rule_obj, 0.0, "$header { $body }")
         css_attach_rule_links(mut vm, rule_obj, parent_sheet, parent_rule)
         return .Some(.Object(rule_obj))
     }
@@ -45299,7 +46117,6 @@ priv fn css_build_cssom_block_rule(
     vm.heap.set_prop(rule_obj, "\0selector_text", .Str(vm.heap.alloc_str(norm_sel)))
     vm.heap.set_prop(rule_obj, "\0rule_kind", .Str(vm.heap.alloc_str("style")))
     vm.heap.set_prop(rule_obj, "\0in_style_ctx", .Bool(true))
-    vm.heap.set_prop(rule_obj, "type", .Number(1.0))
     css_attach_rule_links(mut vm, rule_obj, parent_sheet, parent_rule)
 
     let chunks = css_scan_style_body_chunks(body)
@@ -45354,7 +46171,7 @@ priv fn css_build_cssom_block_rule(
     vm.heap.set_prop(rule_obj, "\0style_obj", .Object(st_obj))
     vm.heap.set_prop(rule_obj, "cssRules", .Array(css_alloc_rule_list(mut vm, move nested_rules)))
     let ct = css_serialize_cssom_rule(vm, rule_obj)
-    vm.heap.set_prop(rule_obj, "cssText", .Str(vm.heap.alloc_str(ct)))
+    s13_rule_set_meta(mut vm, rule_obj, 1.0, ct)
     .Some(.Object(rule_obj))
 }
 
