@@ -2030,6 +2030,21 @@ priv fn structured_clone_val_ext(
                 if vm.heap.objects[idx].proto == .Some(vm.message_port_proto) {
                     fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "MessagePort could not be cloned"))
                 }
+                if vm.heap.get_own_prop(oid, "\0is_video_frame") is .Some(.Bool(true)) {
+                    if vm.heap.get_own_prop(oid, "\0vf_closed") is .Some(.Bool(true)) {
+                        fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Cannot clone a closed VideoFrame"))
+                    }
+                    let vf_proto = vm.heap.objects[idx].proto
+                    let new_vf = vm.heap.alloc_object_with_proto(vf_proto)
+                    vm.heap.set_prop(new_vf, "\0is_video_frame", .Bool(true))
+                    vm.heap.set_prop(new_vf, "\0vf_closed", .Bool(false))
+                    if vm.heap.get_own_prop(oid, "\0vf_format") is .Some(fv) { vm.heap.set_prop(new_vf, "\0vf_format", fv) }
+                    if vm.heap.get_own_prop(oid, "\0vf_timestamp") is .Some(tv) { vm.heap.set_prop(new_vf, "\0vf_timestamp", tv) }
+                    if vm.heap.get_own_prop(oid, "\0vf_coded_width") is .Some(wv) { vm.heap.set_prop(new_vf, "\0vf_coded_width", wv) }
+                    if vm.heap.get_own_prop(oid, "\0vf_coded_height") is .Some(hv) { vm.heap.set_prop(new_vf, "\0vf_coded_height", hv) }
+                    seen.insert(sk, .Object(new_vf))
+                    return .Object(new_vf)
+                }
                 // Boxed primitives: Boolean, String, Number, BigInt (Symbol object throws DataCloneError)
                 if vm.heap.get_own_prop(oid, "\0prim") is .Some(pv) {
                     if pv is .Symbol(_) {
@@ -2812,6 +2827,8 @@ priv fn call_ext_native(
         let transfer_list: Vec<BufferId> = []
         let transfer_ports: Map<u32, ObjId> = Map.new()
         let transfer_port_pairs: Vec<(ObjId, ObjId)> = []
+        let transfer_vfs: Set<u32> = Set.new()
+        let transfer_vf_list: Vec<ObjId> = []
         if args.len() >= 2 && !(args[1] is .Undefined) && !(args[1] is .Null) {
             if !is_js_object_like(args[1]) {
                 fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "structuredClone options must be an object"))
@@ -2846,6 +2863,15 @@ priv fn call_ext_native(
                         vm.heap.set_prop(new_port, "onmessage", .Null)
                         transfer_ports.insert(poid.raw, new_port)
                         transfer_port_pairs.push((poid, new_port))
+                    } else if item is .Object(vfoid) && vm.heap.get_own_prop(vfoid, "\0is_video_frame") is .Some(.Bool(true)) {
+                        if transfer_vfs.contains(vfoid.raw) {
+                            fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Duplicate VideoFrame in transfer list"))
+                        }
+                        if vm.heap.get_own_prop(vfoid, "\0vf_closed") is .Some(.Bool(true)) {
+                            fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Cannot transfer a closed VideoFrame"))
+                        }
+                        let _ = transfer_vfs.insert(vfoid.raw)
+                        transfer_vf_list.push(vfoid)
                     } else {
                         fail ExecError.JsThrow(make_dom_exception(mut vm, "DataCloneError", "Transfer list item is not transferable"))
                     }
@@ -2889,6 +2915,10 @@ priv fn call_ext_native(
             vm.heap.set_prop(old_p, "\0detached", .Bool(true))
             vm.heap.set_prop(old_p, "\0closed", .Bool(true))
             vm.heap.set_prop(old_p, "\0peer", .Null)
+        }
+        // Close all transferred VideoFrames after successful clone
+        for vfoid in transfer_vf_list {
+            vm.heap.set_prop(vfoid, "\0vf_closed", .Bool(true))
         }
         return .Some(cloned)
     }
@@ -2966,16 +2996,57 @@ priv fn call_ext_native(
             character_data_old_value
             attribute_filter
         }
-        let updated = for i in 0..vm.mutation_observers[idx].targets.len() {
-            if vm.mutation_observers[idx].targets[i].target == target {
+        let old_reg_opt: Option<MutationTargetReg> = .None
+        let updated_idx: Option<u64> = .None
+        for i in 0..vm.mutation_observers[idx].targets.len() {
+            if !vm.mutation_observers[idx].targets[i].is_transient
+                && vm.mutation_observers[idx].targets[i].target == target
+            {
+                old_reg_opt = .Some(vm.mutation_observers[idx].targets[i].clone())
                 vm.mutation_observers[idx].targets[i] = reg.clone()
-                break true
+                updated_idx = .Some(i)
+                break
             }
-        } else {
-            false
         }
-        if !updated {
+        if updated_idx.is_none() {
             vm.mutation_observers[idx].targets.push(move reg)
+        }
+        // WHATWG DOM §4.3.1 observe() step 7.1: remove transient registered observers
+        // whose observer is this and whose source was the replaced registration.
+        if old_reg_opt is .Some(old_reg) && old_reg.subtree {
+            let has_other_same_subtree = for j in 0..vm.mutation_observers[idx].targets.len() {
+                if updated_idx == .Some(j) { continue }
+                let cand = vm.mutation_observers[idx].targets[j]
+                if !cand.is_transient
+                    && cand.subtree
+                    && cand.child_list == old_reg.child_list
+                    && cand.attributes == old_reg.attributes
+                    && cand.character_data == old_reg.character_data
+                    && cand.attribute_old_value == old_reg.attribute_old_value
+                    && cand.character_data_old_value == old_reg.character_data_old_value
+                    && cand.attribute_filter == old_reg.attribute_filter
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !has_other_same_subtree {
+                let kept: Vec<MutationTargetReg> = []
+                for tr in vm.mutation_observers[idx].targets {
+                    let drop_it = tr.is_transient
+                        && tr.child_list == old_reg.child_list
+                        && tr.attributes == old_reg.attributes
+                        && tr.character_data == old_reg.character_data
+                        && tr.attribute_old_value == old_reg.attribute_old_value
+                        && tr.character_data_old_value == old_reg.character_data_old_value
+                        && tr.attribute_filter == old_reg.attribute_filter
+                    if !drop_it {
+                        kept.push(tr.clone())
+                    }
+                }
+                vm.mutation_observers[idx].targets = move kept
+            }
         }
         return .Some(.Undefined)
     }
