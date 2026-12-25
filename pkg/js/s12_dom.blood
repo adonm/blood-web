@@ -174,7 +174,10 @@ priv fn s12_define_iface(
     arity: u32,
     parent_proto: Option<ObjId>,
 ) -> (FnId, ObjId, ObjId) {
-    let proto = heap.alloc_object_with_proto(parent_proto)
+    let proto = match parent_proto {
+        .Some(pp) => heap.alloc_object_with_proto(.Some(pp))
+        .None => heap.alloc_object()
+    }
     set_to_string_tag(mut heap, proto, sym_tag, name)
     let ctor = bind_native_global_meta(mut heap, global_env, name, nat_id, arity, true)
     heap.set_prop(global_obj, name, .Function(ctor))
@@ -187,7 +190,7 @@ priv fn s12_define_iface(
     (ctor, ctor_props, proto)
 }
 
-priv fn install_s12_dom_extensions(mut heap: Heap, sym_tag: SymId) {
+priv fn install_s12_dom_extensions(mut heap: Heap, sym_tag: SymId, sym_iter: SymId) {
     if heap.envs.is_empty() { return }
     let global_env = EnvId { raw: 0 }
     let .Some(.Object(global_obj)) = heap.env_get(global_env, "window") else { return }
@@ -387,13 +390,8 @@ priv fn install_s12_dom_extensions(mut heap: Heap, sym_tag: SymId) {
     bind_builtin_method(mut heap, css_proto, "keys", NAT_S12_CSS_KEYS, 0)
     bind_builtin_method(mut heap, css_proto, "values", NAT_S12_CSS_VALUES, 0)
     let css_vals = heap.get_own_prop(css_proto, "values") ?? .Undefined
-    if heap.env_get(global_env, "Symbol") is .Some(.Function(sym_fn)) {
-        let sp = heap.ensure_fn_props(sym_fn)
-        if heap.get_own_prop(sp, "iterator") is .Some(.Symbol(sym_iter)) {
-            heap.set_prop(css_proto, "\0sym:${sym_iter.raw}", css_vals)
-            heap.set_prop_meta(css_proto, "\0sym:${sym_iter.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
-        }
-    }
+    heap.set_prop(css_proto, "\0sym:${sym_iter.raw}", css_vals)
+    heap.set_prop_meta(css_proto, "\0sym:${sym_iter.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
 
     // CustomElementRegistry.prototype.getName & main window registry linkage
     if lookup_global_ctor_proto(mut heap, global_env, "CustomElementRegistry") is .Some((_, _, cer_proto)) {
@@ -686,6 +684,12 @@ priv fn s12_attach_shadow(
     let delegates_focus = (get_member(mut vm, .Object(opts_oid), "delegatesFocus", mut dom, has_dom)?).is_truthy(vm.heap)
     let clonable = (get_member(mut vm, .Object(opts_oid), "clonable", mut dom, has_dom)?).is_truthy(vm.heap)
     let serializable = (get_member(mut vm, .Object(opts_oid), "serializable", mut dom, has_dom)?).is_truthy(vm.heap)
+    let rt_val = get_member(mut vm, .Object(opts_oid), "referenceTarget", mut dom, has_dom)?
+    let ref_target_opt: Option<str> = if rt_val is .Undefined || rt_val is .Null {
+        .None
+    } else {
+        .Some(to_string_vm(mut vm, rt_val, mut dom, has_dom)?)
+    }
     let cer_init_v = get_member(mut vm, .Object(opts_oid), "customElementRegistry", mut dom, has_dom)?
     let has_explicit_cer = !(cer_init_v is .Undefined)
     let explicit_cer_opt: Option<ObjId> = if !has_explicit_cer {
@@ -693,6 +697,7 @@ priv fn s12_attach_shadow(
     } else if cer_init_v is .Null {
         .None
     } else if s13_is_ce_registry_obj(vm, cer_init_v) is .Some(cer_o) {
+        s14_validate_cer_for_doc(mut vm, cer_o, dom_owner_doc_oid(vm, nid))?
         .Some(cer_o)
     } else {
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "customElementRegistry must be a CustomElementRegistry or null"))
@@ -746,6 +751,7 @@ priv fn s12_attach_shadow(
     dom.nodes[sr.index()].shadow_clonable = clonable
     dom.nodes[sr.index()].shadow_serializable = serializable
     dom.nodes[sr.index()].shadow_declarative = false
+    dom.nodes[sr.index()].shadow_reference_target = move ref_target_opt
     vm.node_owner_doc.insert(sr.raw, dom_owner_doc_oid(vm, nid))
     vm.shadow_roots.insert(nid.raw, sr)
     vm.shadow_root_hosts.insert(sr.raw, nid)
@@ -1012,6 +1018,10 @@ priv fn s12_escape_html_attr(s: str, mut out: std.bytes.Bytes) {
             out.push_str("&amp;")
         } else if b == '"' {
             out.push_str("&quot;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
         } else if b == 0xC2u8 && i + 1 < n && s.byte(i + 1) == 0xA0u8 {
             out.push_str("&nbsp;")
             i += 2
@@ -1053,12 +1063,19 @@ priv fn s12_serialize_children_with_shadows(
             .Element(el) => {
                 out.push_byte('<')
                 out.push_str(el.tag)
+                let has_cer_attr = false
                 for a in el.attrs {
+                    if a.name == "customelementregistry" { has_cer_attr = true }
                     out.push_byte(' ')
                     out.push_str(a.name)
                     out.push_str("=\"")
                     s12_escape_html_attr(a.value, mut out)
                     out.push_byte('"')
+                }
+                if el.is_html_namespace() && !has_cer_attr && s13_node_effective_cer(vm, dom, cid).is_none() {
+                    if s13_node_effective_cer(vm, dom, parent).is_some() {
+                        out.push_str(" customelementregistry=\"\"")
+                    }
                 }
                 out.push_byte('>')
                 let is_html = el.is_html_namespace()
@@ -1085,6 +1102,19 @@ priv fn s12_serialize_children_with_shadows(
                         }
                         if s12_sr_clonable(vm, dom, sr) {
                             out.push_str(" shadowrootclonable=\"\"")
+                        }
+                        if s14_sr_reference_target(vm, dom, sr) is .Some(rt) {
+                            out.push_str(" shadowrootreferencetarget=\"")
+                            s12_escape_html_attr(rt, mut out)
+                            out.push_byte('"')
+                        }
+                        let sr_cer = s13_node_effective_cer(vm, dom, sr)
+                        let sr_has_scoped_or_null_cer = match sr_cer {
+                            .None => true
+                            .Some(c) => s13_cer_is_scoped(vm, c)
+                        }
+                        if sr_has_scoped_or_null_cer {
+                            out.push_str(" shadowrootcustomelementregistry=\"\"")
                         }
                         out.push_byte('>')
                         s12_serialize_children_with_shadows(
@@ -1176,6 +1206,19 @@ priv fn s12_get_html(
                 }
                 if s12_sr_clonable(vm, dom, sr) {
                     out.push_str(" shadowrootclonable=\"\"")
+                }
+                if s14_sr_reference_target(vm, dom, sr) is .Some(rt) {
+                    out.push_str(" shadowrootreferencetarget=\"")
+                    s12_escape_html_attr(rt, mut out)
+                    out.push_byte('"')
+                }
+                let sr_cer = s13_node_effective_cer(vm, dom, sr)
+                let sr_has_scoped_or_null_cer = match sr_cer {
+                    .None => true
+                    .Some(c) => s13_cer_is_scoped(vm, c)
+                }
+                if sr_has_scoped_or_null_cer {
+                    out.push_str(" shadowrootcustomelementregistry=\"\"")
                 }
                 out.push_byte('>')
                 s12_serialize_children_with_shadows(
@@ -2460,6 +2503,10 @@ priv fn call_s12_dom_native(
         let html_str = to_string_vm(mut vm, args[0], mut dom, has_dom)?
         if has_dom {
             s12_set_html_unsafe(mut vm, nid, html_str, mut dom)
+            let is_conn = dom_is_shadow_connected(vm, dom, nid)
+            for c in dom.children_ids(nid) {
+                ce_upgrade_subtree(mut vm, mut dom, c, is_conn)?
+            }
         }
         return .Some(.Undefined)
     }
@@ -2561,7 +2608,7 @@ priv fn call_s12_dom_native(
     if native_id == NAT_S12_SR_STYLE_SHEETS_GET {
         let sheets: Vec<Value> = []
         if has_dom {
-            if js_value_to_dom_node(vm, receiver) is .Some(sr_nid) {
+            if js_value_to_dom_node(vm, receiver) is .Some(sr_nid) && dom_is_shadow_connected(vm, dom, sr_nid) {
                 let rs_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.global_obj, "\0css_rule_style_proto") {
                     .Some(.Object(p)) => .Some(p)
                     _ => .None
@@ -2579,9 +2626,10 @@ priv fn call_s12_dom_native(
     if native_id == NAT_S12_SR_ACTIVE_ELEMENT_GET {
         if !has_dom { return .Some(.Null) }
         let .Some(sr_nid) = js_value_to_dom_node(vm, receiver) else { return .Some(.Null) }
+        if !dom_is_shadow_connected(vm, dom, sr_nid) { return .Some(.Null) }
         if vm.heap.get_own_prop(vm.global_obj, "\0active_el_nid") is .Some(.Number(nf)) {
             let ae = html.NodeId { raw: nf.to_u32() }
-            if s12_is_shadow_including_ancestor(vm, dom, sr_nid, ae) && ae != sr_nid {
+            if dom_is_shadow_connected(vm, dom, ae) && s12_is_shadow_including_ancestor(vm, dom, sr_nid, ae) && ae != sr_nid {
                 return .Some(.DomNode(s12_retarget_against(vm, dom, ae, sr_nid)))
             }
         }
@@ -2682,6 +2730,7 @@ priv struct IoTargetRecord {
     prev_threshold_idx: i32 = -1
     prev_is_visible: bool = false
     last_notify_ms: f64 = -1.0e9
+    last_eval_epoch: u64 = 0
 }
 
 priv struct IntersectionObserverData {
@@ -3096,18 +3145,27 @@ priv fn s12_is_display_none_or_disconnected(vm: Vm, dom: html.Arena, nid: html.N
     if root != html.ROOT_NODE && vm.sub_documents.lookup(root.raw).is_none() {
         return true
     }
-    let rules = collect_document_css_rules_for_root(vm, dom, root)
     let cur: Option<html.NodeId> = .Some(nid)
     let guard: u32 = 0
     while cur is .Some(cn) && guard < 128 {
         guard += 1
         if cn.index() >= dom.nodes.len() { break }
         if dom.nodes[cn.index()].kind is .Element(_) {
-            let disp = compute_element_css_prop_inner(vm, dom, cn, .None, "display", rules, 0)
+            let cn_tree = dom_get_root_node(vm, dom, cn, false)
+            let cn_rules = collect_document_css_rules_for_root(vm, dom, cn_tree)
+            let disp = compute_element_css_prop_inner(vm, dom, cn, .None, "display", cn_rules, 0)
             if disp == "none" { return true }
         }
         if dom.nodes[cn.index()].parent is .Some(p) {
-            cur = .Some(p)
+            if dom_shadow_root_of_host(vm, dom, p).is_some() {
+                if dom_assigned_slot_for(vm, dom, cn) is .Some(sl) {
+                    cur = .Some(sl)
+                } else {
+                    return true
+                }
+            } else {
+                cur = .Some(p)
+            }
         } else if dom_is_shadow_root_in(vm, dom, cn) {
             cur = dom_shadow_host_of(vm, dom, cn)
         } else {
@@ -3138,6 +3196,15 @@ priv fn s12_element_client_rect(
     let rh = m.height.to_f64()
     let root = dom_get_root_node(vm, dom, nid, true)
     let rules = collect_document_css_rules_for_root(vm, dom, root)
+    if dom.nodes[nid.index()].kind is .Element(_) {
+        let cv_self = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, dom, nid, .None, "content-visibility", rules, 0).trim())
+        if cv_self == "hidden" {
+            let cmap_cv = css_collect_element_cascaded_map(dom, nid, .None, rules)
+            if cmap_cv.lookup("height").is_none() && cmap_cv.lookup("min-height").is_none() {
+                rh = 0.0
+            }
+        }
+    }
     let cur: Option<html.NodeId> = .Some(nid)
     let guard: u32 = 0
     while cur is .Some(cn) && guard < 128 {
@@ -3152,11 +3219,7 @@ priv fn s12_element_client_rect(
                 compute_element_css_prop_inner(vm, dom, cn, .None, "transform", rules, 0)
             }
             if !tf.is_empty() && tf != "none" {
-                let tf_low = std.text.ascii_lower_str(tf.trim())
                 let raw_low = std.text.ascii_lower_str(raw_tf)
-                let already_scaled_in_iframe = root != html.ROOT_NODE
-                    && !dom_is_shadow_root_in(vm, dom, root)
-                    && (tf_low.starts_with("scale(") || tf_low.starts_with("matrix("))
                 let already_translated_by_layout = root == html.ROOT_NODE
                     && raw_low.starts_with("translate")
                     && !raw_low.contains("rotate")
@@ -3164,7 +3227,7 @@ priv fn s12_element_client_rect(
                     && !raw_low.contains("skew")
                     && !raw_low.contains("matrix")
                     && !raw_low.contains("perspective")
-                if !already_scaled_in_iframe && !already_translated_by_layout {
+                if !already_translated_by_layout {
                     let cm = if cn == nid { m } else { dom_compute_element_metrics_mut(mut vm, dom, cn) }
                     let cw = cm.width.to_f64()
                     let ch = cm.height.to_f64()
@@ -3188,8 +3251,20 @@ priv fn s12_element_client_rect(
             cur = .None
         }
     }
-    let vx = rx - vm.scroll_x
-    let vy = ry - vm.scroll_y
+    let (sx_sub, sy_sub): (f64, f64) = if root == html.ROOT_NODE {
+        (vm.scroll_x, vm.scroll_y)
+    } else if dom_is_shadow_root_in(vm, dom, root) {
+        let si_root = dom_get_root_node(vm, dom, nid, true)
+        if si_root == html.ROOT_NODE {
+            (vm.scroll_x, vm.scroll_y)
+        } else {
+            s14_iframe_scroll_offsets(vm, dom, si_root)
+        }
+    } else {
+        s14_iframe_scroll_offsets(vm, dom, root)
+    }
+    let vx = rx - sx_sub
+    let vy = ry - sy_sub
     (vx, vy, rw, rh)
 }
 
@@ -3888,6 +3963,7 @@ priv fn s12_update_intersection_observers(
             if rec.has_previous && delay > 0.0 && (now - rec.last_notify_ms) < delay {
                 continue
             }
+            vm.intersection_observers[oi].targets[ti].last_eval_epoch = vm.dom_mutation_epoch
             let target = rec.target
             if root_node.is_none() && !s13_is_node_in_active_doc(vm, target) {
                 continue
@@ -3940,15 +4016,16 @@ priv fn s12_update_intersection_observers(
                     if root_node is .Some(rn) && an == rn { break }
                     if an.index() >= dom.nodes.len() { break }
                     if dom.nodes[an.index()].kind is .Element(_) {
-                        let is_ov = s12_is_overflow_clipped(vm, dom, an, rules)
+                        let (clip_x, clip_y) = s14_overflow_clip_axes(vm, dom, an, rules)
+                        let is_ov = clip_x || clip_y
                         let has_cp = compute_element_css_prop_inner(vm, dom, an, .None, "clip-path", rules, 0)
                         let need_cp = !has_cp.is_empty() && has_cp != "none"
                         if is_ov || need_cp {
                             let (ax, ay, aw, ah) = s12_element_client_rect(mut vm, dom, an)
-                            let box_l = ax
-                            let box_t = ay
-                            let box_r = ax + aw
-                            let box_b = ay + ah
+                            let box_l = if clip_x || need_cp { ax } else { -1.0e9 }
+                            let box_t = if clip_y || need_cp { ay } else { -1.0e9 }
+                            let box_r = if clip_x || need_cp { ax + aw } else { 1.0e9 }
+                            let box_b = if clip_y || need_cp { ay + ah } else { 1.0e9 }
                             let ref_w = aw
                             let ref_h = ah
                             if is_ov {
@@ -3957,10 +4034,14 @@ priv fn s12_update_intersection_observers(
                                 let act = am.client_top.to_f64()
                                 let acw = am.client_width.to_f64()
                                 let ach = am.client_height.to_f64()
-                                box_l = ax + acl
-                                box_t = ay + act
-                                box_r = box_l + acw
-                                box_b = box_t + ach
+                                if clip_x {
+                                    box_l = ax + acl
+                                    box_r = box_l + acw
+                                }
+                                if clip_y {
+                                    box_t = ay + act
+                                    box_b = box_t + ach
+                                }
                                 ref_w = acw
                                 ref_h = ach
                             }
@@ -3977,10 +4058,14 @@ priv fn s12_update_intersection_observers(
                                 let smr = s12_resolve_io_margin(scroll_margins[1], ref_w)
                                 let smb = s12_resolve_io_margin(scroll_margins[2], ref_h)
                                 let sml = s12_resolve_io_margin(scroll_margins[3], ref_w)
-                                box_l -= sml
-                                box_t -= smt
-                                box_r += smr
-                                box_b += smb
+                                if clip_x {
+                                    box_l -= sml
+                                    box_r += smr
+                                }
+                                if clip_y {
+                                    box_t -= smt
+                                    box_b += smb
+                                }
                             }
                             let nl = std.f64.max(c_left, box_l)
                             let nt = std.f64.max(c_top, box_t)
@@ -4005,16 +4090,87 @@ priv fn s12_update_intersection_observers(
                     }
                 }
                 if !clipped_out {
-                    let nl = std.f64.max(c_left, eff_rb_left)
-                    let nt = std.f64.max(c_top, eff_rb_top)
-                    let nr = std.f64.min(c_right, eff_rb_right)
-                    let nb = std.f64.min(c_bottom, eff_rb_bottom)
-                    if nl <= nr && nt <= nb {
-                        is_intersecting = true
-                        ix = nl
-                        iy = nt
-                        iw = nr - nl
-                        ih = nb - nt
+                    let target_doc_root = dom_get_root_node(vm, dom, target, true)
+                    let in_other_doc = target_doc_root != html.ROOT_NODE && match root_node {
+                        .None => true
+                        .Some(rn) => dom_get_root_node(vm, dom, rn, true) != target_doc_root
+                    }
+                    if in_other_doc {
+                        if s14_find_iframe_host_for_doc_root(vm, target_doc_root) is .Some(if_nid) {
+                            let im = dom_compute_element_metrics_mut(mut vm, dom, if_nid)
+                            let if_cw = if im.client_width > 0.0f32 { im.client_width.to_f64() } else { 300.0 }
+                            let if_ch = if im.client_height > 0.0f32 { im.client_height.to_f64() } else { 150.0 }
+                            // First clip to iframe's own viewport expanded by scrollMargin
+                            let if_smt = if scroll_margins.len() == 4 { s12_resolve_io_margin(scroll_margins[0], if_ch) } else { 0.0 }
+                            let if_smr = if scroll_margins.len() == 4 { s12_resolve_io_margin(scroll_margins[1], if_cw) } else { 0.0 }
+                            let if_smb = if scroll_margins.len() == 4 { s12_resolve_io_margin(scroll_margins[2], if_ch) } else { 0.0 }
+                            let if_sml = if scroll_margins.len() == 4 { s12_resolve_io_margin(scroll_margins[3], if_cw) } else { 0.0 }
+                            let il = std.f64.max(c_left, 0.0 - if_sml)
+                            let it = std.f64.max(c_top, 0.0 - if_smt)
+                            let ir = std.f64.min(c_right, if_cw + if_smr)
+                            let ib = std.f64.min(c_bottom, if_ch + if_smb)
+                            if il <= ir && it <= ib {
+                                let (if_x, if_y, _, _) = s12_element_client_rect(mut vm, dom, if_nid)
+                                let off_x = if_x + im.client_left.to_f64()
+                                let off_y = if_y + im.client_top.to_f64()
+                                // Map into outer document coordinates
+                                let ol = il + off_x
+                                let ot = it + off_y
+                                let or_ = ir + off_x
+                                let ob = ib + off_y
+                                // Clip against outer overflow ancestors up to root_node
+                                let o_clipped = false
+                                let oanc: Option<html.NodeId> = if if_nid.index() < dom.nodes.len() { dom.nodes[if_nid.index()].parent } else { .None }
+                                let oguard: u32 = 0
+                                while !o_clipped && oanc is .Some(oan) && oguard < 64 {
+                                    oguard += 1
+                                    if root_node is .Some(rn) && oan == rn { break }
+                                    if oan.index() >= dom.nodes.len() { break }
+                                    if dom.nodes[oan.index()].kind is .Element(_) {
+                                        let (ocx, ocy) = s14_overflow_clip_axes(vm, dom, oan, rules)
+                                        if ocx || ocy {
+                                            let (oax, oay, _, _) = s12_element_client_rect(mut vm, dom, oan)
+                                            let oam = dom_compute_element_metrics_mut(mut vm, dom, oan)
+                                            let obl = if ocx { oax + oam.client_left.to_f64() } else { -1.0e9 }
+                                            let obt = if ocy { oay + oam.client_top.to_f64() } else { -1.0e9 }
+                                            let obr = if ocx { oax + oam.client_left.to_f64() + oam.client_width.to_f64() } else { 1.0e9 }
+                                            let obb = if ocy { oay + oam.client_top.to_f64() + oam.client_height.to_f64() } else { 1.0e9 }
+                                            ol = std.f64.max(ol, obl)
+                                            ot = std.f64.max(ot, obt)
+                                            or_ = std.f64.min(or_, obr)
+                                            ob = std.f64.min(ob, obb)
+                                            if ol > or_ || ot > ob { o_clipped = true; break }
+                                        }
+                                    }
+                                    oanc = dom.nodes[oan.index()].parent
+                                }
+                                if !o_clipped {
+                                    let nl = std.f64.max(ol, eff_rb_left)
+                                    let nt = std.f64.max(ot, eff_rb_top)
+                                    let nr = std.f64.min(or_, eff_rb_right)
+                                    let nb = std.f64.min(ob, eff_rb_bottom)
+                                    if nl <= nr && nt <= nb {
+                                        is_intersecting = true
+                                        ix = nl - off_x
+                                        iy = nt - off_y
+                                        iw = nr - nl
+                                        ih = nb - nt
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let nl = std.f64.max(c_left, eff_rb_left)
+                        let nt = std.f64.max(c_top, eff_rb_top)
+                        let nr = std.f64.min(c_right, eff_rb_right)
+                        let nb = std.f64.min(c_bottom, eff_rb_bottom)
+                        if nl <= nr && nt <= nb {
+                            is_intersecting = true
+                            ix = nl
+                            iy = nt
+                            iw = nr - nl
+                            ih = nb - nt
+                        }
                     }
                 }
             }
@@ -4095,7 +4251,14 @@ priv fn s12_deliver_intersection_observer(
     let items: Vec<Value> = Vec.with_capacity(recs.len())
     for r in recs { items.push(.Object(r)) }
     let arr_id = vm.heap.alloc_array_with(move items)
-    let _ = invoke_value(mut vm, cb, .Object(obs_obj), [.Array(arr_id), .Object(obs_obj)], mut dom, has_dom)?
+    let res = try invoke_value(mut vm, cb, .Object(obs_obj), [.Array(arr_id), .Object(obs_obj)], mut dom, has_dom)
+    match move res {
+        .Ok(_) => {}
+        .Err(.JsThrow(thrown)) => {
+            report_uncaught_error_in_realm(mut vm, s14_value_realm_global(vm, cb), thrown, mut dom, has_dom)
+        }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
 }
 
 priv fn s12_compute_ro_box_metrics(
@@ -4117,7 +4280,18 @@ priv fn s12_compute_ro_box_metrics(
     if s13_is_non_replaced_inline(vm, dom, nid, rules) {
         return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, z, is_vert)
     }
-    if s13_svg_local_bbox(vm, dom, nid, 0) is .Some((_, _, sw, sh)) {
+    if s13_svg_local_bbox(vm, dom, nid, 0) is .Some((_, _, sw0, sh0)) {
+        let sw = sw0
+        let sh = sh0
+        if dom.tag_of(nid) == .Some("svg") {
+            let cmap_svg = css_collect_element_cascaded_map(dom, nid, .None, rules)
+            if cmap_svg.lookup("width") is .Some(ws) {
+                if css_parse_number_and_unit(ws.trim()) is .Some((wn, "px")) { sw = wn }
+            }
+            if cmap_svg.lookup("height") is .Some(hs) {
+                if css_parse_number_and_unit(hs.trim()) is .Some((hn, "px")) { sh = hn }
+            }
+        }
         return (0.0, 0.0, sw, sh, sw, sh, z, is_vert)
     }
     let m = dom_compute_element_metrics_mut(mut vm, dom, nid)
@@ -4135,6 +4309,41 @@ priv fn s12_compute_ro_box_metrics(
     let pb = if css_parse_number_and_unit(pb_s) is .Some((n, "px")) { n } else { 0.0 }
     let cw = std.f64.max(0.0, clw - pl - pr)
     let ch = std.f64.max(0.0, clh - pt - pb)
+    if z > 0.0 && std.f64.abs(z - 1.0) > 1e-6 {
+        // CSS Zoom: percentage sizes against unzoomed parent divide cleanly by zoom without 1/64px rounding
+        let cmap_z = css_collect_element_cascaded_map(dom, nid, .None, rules)
+        let w_s = (cmap_z.lookup("width") ?? "").trim()
+        let h_s = (cmap_z.lookup("height") ?? "").trim()
+        let bsz = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, dom, nid, .None, "box-sizing", rules, 0).trim())
+        let is_bb = bsz == "border-box"
+        if dom.nodes[nid.index()].parent is .Some(pnid) && pnid.index() < dom.nodes.len() {
+            let pm = dom_compute_element_metrics_mut(mut vm, dom, pnid)
+            if w_s.ends_with("%") {
+                if s13_parse_f64_prefix(w_s) is .Some(pct) && pm.client_width > 0.0 {
+                    let raw_w = (pm.client_width.to_f64() * pct / 100.0) / z
+                    if is_bb {
+                        bw = raw_w
+                        cw = std.f64.max(0.0, raw_w - pl - pr)
+                    } else {
+                        cw = raw_w
+                        bw = raw_w + pl + pr
+                    }
+                }
+            }
+            if h_s.ends_with("%") {
+                if s13_parse_f64_prefix(h_s) is .Some(pct) && pm.client_height > 0.0 {
+                    let raw_h = (pm.client_height.to_f64() * pct / 100.0) / z
+                    if is_bb {
+                        bh = raw_h
+                        ch = std.f64.max(0.0, raw_h - pt - pb)
+                    } else {
+                        ch = raw_h
+                        bh = raw_h + pt + pb
+                    }
+                }
+            }
+        }
+    }
     if (bw == 0.0 || bh == 0.0) && dom.get_element_attr(nid, "style").is_none() {
         let aw = match dom.get_element_attr(nid, "width") {
             .Some(ws) => (try std.num.parse_f64(ws.trim())).ok() ?? 0.0
@@ -4322,7 +4531,14 @@ priv fn s12_deliver_resize_observer(
     let cb = vm.resize_observers[idx].callback
     let obs_obj = vm.resize_observers[idx].observer_obj
     let arr_id = vm.heap.alloc_array_with(move entries)
-    let _ = invoke_value(mut vm, cb, .Object(obs_obj), [.Array(arr_id), .Object(obs_obj)], mut dom, has_dom)?
+    let res = try invoke_value(mut vm, cb, .Object(obs_obj), [.Array(arr_id), .Object(obs_obj)], mut dom, has_dom)
+    match move res {
+        .Ok(_) => {}
+        .Err(.JsThrow(thrown)) => {
+            report_uncaught_error_in_realm(mut vm, s14_value_realm_global(vm, cb), thrown, mut dom, has_dom)
+        }
+        .Err(.VmError(e)) => fail ExecError.VmError(e)
+    }
 }
 
 priv fn s12_update_resize_observers(
@@ -4679,12 +4895,11 @@ priv fn call_s12_wave2_native(
             if has_dom && (akey.ends_with("Element") || akey.ends_with("Elements")) {
                 if vm.heap.get_own_prop(eoid, "\0ei_host") is .Some(.Number(hn)) {
                     let host = html.NodeId { raw: hn.to_u32() }
-                    let host_sr_opt = dom_shadow_root_of_host(vm, dom, host)
+                    let host_si_root = dom_get_root_node(vm, dom, host, true)
                     if akey.ends_with("Element") {
                         if js_value_to_dom_node(vm, raw_v) is .Some(tnid) {
-                            let troot = dom_get_root_node(vm, dom, tnid, false)
-                            let ok = host_sr_opt == .Some(troot) || s12_is_shadow_including_ancestor(vm, dom, troot, host)
-                            if !ok {
+                            let t_si_root = dom_get_root_node(vm, dom, tnid, true)
+                            if host_si_root.raw != t_si_root.raw {
                                 return .Some(.Null)
                             }
                         }
@@ -4695,8 +4910,8 @@ priv fn call_s12_wave2_native(
                         for i in 0..n {
                             let item = vm.heap.array_get(aid, i)
                             if js_value_to_dom_node(vm, item) is .Some(tnid) {
-                                let troot = dom_get_root_node(vm, dom, tnid, false)
-                                if host_sr_opt == .Some(troot) || s12_is_shadow_including_ancestor(vm, dom, troot, host) {
+                                let t_si_root = dom_get_root_node(vm, dom, tnid, true)
+                                if host_si_root.raw == t_si_root.raw {
                                     kept.push(item)
                                 } else {
                                     all_kept = false
@@ -4732,7 +4947,29 @@ priv fn call_s12_wave2_native(
         let v: Value = if args.is_empty() { .Null } else { args[0] }
         if v is .Null || v is .Undefined {
             vm.heap.set_prop(aria_obj, akey, .Null)
-        } else if akey.ends_with("Element") || akey.ends_with("Elements") {
+        } else if akey.ends_with("Elements") {
+            let elems = iterable_to_values(mut vm, v, mut dom, has_dom)?
+            for item in elems {
+                let is_el = match js_value_to_dom_node(vm, item) {
+                    .Some(enid) => dom_node_type(vm, dom, enid) == 1
+                    .None => false
+                }
+                if !is_el {
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "ARIA elements list must contain only Element objects"))
+                }
+            }
+            let fa = vm.heap.alloc_array_with(move elems)
+            s13_freeze_array(mut vm, fa)
+            vm.heap.set_prop(aria_obj, akey, .Array(fa))
+            vm.heap.set_prop(aria_obj, "\0cached_$akey", .Undefined)
+        } else if akey.ends_with("Element") {
+            let is_el = match js_value_to_dom_node(vm, v) {
+                .Some(enid) => dom_node_type(vm, dom, enid) == 1
+                .None => false
+            }
+            if !is_el {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "ARIA element value must be an Element or null"))
+            }
             vm.heap.set_prop(aria_obj, akey, v)
         } else {
             let s = to_string_vm(mut vm, v, mut dom, has_dom)?
@@ -4761,14 +4998,22 @@ priv fn call_s12_wave2_native(
     }
     if native_id == NAT_S12_NODE_LOOKUP_NS {
         if !has_dom { return .Some(.Null) }
-        let .Some(nid) = js_value_to_dom_node(vm, receiver) else {
-            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
-        }
         let pref_opt: Option<str> = if args.is_empty() || args[0] is .Null || args[0] is .Undefined {
             .None
         } else {
             let s = to_string_vm(mut vm, args[0], mut dom, has_dom)?
             if s.is_empty() { .None } else { .Some(s) }
+        }
+        if receiver is .Object(aoid) && vm.heap.get_own_prop(aoid, "\0is_attr").is_some() {
+            let owner_v = vm.heap.get_own_prop(aoid, "ownerElement") ?? .Null
+            let .Some(owner_nid) = js_value_to_dom_node(vm, owner_v) else { return .Some(.Null) }
+            return .Some(match s12_element_locate_ns(mut vm, dom, owner_nid, pref_opt) {
+                .Some(ns) => .Str(vm.heap.alloc_str(ns))
+                .None => .Null
+            })
+        }
+        let .Some(nid) = js_value_to_dom_node(vm, receiver) else {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
         }
         return .Some(match s12_node_lookup_namespace_uri(mut vm, dom, nid, pref_opt) {
             .Some(ns) => .Str(vm.heap.alloc_str(ns))
@@ -5178,6 +5423,7 @@ priv fn s12_construct_custom_element_via_super(
     }
     if is_builtin_ext {
         vm.heap.set_prop(ep, "\0ce_is", .Str(vm.heap.alloc_str(ce_name)))
+        vm.heap.set_prop(vm.global_obj, "\0ce_any_is_used", .Bool(true))
     }
     .Some(.DomNode(ce_nid))
 }
@@ -5277,10 +5523,11 @@ priv fn s12_ce_define(
                 fail ExecError.JsThrow(make_dom_exception(mut vm, "NotSupportedError", "Customized built-in elements are not supported in a scoped CustomElementRegistry"))
             }
             let ext_s = to_string_vm(mut vm, ext_v, mut dom, has_dom)?
-            if is_valid_custom_element_name(ext_s) || ext_s.contains("-") {
-                fail ExecError.JsThrow(make_dom_exception(mut vm, "NotSupportedError", "'$ext_s' is a custom element name and cannot be extended"))
+            let ext_lw = std.text.ascii_lower_str(ext_s)
+            if is_valid_custom_element_name(ext_s) || ext_s.contains("-") || !s14_is_known_html_tag_for_extends(ext_lw) {
+                fail ExecError.JsThrow(make_dom_exception(mut vm, "NotSupportedError", "'$ext_s' is not a valid built-in element to extend"))
             }
-            extends_opt = .Some(std.text.ascii_lower_str(ext_s))
+            extends_opt = .Some(ext_lw)
         }
     }
     if vm.heap.get_own_prop(cer_obj, "\0ce_defining") is .Some(.Bool(true)) {
@@ -5387,6 +5634,9 @@ priv fn s12_ce_upgrade_node(
     nid: html.NodeId,
     fire_connected: bool,
 ) -> () needs { Fetch } fails { ExecError } {
+    if nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el_chk) && el_chk.ce_state == 4 {
+        return
+    }
     let .Some(ce_name) = s12_ce_tag_for_node(vm, dom, nid) else { return }
     let cer_opt = s12_ce_registry_obj_for_node(vm, dom, nid)
     let saved_def_opt: Option<ObjId> = match vm.node_extra_props.lookup(nid.raw) {
@@ -5433,6 +5683,21 @@ priv fn s12_ce_upgrade_node(
         _ => .None
     }
     if !already_upgraded {
+        // WHATWG HTML upgrade an element: if definition disables shadow and element already has a shadow root, fail upgrade!
+        if def_opt is .Some(def_oid) && dom_shadow_root_of_host(vm, dom, nid).is_some() {
+            if vm.heap.get_own_prop(def_oid, "disabledFeatures") is .Some(.Array(df_aid)) {
+                let df_n = vm.heap.array_len(df_aid)
+                let shadow_dis = for di in 0..df_n {
+                    if vm.heap.array_get(df_aid, di).to_display(vm.heap) == "shadow" {
+                        break true
+                    }
+                } else { false }
+                if shadow_dis {
+                    s13_set_el_ce_state(mut dom, nid, 4)
+                    fail ExecError.JsThrow(make_dom_exception(mut vm, "NotSupportedError", "Custom element definition disables shadow, but element already has a shadow root"))
+                }
+            }
+        }
         vm.heap.set_prop(ep, "\0ce_upgraded", .Bool(true))
         if def_opt is .Some(def_oid) {
             vm.heap.set_prop(ep, "\0ce_def_oid", .Object(def_oid))
@@ -5454,6 +5719,20 @@ priv fn s12_ce_upgrade_node(
         match res {
             .Ok(_) => {
                 s13_set_el_ce_state(mut dom, nid, 2)
+                if s12_ei_is_form_associated(vm, dom, nid) {
+                    if s13_find_form_owner(vm, dom, nid) is .Some(f_owner) {
+                        let _ = s13_form_or_fieldset_elements(mut vm, dom, f_owner)
+                    }
+                    let fwalk = dom.nodes[nid.index()].parent
+                    let fg: u32 = 0
+                    while fwalk is .Some(fp) && fg < 64 {
+                        fg += 1
+                        if fp.index() < dom.nodes.len() && dom.tag_of(fp) == .Some("fieldset") {
+                            let _ = s13_form_or_fieldset_elements(mut vm, dom, fp)
+                        }
+                        fwalk = if fp.index() < dom.nodes.len() { dom.nodes[fp.index()].parent } else { .None }
+                    }
+                }
             }
             .Err(e) => {
                 s13_set_el_ce_state(mut dom, nid, 1)
@@ -5497,14 +5776,21 @@ priv fn s12_ce_upgrade_node(
                     }
                 }
                 for (an, av) in init_attrs {
-                    let _ = call_fn(
+                    let a_res = try call_fn(
                         mut vm,
                         acc_fid,
                         .DomNode(nid),
                         [.Str(vm.heap.alloc_str(an)), .Null, .Str(vm.heap.alloc_str(av)), .Null],
                         mut dom,
                         true,
-                    )?
+                    )
+                    match move a_res {
+                        .Ok(_) => {}
+                        .Err(.JsThrow(thrown)) => {
+                            report_uncaught_error_in_realm(mut vm, s14_value_realm_global(vm, .Function(acc_fid)), thrown, mut dom, true)
+                        }
+                        .Err(.VmError(e)) => fail ExecError.VmError(e)
+                    }
                 }
             }
         }
@@ -5530,7 +5816,14 @@ priv fn s12_ce_upgrade_node(
                 .None
             }
             if cc_fn_opt is .Some(cc_fid) {
-                let _ = call_fn(mut vm, cc_fid, .DomNode(nid), [], mut dom, true)?
+                let cc_res = try call_fn(mut vm, cc_fid, .DomNode(nid), [], mut dom, true)
+                match move cc_res {
+                    .Ok(_) => {}
+                    .Err(.JsThrow(thrown)) => {
+                        report_uncaught_error_in_realm(mut vm, s14_value_realm_global(vm, .Function(cc_fid)), thrown, mut dom, true)
+                    }
+                    .Err(.VmError(e)) => fail ExecError.VmError(e)
+                }
             }
         }
     }
@@ -5601,14 +5894,21 @@ priv fn s12_ce_notify_attr_changed(
             .Some(s) if !s.is_empty() => .Str(vm.heap.alloc_str(s))
             _ => .Null
         }
-        let _ = call_fn(
+        let a_res = try call_fn(
             mut vm,
             acc_fid,
             .DomNode(nid),
             [.Str(vm.heap.alloc_str(eff_attr)), ov, nv, nsv],
             mut dom,
             true,
-        )?
+        )
+        match move a_res {
+            .Ok(_) => {}
+            .Err(.JsThrow(thrown)) => {
+                report_uncaught_error_in_realm(mut vm, s14_value_realm_global(vm, .Function(acc_fid)), thrown, mut dom, true)
+            }
+            .Err(.VmError(e)) => fail ExecError.VmError(e)
+        }
     }
 }
 
@@ -5636,21 +5936,28 @@ priv fn s12_ce_notify_disconnected_subtree(
                     vm.heap.set_prop(ep, "\0ce_connected", .Bool(false))
                     if s12_ce_def_obj_for_node(vm, dom, cur, ce_name) is .Some(def_oid) {
                         if vm.heap.get_own_prop(def_oid, "disconnectedCallback") is .Some(.Function(dc_fid)) {
-                            let _ = call_fn(mut vm, dc_fid, .DomNode(cur), [], mut dom, true)?
+                            let dc_res = try call_fn(mut vm, dc_fid, .DomNode(cur), [], mut dom, true)
+                            match move dc_res {
+                                .Ok(_) => {}
+                                .Err(.JsThrow(thrown)) => {
+                                    report_uncaught_error_in_realm(mut vm, s14_value_realm_global(vm, .Function(dc_fid)), thrown, mut dom, true)
+                                }
+                                .Err(.VmError(e)) => fail ExecError.VmError(e)
+                            }
                         }
                     }
                 }
             }
         }
         if cur.index() < dom.nodes.len() {
-            if dom_shadow_root_of_host(vm, dom, cur) is .Some(sr_nid) {
-                stack.push(sr_nid)
-            }
             let kids = dom.children_ids(cur)
             let ki = kids.len()
             while ki > 0 {
                 ki -= 1
                 stack.push(kids[ki])
+            }
+            if dom_shadow_root_of_host(vm, dom, cur) is .Some(sr_nid) {
+                stack.push(sr_nid)
             }
         }
     }
@@ -5683,21 +5990,28 @@ priv fn s12_ce_notify_adopted_subtree(
                     }
                     if def_opt2 is .Some(def_oid) {
                         if vm.heap.get_own_prop(def_oid, "adoptedCallback") is .Some(.Function(ac_fid)) {
-                            let _ = call_fn(mut vm, ac_fid, .DomNode(cur), [.Object(old_doc), .Object(new_doc)], mut dom, true)?
+                            let ac_res = try call_fn(mut vm, ac_fid, .DomNode(cur), [.Object(old_doc), .Object(new_doc)], mut dom, true)
+                            match move ac_res {
+                                .Ok(_) => {}
+                                .Err(.JsThrow(thrown)) => {
+                                    report_uncaught_error_in_realm(mut vm, s14_value_realm_global(vm, .Function(ac_fid)), thrown, mut dom, true)
+                                }
+                                .Err(.VmError(e)) => fail ExecError.VmError(e)
+                            }
                         }
                     }
                 }
             }
         }
         if cur.index() < dom.nodes.len() {
-            if dom_shadow_root_of_host(vm, dom, cur) is .Some(sr_nid) {
-                stack.push(sr_nid)
-            }
             let kids = dom.children_ids(cur)
             let ki = kids.len()
             while ki > 0 {
                 ki -= 1
                 stack.push(kids[ki])
+            }
+            if dom_shadow_root_of_host(vm, dom, cur) is .Some(sr_nid) {
+                stack.push(sr_nid)
             }
         }
     }
@@ -5847,6 +6161,16 @@ priv fn s12_aria_idl_to_attr(prop: str) -> Option<str> {
 }
 
 priv fn s12_attach_internals(mut vm: Vm, dom: html.Arena, nid: html.NodeId) -> Value fails { ExecError } {
+    if nid.index() >= dom.nodes.len() {
+        fail ExecError.JsThrow(make_dom_exception(mut vm, "NotSupportedError", "attachInternals requires a DOM element"))
+    }
+    let is_custom_or_pre = match dom.nodes[nid.index()].kind {
+        .Element(el) => el.ce_state == 2 || el.ce_state == 3
+        _ => false
+    }
+    if !is_custom_or_pre {
+        fail ExecError.JsThrow(make_dom_exception(mut vm, "NotSupportedError", "attachInternals cannot be called before custom element is upgraded"))
+    }
     let ep = ce_ensure_extra_props(mut vm, nid)
     if vm.heap.get_own_prop(ep, "\0ce_internals_attached") is .Some(.Bool(true)) {
         fail ExecError.JsThrow(make_dom_exception(mut vm, "NotSupportedError", "ElementInternals for the specified element was already attached."))
@@ -5886,6 +6210,7 @@ priv fn s12_attach_internals(mut vm: Vm, dom: html.Arena, nid: html.NodeId) -> V
     vm.heap.set_prop(val_oid, "valid", .Bool(true))
     vm.heap.set_prop(eoid, "\0ei_validity", .Object(val_oid))
     vm.heap.set_prop(eoid, "\0ei_vmsg", .Str(vm.heap.alloc_str("")))
+    vm.heap.set_prop(ep, "\0ei_obj", .Object(eoid))
     .Object(eoid)
 }
 
@@ -5940,8 +6265,23 @@ priv fn s12_call_element_internals(
         return s13_el_labels(mut vm, dom, host)
     }
     if native_id == NAT_S12_EI_WILL_VALIDATE_GET {
-        let disabled = dom.get_element_attr(host, "disabled").is_some()
-        return .Bool(!disabled)
+        if dom.get_element_attr(host, "disabled").is_some()
+            || dom.get_element_attr(host, "readonly").is_some()
+            || s13_is_disabled_form_control(dom, host)
+        {
+            return .Bool(false)
+        }
+        // Elements with a <datalist> ancestor are barred from constraint validation
+        let dl_cur = dom.nodes[host.index()].parent
+        let dg: u32 = 0
+        while dl_cur is .Some(dn) && dg < 64 {
+            dg += 1
+            if dn.index() < dom.nodes.len() && dom.tag_of(dn) == .Some("datalist") {
+                return .Bool(false)
+            }
+            dl_cur = if dn.index() < dom.nodes.len() { dom.nodes[dn.index()].parent } else { .None }
+        }
+        return .Bool(true)
     }
     if native_id == NAT_S12_EI_VALIDITY_GET {
         return vm.heap.get_own_prop(eoid, "\0ei_validity") ?? .Null
@@ -5982,6 +6322,14 @@ priv fn s12_call_element_internals(
         if any_invalid && msg.is_empty() {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "The second argument should not be empty if one or more flags in the first argument are true."))
         }
+        if args.len() >= 3 && !(args[2] is .Undefined) && !(args[2] is .Null) {
+            let .Some(anchor_nid) = js_value_to_dom_node(vm, args[2]) else {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "anchor must be an HTMLElement"))
+            }
+            if anchor_nid == host || !s12_is_shadow_including_ancestor(vm, dom, host, anchor_nid) {
+                fail ExecError.JsThrow(make_dom_exception(mut vm, "NotFoundError", "anchor must be a shadow-including descendant of the target element"))
+            }
+        }
         let norm_msg = if any_invalid {
             let mb = std.bytes.Bytes.new()
             let mi: u64 = 0
@@ -6004,9 +6352,26 @@ priv fn s12_call_element_internals(
         return .Undefined
     }
     if native_id == NAT_S12_EI_CHECK_VALIDITY || native_id == NAT_S12_EI_REPORT_VALIDITY {
+        let will_val = !(dom.get_element_attr(host, "disabled").is_some()
+            || dom.get_element_attr(host, "readonly").is_some()
+            || s13_is_disabled_form_control(dom, host))
+        if !will_val { return .Bool(true) }
+        let dl_cur = dom.nodes[host.index()].parent
+        let dg: u32 = 0
+        while dl_cur is .Some(dn) && dg < 64 {
+            dg += 1
+            if dn.index() < dom.nodes.len() && dom.tag_of(dn) == .Some("datalist") {
+                return .Bool(true)
+            }
+            dl_cur = if dn.index() < dom.nodes.len() { dom.nodes[dn.index()].parent } else { .None }
+        }
         let is_valid = match vm.heap.get_own_prop(eoid, "\0ei_validity") {
             .Some(.Object(vo)) => vm.heap.get_own_prop(vo, "valid") is .Some(.Bool(true))
             _ => true
+        }
+        if !is_valid {
+            let inv_ev = make_event_object(mut vm, "invalid", false, true, false, false, .Undefined, true)
+            let _ = dom_dispatch_event(mut vm, host, [.Object(inv_ev)], mut dom, has_dom)?
         }
         return .Bool(is_valid)
     }
@@ -6032,8 +6397,18 @@ priv fn s12_call_custom_state_set(
         return .Number(n.to_f64())
     }
     if native_id == NAT_S12_CSS_CLEAR {
-        let fresh = vm.heap.alloc_array()
-        vm.heap.set_prop(soid, "\0css_items", .Array(fresh))
+        let aidx = aid.raw.to_u64()
+        if aidx < vm.heap.arrays.len() {
+            vm.heap.arrays[aidx].items.clear()
+        }
+        if vm.heap.get_own_prop(soid, "\0css_iters") is .Some(.Array(iters_aid)) {
+            let in_len = vm.heap.array_len(iters_aid)
+            for ii in 0..in_len {
+                if vm.heap.array_get(iters_aid, ii) is .Object(ioid) {
+                    vm.heap.set_prop(ioid, "\0iter_idx", .Number(0.0))
+                }
+            }
+        }
         if has_dom { s13_sync_css_set_to_dom(vm, mut dom, soid) }
         return .Undefined
     }
@@ -6062,19 +6437,30 @@ priv fn s12_call_custom_state_set(
     if native_id == NAT_S12_CSS_DELETE {
         if args.is_empty() { return .Bool(false) }
         let s = to_string_vm(mut vm, args[0], mut dom, has_dom)?
-        let fresh = vm.heap.alloc_array()
+        let aidx = aid.raw.to_u64()
         let removed = false
-        for i in 0..n {
-            let v = vm.heap.array_get(aid, i)
-            if !removed && v.to_display(vm.heap) == s {
-                removed = true
-            } else {
-                vm.heap.array_push(fresh, v)
+        if aidx < vm.heap.arrays.len() {
+            for i in 0..vm.heap.arrays[aidx].items.len() {
+                if vm.heap.arrays[aidx].items[i].to_display(vm.heap) == s {
+                    let _ = vm.heap.arrays[aidx].items.try_remove(i)
+                    removed = true
+                    if vm.heap.get_own_prop(soid, "\0css_iters") is .Some(.Array(iters_aid)) {
+                        let in_len = vm.heap.array_len(iters_aid)
+                        for ii in 0..in_len {
+                            if vm.heap.array_get(iters_aid, ii) is .Object(ioid) {
+                                let cur_idx = (vm.heap.get_own_prop(ioid, "\0iter_idx") ?? .Number(0.0)).to_number(vm.heap)
+                                if cur_idx > i.to_f64() {
+                                    vm.heap.set_prop(ioid, "\0iter_idx", .Number(cur_idx - 1.0))
+                                }
+                            }
+                        }
+                    }
+                    break
+                }
             }
         }
-        if removed {
-            vm.heap.set_prop(soid, "\0css_items", .Array(fresh))
-            if has_dom { s13_sync_css_set_to_dom(vm, mut dom, soid) }
+        if removed && has_dom {
+            s13_sync_css_set_to_dom(vm, mut dom, soid)
         }
         return .Bool(removed)
     }
@@ -6091,7 +6477,17 @@ priv fn s12_call_custom_state_set(
         return .Undefined
     }
     if native_id == NAT_S12_CSS_VALUES || native_id == NAT_S12_CSS_KEYS {
-        return make_array_iterator(mut vm, .Array(aid), 1)
+        let iter_v = make_array_iterator(mut vm, .Array(aid), 1)
+        let iters_aid = match vm.heap.get_own_prop(soid, "\0css_iters") {
+            .Some(.Array(ia)) => ia
+            _ => {
+                let ia = vm.heap.alloc_array()
+                vm.heap.set_prop(soid, "\0css_iters", .Array(ia))
+                ia
+            }
+        }
+        vm.heap.array_push(iters_aid, iter_v)
+        return iter_v
     }
     if native_id == NAT_S12_CSS_ENTRIES {
         let pairs = vm.heap.alloc_array()
@@ -6177,12 +6573,23 @@ priv fn s12_is_valid_doctype_name(name: str) -> bool {
 priv fn s12_element_locate_ns(mut vm: Vm, dom: html.Arena, el_nid: html.NodeId, prefix: Option<str>) -> Option<str> {
     if el_nid.index() >= dom.nodes.len() { return .None }
     let .Element(el) = dom.nodes[el_nid.index()].kind else { return .None }
-    let el_ns: Option<str> = if el.r#namespace.is_empty() || el.r#namespace == "\0null" {
+    if prefix == .Some("xml") {
+        return .Some("http://www.w3.org/XML/1998/namespace")
+    }
+    if prefix == .Some("xmlns") {
+        return .Some("http://www.w3.org/2000/xmlns/")
+    }
+    let el_ns: Option<str> = if el.r#namespace == "\0null" {
         .None
+    } else if el.r#namespace.is_empty() {
+        if el.is_html_namespace() { .Some("http://www.w3.org/1999/xhtml") } else { .None }
     } else {
         .Some(el.r#namespace.clone())
     }
-    let el_pref = vm.node_el_prefix.lookup(el_nid.raw)
+    let el_pref: Option<str> = match vm.node_el_prefix.lookup(el_nid.raw) {
+        .Some(p) if !p.is_empty() => .Some(p)
+        _ => .None
+    }
     if el_ns.is_some() && el_pref == prefix {
         return el_ns
     }
@@ -6389,6 +6796,7 @@ priv fn s12_parent_move_before(
         let op = dom.nodes[node_id.index()].prev_sibling
         let on = dom.nodes[node_id.index()].next_sibling
         ranges_notify_pre_remove(mut vm, dom, old_p, node_id, old_idx)
+        dom_notify_node_iterators_pre_remove(mut vm, dom, node_id)
         let _ = dom.remove_child(old_p, node_id)
         notify_mutation_full(mut vm, dom, "childList", old_p, [], [node_id], op, on, .None, .None, .None)
     }
@@ -6879,6 +7287,7 @@ priv fn s12_dispatch_evh_on_node(
     let nid_opt: Option<html.NodeId> = if nt == 1 { .Some(node) } else { .None }
     let handler_opt = s12_evh_get_handler_for_target(mut vm, mut dom, store_oid, nid_opt, attr_name, has_dom)
     let .Some(hval) = handler_opt else { return }
+    if !s14_is_callback_fully_active(vm, hval) { return }
     if (vm.heap.get_own_prop(ev_oid, "\0immediateStopped") ?? .Bool(false)).is_truthy(vm.heap) { return }
     vm.heap.set_prop(ev_oid, "currentTarget", node_val)
     vm.heap.set_prop(ev_oid, "eventPhase", .Number(phase))
@@ -6891,7 +7300,7 @@ priv fn s12_dispatch_evh_on_node(
             }
         }
         .Err(.JsThrow(thrown)) => {
-            report_uncaught_event_error(mut vm, thrown, mut dom, has_dom)
+            report_uncaught_error_in_realm(mut vm, s14_value_realm_global(vm, hval), thrown, mut dom, has_dom)
         }
         .Err(.VmError(e)) => fail ExecError.VmError(e)
     }
@@ -6915,6 +7324,7 @@ priv fn s12_dispatch_evh_on_window(
         }
     }
     let .Some(hval) = h_opt else { return }
+    if !s14_is_callback_fully_active(vm, hval) { return }
     if (vm.heap.get_own_prop(ev_oid, "\0immediateStopped") ?? .Bool(false)).is_truthy(vm.heap) { return }
     vm.heap.set_prop(ev_oid, "currentTarget", .Object(win_oid))
     vm.heap.set_prop(ev_oid, "eventPhase", .Number(phase))
@@ -6929,6 +7339,9 @@ priv fn s12_dispatch_evh_on_window(
     } else {
         [.Object(ev_oid)]
     }
+    let h_realm = s14_value_realm_global(vm, hval)
+    let prev_h_ev = vm.heap.get_own_prop(h_realm, "event")
+    vm.heap.set_prop(h_realm, "event", .Object(ev_oid))
     let call_res = try invoke_value(mut vm, hval, .Object(win_oid), ev_args, mut dom, has_dom)
     match move call_res {
         .Ok(r) => {
@@ -6938,9 +7351,19 @@ priv fn s12_dispatch_evh_on_window(
             }
         }
         .Err(.JsThrow(thrown)) => {
-            report_uncaught_error_in_realm(mut vm, win_oid, thrown, mut dom, has_dom)
+            report_uncaught_error_in_realm(mut vm, h_realm, thrown, mut dom, has_dom)
         }
-        .Err(.VmError(e)) => fail ExecError.VmError(e)
+        .Err(.VmError(e)) => {
+            match prev_h_ev {
+                .Some(pv) => vm.heap.set_prop(h_realm, "event", pv)
+                .None => vm.heap.set_prop(h_realm, "event", .Undefined)
+            }
+            fail ExecError.VmError(e)
+        }
+    }
+    match prev_h_ev {
+        .Some(pv) => vm.heap.set_prop(h_realm, "event", pv)
+        .None => vm.heap.set_prop(h_realm, "event", .Undefined)
     }
 }
 
@@ -7551,19 +7974,147 @@ priv fn call_s12_wave4_native(
         }
         let x = to_number_vm(mut vm, args[0], mut dom, has_dom)?
         let y = to_number_vm(mut vm, args[1], mut dom, has_dom)?
+        let allowed_srs: Vec<html.NodeId> = []
+        if native_id == NAT_S12_DOC_CARET_POS && args.len() >= 3 && !(args[2] is .Undefined || args[2] is .Null) {
+            if !(args[2] is .Object(_) || args[2] is .Proxy(_) || args[2] is .Function(_)) {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to execute 'caretPositionFromPoint': options must be an object"))
+            }
+            let srs_v = get_member(mut vm, args[2], "shadowRoots", mut dom, has_dom)?
+            if !(srs_v is .Undefined) {
+                let srs_list = iterable_to_values(mut vm, srs_v, mut dom, has_dom)?
+                for item in srs_list {
+                    let .Some(sr_nid) = js_value_to_dom_node(vm, item) else {
+                        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "shadowRoots items must be ShadowRoot"))
+                    }
+                    if !dom_is_shadow_root_in(vm, dom, sr_nid) {
+                        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "shadowRoots items must be ShadowRoot"))
+                    }
+                    allowed_srs.push(sr_nid)
+                }
+            }
+        }
         if !has_dom || !std.f64.is_finite(x) || !std.f64.is_finite(y) || x < 0.0 || y < 0.0 {
             return .Some(.Null)
         }
         let hit = dom_element_from_point(mut vm, dom, x, y)
         let .Some(hit_nid) = js_value_to_dom_node(vm, hit) else { return .Some(.Null) }
-        // Find first text node descendant if any, otherwise use hit element
-        let target_nid = hit_nid
-        let kids = dom.children_ids(hit_nid)
-        for k in kids {
-            if dom_node_type(vm, dom, k) == 3 {
-                target_nid = k
-                break
+        // Pierce shadow roots only if explicitly listed in options.shadowRoots
+        let cur_hit = hit_nid
+        let pierce_guard: u32 = 0
+        while pierce_guard < 16 {
+            pierce_guard += 1
+            if dom_shadow_root_of_host(vm, dom, cur_hit) is .Some(sr) {
+                let is_allowed = for a in allowed_srs {
+                    if a == sr { break true }
+                } else { false }
+                if !is_allowed { break }
+                let sub_hit_v = s12_element_from_point_for_root(mut vm, dom, sr, x, y)
+                if js_value_to_dom_node(vm, sub_hit_v) is .Some(sh_nid) && sh_nid != cur_hit {
+                    cur_hit = sh_nid
+                    continue
+                }
             }
+            break
+        }
+        let target_nid = cur_hit
+        let caret_offset: f64 = 0.0
+        let (rx0, ry0, rw0, rh0) = s12_element_client_rect(mut vm, dom, cur_hit)
+        let caret_rx = rx0
+        let caret_ry = ry0
+        let caret_rh = rh0
+        let is_replaced_input = if cur_hit.index() < dom.nodes.len() && dom.nodes[cur_hit.index()].kind is .Element(hel) {
+            let ht = std.text.ascii_lower_str(hel.tag)
+            ht == "input" || ht == "textarea"
+        } else { false }
+        if !is_replaced_input {
+            // Check if a child <input> or <textarea> lies on the same horizontal line (e.g. click just right of <input>)
+            let matched_child_ctrl: Option<html.NodeId> = .None
+            for k in dom.children_ids(cur_hit) {
+                if k.index() < dom.nodes.len() && dom.nodes[k.index()].kind is .Element(kel) {
+                    let kt = std.text.ascii_lower_str(kel.tag)
+                    if kt == "input" || kt == "textarea" {
+                        let (_, ky, _, kh) = s12_element_client_rect(mut vm, dom, k)
+                        if y >= ky && y <= ky + kh {
+                            matched_child_ctrl = .Some(k)
+                            break
+                        }
+                    }
+                }
+            }
+            if matched_child_ctrl is .Some(ctrl_nid) {
+                target_nid = ctrl_nid
+                is_replaced_input = true
+                let (cx, cy, _, ch) = s12_element_client_rect(mut vm, dom, ctrl_nid)
+                caret_rx = cx
+                caret_ry = cy
+                caret_rh = ch
+            } else {
+                let kids = dom.children_ids(cur_hit)
+                for k in kids {
+                    if dom_node_type(vm, dom, k) == 3 {
+                        target_nid = k
+                        let tstr = dom.text_content(k)
+                        let tlen = tstr.len()
+                        if tlen > 0 && rw0 > 0.0 {
+                            let ch_w = rw0 / tlen.to_f64()
+                            let idx_f = std.f64.round((x - rx0) / ch_w)
+                            let clamped_i = if idx_f < 0.0 { 0.0 } else if idx_f > tlen.to_f64() { tlen.to_f64() } else { idx_f }
+                            caret_offset = clamped_i
+                            caret_rx = rx0 + clamped_i * ch_w
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        if is_replaced_input && target_nid.index() < dom.nodes.len() && dom.tag_of(target_nid) == .Some("textarea") {
+            let (tx, ty, tw, th) = s12_element_client_rect(mut vm, dom, target_nid)
+            let rules_cp = collect_document_css_rules_for_root(vm, dom, dom_get_root_node(vm, dom, target_nid, true))
+            let fs_s = compute_element_css_prop_inner(vm, dom, target_nid, .None, "font-size", rules_cp, 0)
+            let fs = if css_parse_number_and_unit(fs_s) is .Some((nv, "px")) && nv > 0.0 { nv } else { 16.0 }
+            let cols_n = match dom.get_element_attr(target_nid, "cols") {
+                .Some(cs) => (try std.num.parse_i64(cs.trim())).ok() ?? 20i64
+                .None => 20i64
+            }
+            let max_cols: u64 = if cols_n > 0 { cols_n.to_u64() } else { 20 }
+            let val_s = dom.text_content(target_nid)
+            let line_idx: u64 = if y > ty && fs > 0.0 { std.f64.floor((y - ty) / fs).to_u64() } else { 0 }
+            let col_idx: u64 = if x > tx && fs > 0.0 { std.f64.floor((x - tx) / fs).to_u64() } else { 0 }
+            // Wrap val_s into visual lines of width max_cols, breaking on '\n'
+            let cur_line: u64 = 0
+            let cur_col: u64 = 0
+            let found_off: u64 = val_s.len()
+            for ci in 0..val_s.len() {
+                if cur_line == line_idx && cur_col == col_idx {
+                    found_off = ci
+                    break
+                }
+                let ch = val_s.byte(ci)
+                if ch == '\n' {
+                    if cur_line == line_idx {
+                        found_off = ci
+                        break
+                    }
+                    cur_line += 1
+                    cur_col = 0
+                } else {
+                    cur_col += 1
+                    if cur_col >= max_cols {
+                        if cur_line == line_idx && col_idx >= max_cols {
+                            found_off = ci + 1
+                            break
+                        }
+                        cur_line += 1
+                        cur_col = 0
+                    }
+                }
+            }
+            let _ = tw
+            let _ = th
+            caret_offset = found_off.to_f64()
+            caret_rx = tx + col_idx.to_f64() * fs
+            caret_ry = ty + line_idx.to_f64() * fs
+            caret_rh = fs
         }
         if native_id == NAT_S12_DOC_CARET_RANGE {
             let range_proto: Option<ObjId> = match vm.heap.env_get(vm.global_env, "Range") {
@@ -7576,22 +8127,21 @@ priv fn call_s12_wave4_native(
             let roid = vm.heap.alloc_object_with_proto(range_proto)
             vm.heap.set_prop(roid, "\0is_range", .Bool(true))
             vm.heap.set_prop(roid, "\0start_node", .DomNode(target_nid))
-            vm.heap.set_prop(roid, "\0start_offset", .Number(0.0))
+            vm.heap.set_prop(roid, "\0start_offset", .Number(caret_offset))
             vm.heap.set_prop(roid, "\0end_node", .DomNode(target_nid))
-            vm.heap.set_prop(roid, "\0end_offset", .Number(0.0))
+            vm.heap.set_prop(roid, "\0end_offset", .Number(caret_offset))
             vm.heap.set_prop(roid, "startContainer", .DomNode(target_nid))
-            vm.heap.set_prop(roid, "startOffset", .Number(0.0))
+            vm.heap.set_prop(roid, "startOffset", .Number(caret_offset))
             vm.heap.set_prop(roid, "endContainer", .DomNode(target_nid))
-            vm.heap.set_prop(roid, "endOffset", .Number(0.0))
+            vm.heap.set_prop(roid, "endOffset", .Number(caret_offset))
             vm.heap.set_prop(roid, "collapsed", .Bool(true))
             vm.heap.set_prop(roid, "commonAncestorContainer", .DomNode(target_nid))
             return .Some(.Object(roid))
         }
-        let cp = vm.heap.alloc_object()
+        let cp = vm.heap.alloc_object_with_proto(s12_proto_of(vm, "CaretPosition"))
         vm.heap.set_prop(cp, "offsetNode", .DomNode(target_nid))
-        vm.heap.set_prop(cp, "offset", .Number(0.0))
-        let (rx, ry, _, rh) = s12_element_client_rect(mut vm, dom, hit_nid)
-        let rect_oid = s12_make_dom_rect(mut vm, rx, ry, 0.0, rh, true)
+        vm.heap.set_prop(cp, "offset", .Number(caret_offset))
+        let rect_oid = s12_make_dom_rect(mut vm, caret_rx, caret_ry, 0.0, caret_rh, true)
         vm.heap.set_prop(cp, "\0cp_rect", .Object(rect_oid))
         return .Some(.Object(cp))
     }

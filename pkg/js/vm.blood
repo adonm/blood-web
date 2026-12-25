@@ -1578,6 +1578,35 @@ pub fn Vm.new() -> Vm {
     }
     heap.set_prop(array_proto, "\0sym:${sym_unscopables.raw}", .Object(arr_unscopables))
     heap.set_prop_meta(array_proto, "\0sym:${sym_unscopables.raw}", PropMeta { writable: false, enumerable: false, configurable: true })
+    let unsc_key = "\0sym:${sym_unscopables.raw}"
+    if lookup_global_ctor_proto(mut heap, global_env, "Element") is .Some((_, _, ep_u)) {
+        let el_unscop = heap.alloc_object_with_proto(.None)
+        for uk in ["after", "append", "before", "prepend", "remove", "replaceWith"] {
+            heap.set_prop(el_unscop, uk, .Bool(true))
+        }
+        heap.set_prop(ep_u, unsc_key, .Object(el_unscop))
+        heap.set_prop_meta(ep_u, unsc_key, PropMeta { writable: false, enumerable: false, configurable: true })
+    }
+    for cname in ["CharacterData", "DocumentType"] {
+        if lookup_global_ctor_proto(mut heap, global_env, cname) is .Some((_, _, cdp)) {
+            let cu = heap.alloc_object_with_proto(.None)
+            for uk in ["after", "before", "remove", "replaceWith"] {
+                heap.set_prop(cu, uk, .Bool(true))
+            }
+            heap.set_prop(cdp, unsc_key, .Object(cu))
+            heap.set_prop_meta(cdp, unsc_key, PropMeta { writable: false, enumerable: false, configurable: true })
+        }
+    }
+    for cname in ["Document", "DocumentFragment"] {
+        if lookup_global_ctor_proto(mut heap, global_env, cname) is .Some((_, _, dp)) {
+            let du = heap.alloc_object_with_proto(.None)
+            for uk in ["append", "prepend"] {
+                heap.set_prop(du, uk, .Bool(true))
+            }
+            heap.set_prop(dp, unsc_key, .Object(du))
+            heap.set_prop_meta(dp, unsc_key, PropMeta { writable: false, enumerable: false, configurable: true })
+        }
+    }
     let arr_vals_fn = heap.get_own_prop(array_proto, "values") ?? .Undefined
     heap.set_prop(array_proto, "\0sym:${sym_iterator.raw}", arr_vals_fn)
     heap.set_prop_meta(array_proto, "\0sym:${sym_iterator.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
@@ -3296,6 +3325,7 @@ pub fn Vm.has_pending_post_load_frame(vm: Vm) -> bool {
         if !io.queued_entries.is_empty() { return true }
         for rec in io.targets {
             if !rec.has_previous { return true }
+            if rec.last_eval_epoch != vm.dom_mutation_epoch { return true }
         }
     }
     for ro in vm.resize_observers {
@@ -3313,12 +3343,28 @@ pub fn Vm.next_post_load_tick_ms(vm: Vm) -> u64 {
     if !vm.microtasks.is_empty() || vm.has_pending_raf() {
         return vm.now_ms + 16
     }
+    let io_delay_t: Option<u64> = .None
     for io in vm.intersection_observers {
         if !io.alive { continue }
         if !io.queued_entries.is_empty() { return vm.now_ms + 16 }
         for rec in io.targets {
             if !rec.has_previous { return vm.now_ms + 16 }
+            if rec.last_eval_epoch != vm.dom_mutation_epoch {
+                let want = if io.delay > 0.0 {
+                    let due = (rec.last_notify_ms + io.delay).to_u64() + 1
+                    std.num.max(vm.now_ms + 16, due)
+                } else {
+                    vm.now_ms + 16
+                }
+                io_delay_t = match io_delay_t {
+                    .None => .Some(want)
+                    .Some(cur) => .Some(std.num.min(cur, want))
+                }
+            }
         }
+    }
+    if io_delay_t is .Some(dt) {
+        return dt
     }
     for ro in vm.resize_observers {
         if !ro.alive { continue }
@@ -4222,25 +4268,7 @@ priv fn construct_value_with_new_target(
     }
     let nat = vm.heap.functions[idx].native_id
     if nat == NAT_HTML_ELEMENT_CTOR {
-        if has_dom {
-            if vm.heap.get_own_prop(vm.global_obj, "\0ce_constructing_nid") is .Some(.Number(nf)) {
-                vm.heap.set_prop(vm.global_obj, "\0ce_constructing_nid", .Undefined)
-                let ce_nid = html.NodeId { raw: nf.to_u32() }
-                if new_target is .Function(nt_fid) {
-                    let nt_props = vm.heap.ensure_fn_props(nt_fid)
-                    if vm.heap.get_own_prop(nt_props, "prototype") is .Some(.Object(poid)) {
-                        vm.node_custom_protos.insert(ce_nid.raw, .Some(poid))
-                    }
-                }
-                return .DomNode(ce_nid)
-            }
-            if new_target is .Function(nt_fid) && !new_target.strict_eq(.Function(fid), vm.heap) {
-                if s12_construct_custom_element_via_super(mut vm, nt_fid, mut dom, has_dom) is .Some(ce_val) {
-                    return ce_val
-                }
-            }
-        }
-        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal constructor"))
+        return s14_html_constructor(mut vm, fid, new_target, mut dom, has_dom)?
     }
     if nat == NAT_OBJECT_CTOR || nat == NAT_REALM_OBJECT_CTOR {
         let default_obj_proto = if nat == NAT_REALM_OBJECT_CTOR {
@@ -4478,9 +4506,19 @@ priv fn construct_value_with_new_target(
     }
     if nat == NAT_EVENT_CTOR {
         let ev = construct_event(mut vm, args, false, mut dom, has_dom)?
-        if ev is .Object(eoid) && !new_target.strict_eq(.Function(fid), vm.heap) {
-            let p_val = get_prototype_from_constructor(mut vm, new_target, "Event", .Object(vm.event_proto), mut dom, has_dom)?
-            if p_val is .Object(poid) { vm.heap.set_proto(eoid, .Some(poid)) }
+        if ev is .Object(eoid) {
+            if vm.heap.get_own_prop(vm.heap.ensure_fn_props(fid), "\0ctor_realm") is .Some(.Object(rg)) {
+                let origin = match vm.heap.get_own_prop(rg, "\0time_origin_ms") {
+                    .Some(.Number(o)) => o
+                    _ => 0.0
+                }
+                let ts = std.f64.max(0.0, s12_now_ms(mut vm) - origin)
+                vm.heap.set_prop(eoid, "\0event_timestamp", .Number(ts))
+            }
+            if !new_target.strict_eq(.Function(fid), vm.heap) {
+                let p_val = get_prototype_from_constructor(mut vm, new_target, "Event", .Object(vm.event_proto), mut dom, has_dom)?
+                if p_val is .Object(poid) { vm.heap.set_proto(eoid, .Some(poid)) }
+            }
         }
         return ev
     }
@@ -4646,28 +4684,32 @@ priv fn construct_value_with_new_target(
         return call_native(mut vm, fid, nat, .Undefined, args, mut dom, has_dom)?
     }
 
-    let proto_val = get_prototype_from_constructor(mut vm, new_target, "Object", .Object(vm.object_proto), mut dom, has_dom)?
-    let inst_oid: ObjId = match proto_val {
-        .Object(poid) => vm.heap.alloc_object_with_proto(.Some(poid))
-        .Proxy(ppid) => {
-            let ioid = vm.heap.alloc_object_with_proto(.None)
-            vm.heap.objects[ioid.raw.to_u64()].proto_proxy = .Some(ppid)
-            ioid
-        }
-        .Array(paid) => {
-            let ioid = vm.heap.alloc_object_with_proto(.None)
-            vm.heap.objects[ioid.raw.to_u64()].proto_arr = .Some(paid)
-            ioid
-        }
-        .Function(pfid) => {
-            let pp = vm.heap.ensure_fn_props(pfid)
-            let ioid = vm.heap.alloc_object_with_proto(.Some(pp))
-            vm.heap.objects[ioid.raw.to_u64()].proto_val = .Some(.Function(pfid))
-            ioid
-        }
-        _ => vm.heap.alloc_object_with_proto(.Some(vm.object_proto))
-    }
     let is_derived = vm.heap.functions[idx].super_ctor.is_some() || vm.heap.functions[idx].is_derived_ctor
+    let inst_oid: ObjId = if is_derived {
+        vm.heap.alloc_object_with_proto(.None)
+    } else {
+        let proto_val = get_prototype_from_constructor(mut vm, new_target, "Object", .Object(vm.object_proto), mut dom, has_dom)?
+        match proto_val {
+            .Object(poid) => vm.heap.alloc_object_with_proto(.Some(poid))
+            .Proxy(ppid) => {
+                let ioid = vm.heap.alloc_object_with_proto(.None)
+                vm.heap.objects[ioid.raw.to_u64()].proto_proxy = .Some(ppid)
+                ioid
+            }
+            .Array(paid) => {
+                let ioid = vm.heap.alloc_object_with_proto(.None)
+                vm.heap.objects[ioid.raw.to_u64()].proto_arr = .Some(paid)
+                ioid
+            }
+            .Function(pfid) => {
+                let pp = vm.heap.ensure_fn_props(pfid)
+                let ioid = vm.heap.alloc_object_with_proto(.Some(pp))
+                vm.heap.objects[ioid.raw.to_u64()].proto_val = .Some(.Function(pfid))
+                ioid
+            }
+            _ => vm.heap.alloc_object_with_proto(.Some(vm.object_proto))
+        }
+    }
     if !is_derived {
         if vm.heap.functions[idx].field_init_chunk is .Some(fcid) {
             let fenv = vm.heap.functions[idx].env ?? vm.global_env
@@ -4716,13 +4758,33 @@ priv fn do_super_call(
                 let inst_oid = if raw_inst is .Object(roid) { roid } else { vm.heap.alloc_object() }
                 call_fn_construct_nt(mut vm, super_fid, inst_oid, true, nt, args, mut dom, has_dom)?
             } else {
+                let pval = get_prototype_from_constructor(mut vm, nt, "Object", .Object(vm.object_proto), mut dom, has_dom)?
+                let inst_oid: ObjId = match pval {
+                    .Object(poid) => vm.heap.alloc_object_with_proto(.Some(poid))
+                    .Proxy(ppid) => {
+                        let ioid = vm.heap.alloc_object_with_proto(.None)
+                        vm.heap.objects[ioid.raw.to_u64()].proto_proxy = .Some(ppid)
+                        ioid
+                    }
+                    .Array(paid) => {
+                        let ioid = vm.heap.alloc_object_with_proto(.None)
+                        vm.heap.objects[ioid.raw.to_u64()].proto_arr = .Some(paid)
+                        ioid
+                    }
+                    .Function(pfid) => {
+                        let pp = vm.heap.ensure_fn_props(pfid)
+                        let ioid = vm.heap.alloc_object_with_proto(.Some(pp))
+                        vm.heap.objects[ioid.raw.to_u64()].proto_val = .Some(.Function(pfid))
+                        ioid
+                    }
+                    _ => vm.heap.alloc_object_with_proto(.Some(vm.object_proto))
+                }
                 if sidx < vm.heap.functions.len() && vm.heap.functions[sidx].alive {
                     if vm.heap.functions[sidx].field_init_chunk is .Some(sfcid) {
                         let senv = vm.heap.functions[sidx].env ?? vm.global_env
-                        run_field_init_chunk(mut vm, sfcid, senv, raw_inst, mut dom, has_dom)?
+                        run_field_init_chunk(mut vm, sfcid, senv, .Object(inst_oid), mut dom, has_dom)?
                     }
                 }
-                let inst_oid = if raw_inst is .Object(roid) { roid } else { vm.heap.alloc_object() }
                 call_fn_construct_nt(mut vm, super_fid, inst_oid, false, nt, args, mut dom, has_dom)?
             }
         }
@@ -4738,7 +4800,7 @@ priv fn do_super_call(
         _ => raw_inst
     }
     if cur_ctor_opt is .Some(.Function(cur_ctor)) {
-        if is_native_super {
+        if is_native_super && !(eff_this is .DomNode(_)) {
             let nt_is_cur = nt.strict_eq(.Function(cur_ctor), vm.heap)
             let target_proto: Option<ObjId> = if nt_is_cur {
                 .Some(vm.heap.ensure_fn_prototype(cur_ctor))
@@ -5681,7 +5743,20 @@ priv fn eval_in_op(
             }
             dom_walk_proto_has_prop(vm, vm.dom_string_map_proto, key)
         }
-        .Promise(_) | .RegExp(_) | .Map(_) | .Set(_)
+        .Promise(pid) => {
+            let pidx = pid.raw.to_u64()
+            if pidx < vm.heap.promises.len() && vm.heap.promises[pidx].alive {
+                if vm.heap.promises[pidx].extra_props is .Some(ep) {
+                    if vm.heap.has_prop(ep, key) || vm.heap.get_prop_meta(ep, key).is_some() {
+                        return true
+                    }
+                }
+                let p_proto = vm.heap.promises[pidx].custom_proto ?? vm.promise_proto
+                return dom_walk_proto_has_prop(vm, p_proto, key)
+            }
+            false
+        }
+        .RegExp(_) | .Map(_) | .Set(_)
         | .WeakMap(_) | .WeakSet(_) | .Generator(_) => {
             false
         }
@@ -10646,6 +10721,9 @@ priv fn run_chunk_from(
                 if vm.heap.objects[oid.raw.to_u64()].slots.is_empty() {
                     vm.heap.objects[oid.raw.to_u64()].slots = Vec.with_capacity(4)
                 }
+                if vm.current_realm_global is .Some(rg) {
+                    vm.heap.set_prop(oid, "\0realm_global", .Object(rg))
+                }
                 stack.push(.Object(oid))
             }
             .SetPropInit(ni) => {
@@ -12252,6 +12330,7 @@ priv fn is_reflected_dom_attr_for_tag(prop: str, tag: str) -> bool {
         return tag == "input" || tag == "button" || tag == "select" || tag == "textarea" || tag == "form"
             || tag == "fieldset" || tag == "iframe" || tag == "object" || tag == "output" || tag == "map"
             || tag == "meta" || tag == "param" || tag == "slot" || tag == "a" || tag == "embed" || tag == "img"
+            || tag == "details"
     }
     if prop == "value" {
         return tag == "input" || tag == "option" || tag == "button" || tag == "li"
@@ -12448,6 +12527,27 @@ priv fn get_member(
                     if dom.get_element_by_id(prop) is .Some(nid) {
                         return .DomNode(nid)
                     }
+                    // HTML Window named access: connected img/embed/form/object with matching `name`
+                    let named_els: Vec<html.NodeId> = []
+                    for cn in dom_preorder_subtree(dom, html.ROOT_NODE) {
+                        if cn.index() >= dom.nodes.len() { continue }
+                        if dom.nodes[cn.index()].kind is .Element(el) {
+                            let nt_lw = std.text.ascii_lower_str(el.tag)
+                            if (nt_lw == "img" || nt_lw == "embed" || nt_lw == "form" || nt_lw == "object")
+                                && s14_get_null_ns_attr(vm, dom, cn, "name") == .Some(prop.clone())
+                            {
+                                named_els.push(cn)
+                            }
+                        }
+                    }
+                    if named_els.len() == 1 {
+                        return .DomNode(named_els[0])
+                    } else if named_els.len() > 1 {
+                        let nitems: Vec<Value> = []
+                        for ne in named_els { nitems.push(.DomNode(ne)) }
+                        let naid = vm.heap.alloc_array_with(move nitems)
+                        return s12_attach_list_item(mut vm, naid)
+                    }
                 }
                 return .Undefined
             }
@@ -12512,6 +12612,12 @@ priv fn get_member(
                         return if idx < toks.len() { .Str(vm.heap.alloc_str(toks[idx].clone())) } else { .Undefined }
                     }
                 }
+                if vm.heap.get_own_prop(id, "\0opt_coll_sel") is .Some(.Number(sn)) {
+                    let sel_nid = html.NodeId { raw: sn.to_u32() }
+                    if s14_opt_coll_get(mut vm, dom, sel_nid, prop) is .Some(ov) {
+                        return ov
+                    }
+                }
                 if vm.heap.get_own_prop(id, "\0nnm_el") is .Some(.Number(en)) {
                     let el_nid = html.NodeId { raw: en.to_u32() }
                     let attrs = dom_sync_attrs_read(mut vm, dom, el_nid)
@@ -12568,17 +12674,22 @@ priv fn get_member(
                 if prop == "isConnected" { return .Bool(true) }
                 if prop == "scrollingElement" {
                     if has_dom {
-                        let is_quirks = match dom.doctype_name {
-                            .Some(dn) if html.eq_ignore_ascii_case(dn, "html") => false
-                            _ => true
+                        let search_root = doc_nid
+                        let is_quirks = if search_root == html.ROOT_NODE {
+                            match dom.doctype_name {
+                                .Some(dn) if html.eq_ignore_ascii_case(dn, "html") => false
+                                _ => true
+                            }
+                        } else {
+                            false
                         }
                         if is_quirks {
-                            let b_list = dom.get_elements_by_tag_name(html.ROOT_NODE, "body")
+                            let b_list = dom.get_elements_by_tag_name(search_root, "body")
                             if !b_list.is_empty() {
                                 return dom_node_to_js_value(vm, b_list[0])
                             }
                         }
-                        let h_list = dom.get_elements_by_tag_name(html.ROOT_NODE, "html")
+                        let h_list = dom.get_elements_by_tag_name(search_root, "html")
                         if !h_list.is_empty() {
                             return dom_node_to_js_value(vm, h_list[0])
                         }
@@ -12964,10 +13075,10 @@ priv fn get_member(
                 return s12_assigned_slot_public(vm, dom, nid)
             }
             if prop == "innerHTML" {
-                return .Str(vm.heap.alloc_str(dom_get_inner_html(dom, nid)))
+                return .Str(vm.heap.alloc_str(s14_serialize_html_with_is(vm, dom, nid, false)))
             }
             if prop == "outerHTML" {
-                return .Str(vm.heap.alloc_str(dom.serialize_html(nid)))
+                return .Str(vm.heap.alloc_str(s14_serialize_html_with_is(vm, dom, nid, true)))
             }
             if prop == "style" && nt == 1 {
                 return .DomStyle(nid)
@@ -13034,13 +13145,24 @@ priv fn get_member(
                 css_sync_transitions_all(mut vm, dom)
                 return .Number(dom_compute_element_metric(vm, dom, nid, prop))
             }
+            if prop == "options" && nt == 1 && dom.tag_of(nid) == .Some("select") {
+                return s14_make_options_collection(mut vm, nid)
+            }
+            if nt == 1 && dom.tag_of(nid) == .Some("select") {
+                if to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(_) {
+                    if s14_opt_coll_get(mut vm, dom, nid, prop) is .Some(ov) {
+                        return ov
+                    }
+                }
+            }
             if nt == 1 && (prop == "scrollTop" || prop == "scrollLeft") {
                 let tag_lw = std.text.ascii_lower_str(dom.tag_of(nid) ?? "")
                 let is_quirks = match dom.doctype_name {
                     .Some(dn) if html.eq_ignore_ascii_case(dn, "html") => false
                     _ => true
                 }
-                if tag_lw == "html" || (tag_lw == "body" && is_quirks) {
+                let is_main_doc = dom_get_root_node(vm, dom, nid, true) == html.ROOT_NODE
+                if is_main_doc && (tag_lw == "html" || (tag_lw == "body" && is_quirks)) {
                     let cur_v = if prop == "scrollTop" { vm.scroll_y } else { vm.scroll_x }
                     if cur_v == 0.0 {
                         if css_initial_mandatory_snap_offset(vm, dom, nid, prop == "scrollTop") is .Some(snap_v) {
@@ -13061,8 +13183,9 @@ priv fn get_member(
                     }
                 }
                 if sv > 0.0 {
-                    let sw = dom_compute_element_metric(vm, dom, nid, if prop == "scrollTop" { "scrollHeight" } else { "scrollWidth" })
-                    let cw = dom_compute_element_metric(vm, dom, nid, if prop == "scrollTop" { "clientHeight" } else { "clientWidth" })
+                    let m_sc = dom_compute_element_metrics_mut(mut vm, dom, nid)
+                    let sw = if prop == "scrollTop" { m_sc.scroll_height.to_f64() } else { m_sc.scroll_width.to_f64() }
+                    let cw = if prop == "scrollTop" { m_sc.client_height.to_f64() } else { m_sc.client_width.to_f64() }
                     let max_s = if sw > cw { sw - cw } else { 0.0 }
                     if sv > max_s {
                         if prop == "scrollTop" {
@@ -13186,7 +13309,7 @@ priv fn get_member(
                     return .Str(vm.heap.alloc_str(tv))
                 }
                 if prop == "value" && tag_lw == "select" {
-                    let sv = dom_select_selected_value(dom, nid)
+                    let sv = s14_select_selected_value(vm, dom, nid)
                     return .Str(vm.heap.alloc_str(sv))
                 }
                 if prop == "form" && (tag_lw == "input" || tag_lw == "button" || tag_lw == "select" || tag_lw == "textarea" || tag_lw == "fieldset" || tag_lw == "output" || tag_lw == "object" || tag_lw == "label" || tag_lw == "legend" || tag_lw == "option") {
@@ -13222,17 +13345,25 @@ priv fn get_member(
                     let resolved = s13_resolve_url_against(raw_h, base) ?? raw_h
                     return .Str(vm.heap.alloc_str(resolved))
                 }
-                if prop == "text" && (tag_lw == "a" || tag_lw == "title" || tag_lw == "option") {
+                if prop == "text" && (tag_lw == "a" || tag_lw == "title" || tag_lw == "option" || tag_lw == "script") {
                     return .Str(vm.heap.alloc_str(dom.text_content(nid)))
                 }
                 if (prop == "value" || prop == "defaultValue") && tag_lw == "output" {
                     return .Str(vm.heap.alloc_str(dom.text_content(nid)))
                 }
                 if is_boolean_reflected_attr(prop) is .Some(battr) {
-                    return .Bool(dom.get_element_attr(nid, battr).is_some())
+                    return .Bool(s14_get_null_ns_attr(vm, dom, nid, battr).is_some())
                 }
                 if is_reflected_dom_attr_for_tag(prop, tag_lw) {
-                    let val = dom.get_element_attr(nid, prop) ?? ""
+                    let raw_val = s14_get_null_ns_attr(vm, dom, nid, prop)
+                    let val = if prop == "type" && tag_lw == "input" {
+                        match raw_val {
+                            .Some(s) if !s.is_empty() => s
+                            _ => "text"
+                        }
+                    } else {
+                        raw_val ?? ""
+                    }
                     return .Str(vm.heap.alloc_str(val))
                 }
             }
@@ -13286,6 +13417,11 @@ priv fn get_member(
                 }
             }
             if prop == "localName" && nt == 1 {
+                if vm.node_custom_protos.lookup(nid.raw) is .Some(.Some(cp)) {
+                    if !s14_proto_inherits_from(vm, cp, vm.element_proto) {
+                        return .Undefined
+                    }
+                }
                 return match dom.tag_of(nid) {
                     .Some(t) => .Str(vm.heap.alloc_str(t))
                     .None => .Undefined
@@ -13307,6 +13443,11 @@ priv fn get_member(
                 }
             }
             if prop == "nodeName" {
+                if vm.node_custom_protos.lookup(nid.raw) is .Some(.Some(cp)) {
+                    if !s14_proto_inherits_from(vm, cp, vm.node_proto) {
+                        return .Undefined
+                    }
+                }
                 return match dom.nodes[nid.index()].kind {
                     .Element(el) => {
                         let qn = match vm.node_el_prefix.lookup(nid.raw) {
@@ -13479,7 +13620,7 @@ priv fn get_member(
             }
             let proto_v = lookup_object_prop_with_accessors(mut vm, vm.css_style_proto, obj, prop, mut dom, has_dom)?
             if !(proto_v is .Undefined) { return proto_v }
-            .Str(vm.heap.alloc_str(dom_style_get(dom, nid, prop)))
+            .Str(vm.heap.alloc_str(s14_dom_style_get_null_ns(vm, dom, nid, prop)))
         }
         .DomDataset(nid) => {
             if !has_dom { return .Undefined }
@@ -13753,6 +13894,12 @@ priv fn set_member(
                     }
                     if !vm.heap.has_prop(id, prop) && hc_named_item(vm, dom, hc_id, prop).is_some() {
                         return false
+                    }
+                }
+                if vm.heap.get_own_prop(id, "\0opt_coll_sel") is .Some(.Number(sn)) {
+                    let sel_nid = html.NodeId { raw: sn.to_u32() }
+                    if s14_opt_coll_set(mut vm, mut dom, sel_nid, prop, val, has_dom)? {
+                        return true
                     }
                 }
                 if vm.heap.get_own_prop(id, "\0dtl_nid") is .Some(.Number(dn)) {
@@ -14031,7 +14178,7 @@ priv fn set_member(
             if !has_dom || nid.index() >= dom.nodes.len() { return true }
             let nt = dom_node_type(vm, dom, nid)
             if prop == "textContent"
-                || (nt == 1 && prop == "text" && (dom.tag_of(nid) == .Some("a") || dom.tag_of(nid) == .Some("title") || dom.tag_of(nid) == .Some("option")) && hc_element_is_html(dom, nid))
+                || (nt == 1 && prop == "text" && (dom.tag_of(nid) == .Some("a") || dom.tag_of(nid) == .Some("title") || dom.tag_of(nid) == .Some("option") || dom.tag_of(nid) == .Some("script")) && hc_element_is_html(dom, nid))
                 || (nt == 1 && (prop == "value" || prop == "defaultValue") && dom.tag_of(nid) == .Some("output") && hc_element_is_html(dom, nid))
             {
                 if nt == 9 || nt == 10 { return true }
@@ -14039,6 +14186,15 @@ priv fn set_member(
                 if nt == 3 || nt == 4 || nt == 8 || nt == 7 {
                     dom_set_char_data(mut vm, mut dom, nid, new_text)
                 } else {
+                    if prop == "value" && dom.tag_of(nid) == .Some("output") {
+                        let oep = ce_ensure_extra_props(mut vm, nid)
+                        if vm.heap.get_own_prop(oep, "\0output_default_value").is_none() {
+                            vm.heap.set_prop(oep, "\0output_default_value", .Str(vm.heap.alloc_str(dom.text_content(nid))))
+                        }
+                    } else if prop == "defaultValue" && dom.tag_of(nid) == .Some("output") {
+                        let oep = ce_ensure_extra_props(mut vm, nid)
+                        vm.heap.set_prop(oep, "\0output_default_value", .Str(vm.heap.alloc_str(new_text.clone())))
+                    }
                     let removed = dom.children_ids(nid)
                     let was_conn = dom_is_shadow_connected(vm, dom, nid)
                     dom.set_text_content(nid, new_text)
@@ -14050,6 +14206,9 @@ priv fn set_member(
                     }
                     if was_conn {
                         for r in removed { s12_ce_notify_disconnected_subtree(mut vm, mut dom, r)? }
+                        if dom.tag_of(nid) == .Some("script") {
+                            s14_maybe_exec_connected_script(mut vm, mut dom, nid, has_dom)?
+                        }
                     }
                 }
             } else if prop == "innerText" && nt == 1 && dom_node_is_html_el(dom, nid) {
@@ -14156,18 +14315,25 @@ priv fn set_member(
                     s12_ce_notify_attr_changed(mut vm, mut dom, nid, aria_attr, old_a, .Some(v), .None)?
                 }
             } else if nt == 1 && is_boolean_reflected_attr(prop) is .Some(battr) {
-                let old_a = dom_attrs_get_raw_first(mut vm, dom, nid, battr)
-                if val.is_truthy(vm.heap) {
-                    dom_attrs_set_simple(mut vm, mut dom, nid, battr, "")
-                    s12_ce_notify_attr_changed(mut vm, mut dom, nid, battr, old_a, .Some(""), .None)?
+                if battr == "selected" && dom.tag_of(nid) == .Some("option") {
+                    s14_sync_option_selected(mut vm, mut dom, nid, val.is_truthy(vm.heap))?
                 } else {
-                    dom_attrs_remove_by_name(mut vm, mut dom, nid, battr, true)
-                    if battr == "disabled" {
-                        let ep = ce_ensure_extra_props(mut vm, nid)
-                        vm.heap.set_prop(ep, "\0explicitly_enabled", .Bool(true))
-                    }
-                    if old_a.is_some() {
-                        s12_ce_notify_attr_changed(mut vm, mut dom, nid, battr, old_a, .None, .None)?
+                    let old_a = dom_attrs_get_raw_first(mut vm, dom, nid, battr)
+                    if val.is_truthy(vm.heap) {
+                        dom_attrs_set_simple(mut vm, mut dom, nid, battr, "")
+                        s12_ce_notify_attr_changed(mut vm, mut dom, nid, battr, old_a, .Some(""), .None)?
+                        if battr == "open" && dom.tag_of(nid) == .Some("details") {
+                            s14_ensure_details_exclusivity(mut vm, mut dom, [nid])?
+                        }
+                    } else {
+                        dom_attrs_remove_by_name(mut vm, mut dom, nid, battr, true)
+                        if battr == "disabled" {
+                            let ep = ce_ensure_extra_props(mut vm, nid)
+                            vm.heap.set_prop(ep, "\0explicitly_enabled", .Bool(true))
+                        }
+                        if old_a.is_some() {
+                            s12_ce_notify_attr_changed(mut vm, mut dom, nid, battr, old_a, .None, .None)?
+                        }
                     }
                 }
             } else if nt == 1 && prop == "value" && dom.tag_of(nid) == .Some("textarea") {
@@ -14184,6 +14350,9 @@ priv fn set_member(
                 vm.heap.set_prop(ep, "\0textarea_val", .Str(vm.heap.alloc_str(v)))
                 dom_attrs_set_simple(mut vm, mut dom, nid, "value", v)
                 s12_ce_notify_attr_changed(mut vm, mut dom, nid, "value", old_a, .Some(v), .None)?
+            } else if nt == 1 && prop == "value" && dom.tag_of(nid) == .Some("select") {
+                let v = to_string_vm(mut vm, val, mut dom, has_dom)?
+                s14_select_set_value(mut vm, mut dom, nid, v)?
             } else if nt == 1 && is_reflected_dom_attr_for_tag(prop, std.text.ascii_lower_str(dom.tag_of(nid) ?? "")) {
                 let old_a = dom_attrs_get_raw_first(mut vm, dom, nid, prop)
                 let v = to_string_vm(mut vm, val, mut dom, has_dom)?
@@ -14243,8 +14412,16 @@ priv fn set_member(
                     .Some(dn) if html.eq_ignore_ascii_case(dn, "html") => false
                     _ => true
                 }
-                if tag_lw == "html" || (tag_lw == "body" && is_quirks) {
+                let is_main_doc = dom_get_root_node(vm, dom, nid, true) == html.ROOT_NODE
+                if is_main_doc && (tag_lw == "html" || (tag_lw == "body" && is_quirks)) {
                     let clamped = if nv < 0.0 { 0.0 } else { nv }
+                    let m_root = dom_compute_element_metrics_mut(mut vm, dom, nid)
+                    let max_r = if prop == "scrollTop" {
+                        std.f64.max(0.0, m_root.scroll_height.to_f64() - vm.viewport_height)
+                    } else {
+                        std.f64.max(0.0, m_root.scroll_width.to_f64() - vm.viewport_width)
+                    }
+                    if max_r > 0.0 && clamped > max_r { clamped = max_r }
                     if prop == "scrollTop" {
                         vm.scroll_y = clamped
                         vm.heap.env_define(vm.global_env, "scrollY", .Number(vm.scroll_y))
@@ -14258,14 +14435,17 @@ priv fn set_member(
                     vm.dom_mutation_epoch += 1
                     return true
                 }
-                let sw = dom_compute_element_metric(vm, dom, nid, if prop == "scrollTop" { "scrollHeight" } else { "scrollWidth" })
-                let cw = dom_compute_element_metric(vm, dom, nid, if prop == "scrollTop" { "clientHeight" } else { "clientWidth" })
+                let m_sc = dom_compute_element_metrics_mut(mut vm, dom, nid)
+                let sw = if prop == "scrollTop" { m_sc.scroll_height.to_f64() } else { m_sc.scroll_width.to_f64() }
+                let cw = if prop == "scrollTop" { m_sc.client_height.to_f64() } else { m_sc.client_width.to_f64() }
                 let max_s = if sw > cw { sw - cw } else { 0.0 }
                 let clamped = if prop == "scrollLeft" && nv < 0.0 {
                     // Allow negative scrollLeft in RTL containers, clamped to [-max_s, 0]
                     if nv < -max_s { -max_s } else { nv }
                 } else if max_s > 0.0 {
                     if nv < 0.0 { 0.0 } else if nv > max_s { max_s } else { nv }
+                } else if cw > 0.0 {
+                    0.0
                 } else {
                     if nv < 0.0 { 0.0 } else { nv }
                 }
@@ -14283,15 +14463,6 @@ priv fn set_member(
                 let cur_sy_st = vm.el_scroll_top.lookup(nid.raw) ?? 0.0
                 let (_, _, old_dx_st, old_dy_st) = dom.scroll_states.lookup(nid.raw) ?? (0.0, 0.0, 0.0, 0.0)
                 dom.scroll_states.insert(nid.raw, (cur_sx_st, cur_sy_st, old_dx_st, old_dy_st))
-                let ep = match vm.node_extra_props.lookup(nid.raw) {
-                    .Some(existing) => existing
-                    .None => {
-                        let fresh = vm.heap.alloc_object_with_proto(.None)
-                        vm.node_extra_props.insert(nid.raw, fresh)
-                        fresh
-                    }
-                }
-                vm.heap.set_prop(ep, prop, .Number(clamped))
                 vm.dom_mutation_epoch += 1
                 if clamped != prev_sv {
                     s13_queue_scroll_event(mut vm, nid)
@@ -14299,6 +14470,8 @@ priv fn set_member(
             } else if (prop == "width" || prop == "height") && (dom.tag_of(nid) == .Some("canvas") || dom.tag_of(nid) == .Some("iframe")) {
                 let v = to_string_vm(mut vm, val, mut dom, has_dom)?
                 dom_attrs_set_simple(mut vm, mut dom, nid, prop, v)
+            } else if nt == 1 && dom.tag_of(nid) == .Some("select") && to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap).is_some() {
+                let _ = s14_opt_coll_set(mut vm, mut dom, nid, prop, val, has_dom)?
             } else if prop == "adoptedStyleSheets" && (dom_is_shadow_root(vm, nid) || dom.is_shadow_root(nid)) {
                 set_shadow_adopted_sheets(mut vm, mut dom, nid, val, has_dom)?
             } else {
@@ -14311,7 +14484,10 @@ priv fn set_member(
                     }
                 }
                 if !vm.heap.has_prop(ep, prop) {
-                    let pcur: Option<ObjId> = .Some(dom_prototype_for_node(vm, dom, has_dom, nid))
+                    let pcur: Option<ObjId> = match vm.node_custom_protos.lookup(nid.raw) {
+                        .Some(cp_opt) => cp_opt
+                        .None => .Some(dom_prototype_for_node(vm, dom, has_dom, nid))
+                    }
                     let psteps: u32 = 0
                     while pcur is .Some(pcid) && psteps < 64 {
                         if vm.heap.get_prop_meta(pcid, prop) is .Some(pm) {
@@ -14357,6 +14533,7 @@ priv fn set_member(
             if old != fresh_opt || prop == "cssText" {
                 notify_mutation_full(mut vm, dom, "attributes", nid, [], [], .None, .None, .Some("style"), .None, old)
                 s12_ce_notify_attr_changed(mut vm, mut dom, nid, "style", old, fresh_opt, .None)?
+                s14_schedule_anim_or_transition_events(mut vm, dom, nid, .Some("style"))
             }
             if prop == "display" || prop == "width" || prop == "height" {
                 iframe_maybe_schedule_resize(mut vm, dom, nid)
