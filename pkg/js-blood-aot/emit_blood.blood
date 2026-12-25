@@ -1,0 +1,2470 @@
+namespace js_blood_aot
+
+// ============================================================================
+// Optimization Statistics & Emitted Artifacts
+// ============================================================================
+
+/// Summary of pre-emission IR optimizations and CFG structuring.
+@derive(Copy, Eq, Show)
+pub struct OptStats {
+    pub eliminated_guards: u32
+    pub eliminated_unboxes: u32
+    pub structured_loops: u32
+    pub used_structured_cfg: bool
+}
+
+/// Result of optimizing a verified `FnSpec`.
+@derive(Eq, Show)
+pub struct OptResult {
+    pub spec: FnSpec
+    pub stats: OptStats
+    pub entry_known_i32: Set<u32>
+    pub entry_known_f64: Set<u32>
+    pub entry_known_shape: Map<u32, u64>
+}
+
+/// Emitted pure-Blood static AOT module (`caps: []`, zero `unsafe`, zero FFI).
+@derive(Eq, Show)
+pub struct EmittedAot {
+    pub module_ns: str
+    pub fn_name: str
+    pub blood_source: str
+    pub opt_stats: OptStats
+}
+
+/// Emitted self-contained Tier-2 `cdylib` Blood package (`caps: []`, zero `unsafe`).
+@derive(Eq, Show)
+pub struct EmittedCdylib {
+    pub pkg_name: str
+    pub package_manifest: str
+    pub mod_source: str
+    pub opt_stats: OptStats
+}
+
+// ============================================================================
+// Pre-Emission IR Optimizer (Redundant Guard + Box/Unbox Elimination)
+// ============================================================================
+
+priv fn clear_map_vals(mut m: Map<u32, u32>, target_val: u32) {
+    let drop_keys: Vec<u32> = []
+    for k in m.keys_view() {
+        if m.get_cloned(k) is .Some(v) {
+            if v == target_val {
+                drop_keys.push(k)
+            }
+        }
+    }
+    for k in drop_keys {
+        let _ = m.remove(k)
+    }
+}
+
+priv fn invalidate_tagged_reg(
+    reg: u32,
+    mut known_i32: Set<u32>,
+    mut known_f64: Set<u32>,
+    mut known_shape: Map<u32, u64>,
+    mut boxed_from_i32: Map<u32, u32>,
+    mut boxed_from_f64: Map<u32, u32>,
+    mut unboxed_i32_of: Map<u32, u32>,
+    mut unboxed_f64_of: Map<u32, u32>,
+) {
+    let _ = known_i32.remove(reg)
+    let _ = known_f64.remove(reg)
+    let _ = known_shape.remove(reg)
+    let _ = boxed_from_i32.remove(reg)
+    let _ = boxed_from_f64.remove(reg)
+    let _ = unboxed_i32_of.remove(reg)
+    let _ = unboxed_f64_of.remove(reg)
+}
+
+/// Eliminate redundant type/shape guards and redundant box->unbox / repeated unbox
+/// sequences prior to Blood source emission.
+pub fn optimize_fn(spec: FnSpec) -> OptResult {
+    let entry_i32: Set<u32> = Set.new()
+    let entry_f64: Set<u32> = Set.new()
+    let entry_shape: Map<u32, u64> = Map.new()
+
+    let dedup_guards: Vec<IcGuard> = []
+    let eliminated_guards = 0u32
+    let eliminated_unboxes = 0u32
+
+    for g in spec.ic_guards {
+        match g.kind {
+            .Int32 => {
+                if entry_i32.contains(g.reg) {
+                    eliminated_guards += 1u32
+                } else {
+                    entry_i32.insert(g.reg)
+                    dedup_guards.push(g)
+                }
+            }
+            .Float64 => {
+                if entry_f64.contains(g.reg) {
+                    eliminated_guards += 1u32
+                } else {
+                    entry_f64.insert(g.reg)
+                    dedup_guards.push(g)
+                }
+            }
+            .Shape { expected_shape } => {
+                if entry_shape.get_cloned(g.reg) == .Some(expected_shape) {
+                    eliminated_guards += 1u32
+                } else {
+                    entry_shape.insert(g.reg, expected_shape)
+                    dedup_guards.push(g)
+                }
+            }
+            .HostBrand { .. } => {
+                dedup_guards.push(g)
+            }
+        }
+    }
+
+    let new_blocks: Vec<Block> = []
+    for b in spec.blocks {
+        let known_i32: Set<u32> = Set.new()
+        let known_f64: Set<u32> = Set.new()
+        let known_shape: Map<u32, u64> = Map.new()
+        let boxed_from_i32: Map<u32, u32> = Map.new()
+        let boxed_from_f64: Map<u32, u32> = Map.new()
+        let unboxed_i32_of: Map<u32, u32> = Map.new()
+        let unboxed_f64_of: Map<u32, u32> = Map.new()
+
+        if b.id == 0u32 {
+            for r in entry_i32.items_view() {
+                known_i32.insert(r)
+            }
+            for r in entry_f64.items_view() {
+                known_f64.insert(r)
+            }
+            for r in entry_shape.keys_view() {
+                if entry_shape.get_cloned(r) is .Some(sh) {
+                    known_shape.insert(r, sh)
+                }
+            }
+        }
+
+        let new_ops: Vec<Op> = []
+        for op in b.ops {
+            match op {
+                .GuardInt32 { reg, deopt_pc } => {
+                    if known_i32.contains(reg) {
+                        eliminated_guards += 1u32
+                    } else {
+                        known_i32.insert(reg)
+                        new_ops.push(.GuardInt32 { reg, deopt_pc })
+                    }
+                }
+                .GuardFloat64 { reg, deopt_pc } => {
+                    if known_f64.contains(reg) {
+                        eliminated_guards += 1u32
+                    } else {
+                        known_f64.insert(reg)
+                        new_ops.push(.GuardFloat64 { reg, deopt_pc })
+                    }
+                }
+                .GuardShape { obj_reg, expected_shape, deopt_pc } => {
+                    if known_shape.get_cloned(obj_reg) == .Some(expected_shape) {
+                        eliminated_guards += 1u32
+                    } else {
+                        known_shape.insert(obj_reg, expected_shape)
+                        new_ops.push(.GuardShape { obj_reg, expected_shape, deopt_pc })
+                    }
+                }
+                .BoxInt32 { dst, src } => {
+                    invalidate_tagged_reg(
+                        dst,
+                        mut known_i32,
+                        mut known_f64,
+                        mut known_shape,
+                        mut boxed_from_i32,
+                        mut boxed_from_f64,
+                        mut unboxed_i32_of,
+                        mut unboxed_f64_of,
+                    )
+                    known_i32.insert(dst)
+                    boxed_from_i32.insert(dst, src)
+                    unboxed_i32_of.insert(dst, src)
+                    new_ops.push(.BoxInt32 { dst, src })
+                }
+                .UnboxInt32 { dst, src, deopt_pc } => {
+                    if boxed_from_i32.get_cloned(src) is .Some(orig_i) {
+                        eliminated_unboxes += 1u32
+                        if dst != orig_i {
+                            clear_map_vals(mut boxed_from_i32, dst)
+                            clear_map_vals(mut unboxed_i32_of, dst)
+                            new_ops.push(.MoveI32 { dst, src: orig_i })
+                        }
+                    } else if unboxed_i32_of.get_cloned(src) is .Some(prev_i) {
+                        eliminated_unboxes += 1u32
+                        if dst != prev_i {
+                            clear_map_vals(mut boxed_from_i32, dst)
+                            clear_map_vals(mut unboxed_i32_of, dst)
+                            new_ops.push(.MoveI32 { dst, src: prev_i })
+                        }
+                    } else {
+                        clear_map_vals(mut boxed_from_i32, dst)
+                        clear_map_vals(mut unboxed_i32_of, dst)
+                        known_i32.insert(src)
+                        unboxed_i32_of.insert(src, dst)
+                        new_ops.push(.UnboxInt32 { dst, src, deopt_pc })
+                    }
+                }
+                .BoxFloat64 { dst, src } => {
+                    invalidate_tagged_reg(
+                        dst,
+                        mut known_i32,
+                        mut known_f64,
+                        mut known_shape,
+                        mut boxed_from_i32,
+                        mut boxed_from_f64,
+                        mut unboxed_i32_of,
+                        mut unboxed_f64_of,
+                    )
+                    known_f64.insert(dst)
+                    boxed_from_f64.insert(dst, src)
+                    unboxed_f64_of.insert(dst, src)
+                    new_ops.push(.BoxFloat64 { dst, src })
+                }
+                .UnboxFloat64 { dst, src, deopt_pc } => {
+                    if boxed_from_f64.get_cloned(src) is .Some(orig_f) {
+                        eliminated_unboxes += 1u32
+                        if dst != orig_f {
+                            clear_map_vals(mut boxed_from_f64, dst)
+                            clear_map_vals(mut unboxed_f64_of, dst)
+                            new_ops.push(.MoveF64 { dst, src: orig_f })
+                        }
+                    } else if unboxed_f64_of.get_cloned(src) is .Some(prev_f) {
+                        eliminated_unboxes += 1u32
+                        if dst != prev_f {
+                            clear_map_vals(mut boxed_from_f64, dst)
+                            clear_map_vals(mut unboxed_f64_of, dst)
+                            new_ops.push(.MoveF64 { dst, src: prev_f })
+                        }
+                    } else {
+                        clear_map_vals(mut boxed_from_f64, dst)
+                        clear_map_vals(mut unboxed_f64_of, dst)
+                        known_f64.insert(src)
+                        unboxed_f64_of.insert(src, dst)
+                        new_ops.push(.UnboxFloat64 { dst, src, deopt_pc })
+                    }
+                }
+                .ConstI32 { dst, val } => {
+                    clear_map_vals(mut boxed_from_i32, dst)
+                    clear_map_vals(mut unboxed_i32_of, dst)
+                    new_ops.push(.ConstI32 { dst, val })
+                }
+                .MoveI32 { dst, src } => {
+                    clear_map_vals(mut boxed_from_i32, dst)
+                    clear_map_vals(mut unboxed_i32_of, dst)
+                    new_ops.push(.MoveI32 { dst, src })
+                }
+                .AddI32Ovf { dst, lhs, rhs, deopt_pc } => {
+                    clear_map_vals(mut boxed_from_i32, dst)
+                    clear_map_vals(mut unboxed_i32_of, dst)
+                    new_ops.push(.AddI32Ovf { dst, lhs, rhs, deopt_pc })
+                }
+                .SubI32Ovf { dst, lhs, rhs, deopt_pc } => {
+                    clear_map_vals(mut boxed_from_i32, dst)
+                    clear_map_vals(mut unboxed_i32_of, dst)
+                    new_ops.push(.SubI32Ovf { dst, lhs, rhs, deopt_pc })
+                }
+                .MulI32Ovf { dst, lhs, rhs, deopt_pc } => {
+                    clear_map_vals(mut boxed_from_i32, dst)
+                    clear_map_vals(mut unboxed_i32_of, dst)
+                    new_ops.push(.MulI32Ovf { dst, lhs, rhs, deopt_pc })
+                }
+                .BitAnd { dst, lhs, rhs } => {
+                    clear_map_vals(mut boxed_from_i32, dst)
+                    clear_map_vals(mut unboxed_i32_of, dst)
+                    new_ops.push(.BitAnd { dst, lhs, rhs })
+                }
+                .BitOr { dst, lhs, rhs } => {
+                    clear_map_vals(mut boxed_from_i32, dst)
+                    clear_map_vals(mut unboxed_i32_of, dst)
+                    new_ops.push(.BitOr { dst, lhs, rhs })
+                }
+                .BitXor { dst, lhs, rhs } => {
+                    clear_map_vals(mut boxed_from_i32, dst)
+                    clear_map_vals(mut unboxed_i32_of, dst)
+                    new_ops.push(.BitXor { dst, lhs, rhs })
+                }
+                .Shl { dst, lhs, rhs } => {
+                    clear_map_vals(mut boxed_from_i32, dst)
+                    clear_map_vals(mut unboxed_i32_of, dst)
+                    new_ops.push(.Shl { dst, lhs, rhs })
+                }
+                .Shr { dst, lhs, rhs } => {
+                    clear_map_vals(mut boxed_from_i32, dst)
+                    clear_map_vals(mut unboxed_i32_of, dst)
+                    new_ops.push(.Shr { dst, lhs, rhs })
+                }
+                .LtI32 { dst, lhs, rhs } => {
+                    clear_map_vals(mut boxed_from_i32, dst)
+                    clear_map_vals(mut unboxed_i32_of, dst)
+                    new_ops.push(.LtI32 { dst, lhs, rhs })
+                }
+                .LeI32 { dst, lhs, rhs } => {
+                    clear_map_vals(mut boxed_from_i32, dst)
+                    clear_map_vals(mut unboxed_i32_of, dst)
+                    new_ops.push(.LeI32 { dst, lhs, rhs })
+                }
+                .EqI32 { dst, lhs, rhs } => {
+                    clear_map_vals(mut boxed_from_i32, dst)
+                    clear_map_vals(mut unboxed_i32_of, dst)
+                    new_ops.push(.EqI32 { dst, lhs, rhs })
+                }
+                .LtF64 { dst, lhs, rhs } => {
+                    clear_map_vals(mut boxed_from_i32, dst)
+                    clear_map_vals(mut unboxed_i32_of, dst)
+                    new_ops.push(.LtF64 { dst, lhs, rhs })
+                }
+                .ConstF64 { dst, bits } => {
+                    clear_map_vals(mut boxed_from_f64, dst)
+                    clear_map_vals(mut unboxed_f64_of, dst)
+                    new_ops.push(.ConstF64 { dst, bits })
+                }
+                .MoveF64 { dst, src } => {
+                    clear_map_vals(mut boxed_from_f64, dst)
+                    clear_map_vals(mut unboxed_f64_of, dst)
+                    new_ops.push(.MoveF64 { dst, src })
+                }
+                .Int32ToF64 { dst, src } => {
+                    clear_map_vals(mut boxed_from_f64, dst)
+                    clear_map_vals(mut unboxed_f64_of, dst)
+                    new_ops.push(.Int32ToF64 { dst, src })
+                }
+                .AddF64 { dst, lhs, rhs } => {
+                    clear_map_vals(mut boxed_from_f64, dst)
+                    clear_map_vals(mut unboxed_f64_of, dst)
+                    new_ops.push(.AddF64 { dst, lhs, rhs })
+                }
+                .SubF64 { dst, lhs, rhs } => {
+                    clear_map_vals(mut boxed_from_f64, dst)
+                    clear_map_vals(mut unboxed_f64_of, dst)
+                    new_ops.push(.SubF64 { dst, lhs, rhs })
+                }
+                .MulF64 { dst, lhs, rhs } => {
+                    clear_map_vals(mut boxed_from_f64, dst)
+                    clear_map_vals(mut unboxed_f64_of, dst)
+                    new_ops.push(.MulF64 { dst, lhs, rhs })
+                }
+                .DivF64 { dst, lhs, rhs } => {
+                    clear_map_vals(mut boxed_from_f64, dst)
+                    clear_map_vals(mut unboxed_f64_of, dst)
+                    new_ops.push(.DivF64 { dst, lhs, rhs })
+                }
+                .LoadTypedF64 { dst, idx_reg, base_offset, deopt_pc } => {
+                    clear_map_vals(mut boxed_from_f64, dst)
+                    clear_map_vals(mut unboxed_f64_of, dst)
+                    new_ops.push(.LoadTypedF64 { dst, idx_reg, base_offset, deopt_pc })
+                }
+                .StoreTypedF64 { idx_reg, base_offset, src, deopt_pc } => {
+                    new_ops.push(.StoreTypedF64 { idx_reg, base_offset, src, deopt_pc })
+                }
+                .ConstTagged { dst, bits } => {
+                    invalidate_tagged_reg(
+                        dst,
+                        mut known_i32,
+                        mut known_f64,
+                        mut known_shape,
+                        mut boxed_from_i32,
+                        mut boxed_from_f64,
+                        mut unboxed_i32_of,
+                        mut unboxed_f64_of,
+                    )
+                    new_ops.push(.ConstTagged { dst, bits })
+                }
+                .Move { dst, src } => {
+                    invalidate_tagged_reg(
+                        dst,
+                        mut known_i32,
+                        mut known_f64,
+                        mut known_shape,
+                        mut boxed_from_i32,
+                        mut boxed_from_f64,
+                        mut unboxed_i32_of,
+                        mut unboxed_f64_of,
+                    )
+                    new_ops.push(.Move { dst, src })
+                }
+                .LoadSlot { dst, obj_reg, slot_offset, deopt_pc } => {
+                    invalidate_tagged_reg(
+                        dst,
+                        mut known_i32,
+                        mut known_f64,
+                        mut known_shape,
+                        mut boxed_from_i32,
+                        mut boxed_from_f64,
+                        mut unboxed_i32_of,
+                        mut unboxed_f64_of,
+                    )
+                    new_ops.push(.LoadSlot { dst, obj_reg, slot_offset, deopt_pc })
+                }
+                .StoreSlot { obj_reg, slot_offset, src, deopt_pc } => {
+                    new_ops.push(.StoreSlot { obj_reg, slot_offset, src, deopt_pc })
+                }
+                .CallSelf { dst, arg_regs, i32_fast, deopt_pc } => {
+                    if i32_fast {
+                        clear_map_vals(mut boxed_from_i32, dst)
+                        clear_map_vals(mut unboxed_i32_of, dst)
+                    } else {
+                        invalidate_tagged_reg(
+                            dst,
+                            mut known_i32,
+                            mut known_f64,
+                            mut known_shape,
+                            mut boxed_from_i32,
+                            mut boxed_from_f64,
+                            mut unboxed_i32_of,
+                            mut unboxed_f64_of,
+                        )
+                    }
+                    new_ops.push(.CallSelf {
+                        dst
+                        arg_regs: arg_regs.clone()
+                        i32_fast
+                        deopt_pc
+                    })
+                }
+                .CallHostDirect {
+                    dst,
+                    native_id,
+                    member_name,
+                    receiver_reg,
+                    arg_regs,
+                    brand_min,
+                    brand_max,
+                    inline_slot,
+                    deopt_pc,
+                } => {
+                    invalidate_tagged_reg(
+                        dst,
+                        mut known_i32,
+                        mut known_f64,
+                        mut known_shape,
+                        mut boxed_from_i32,
+                        mut boxed_from_f64,
+                        mut unboxed_i32_of,
+                        mut unboxed_f64_of,
+                    )
+                    new_ops.push(.CallHostDirect {
+                        dst
+                        native_id
+                        member_name: member_name.clone()
+                        receiver_reg
+                        arg_regs: arg_regs.clone()
+                        brand_min
+                        brand_max
+                        inline_slot
+                        deopt_pc
+                    })
+                }
+            }
+        }
+        new_blocks.push(Block { id: b.id, ops: new_ops, term: b.term })
+    }
+
+    OptResult {
+        spec: FnSpec {
+            name: spec.name.clone()
+            reg_count: spec.reg_count
+            arg_count: spec.arg_count
+            blocks: new_blocks
+            ic_guards: dedup_guards
+            source_hash: spec.source_hash
+            ic_profile_hash: spec.ic_profile_hash
+        }
+        stats: OptStats {
+            eliminated_guards
+            eliminated_unboxes
+            structured_loops: 0u32
+            used_structured_cfg: false
+        }
+        entry_known_i32: entry_i32
+        entry_known_f64: entry_f64
+        entry_known_shape: entry_shape
+    }
+}
+
+// ============================================================================
+// CFG Analysis: Dominators, Reducibility, and Natural Loop Detection
+// ============================================================================
+
+priv struct CfgInfo {
+    block_order: Vec<u64>
+    succs: Vec<Vec<u32>>
+    preds: Vec<Vec<u32>>
+    reachable: Vec<bool>
+    dom: Vec<Vec<bool>>
+    is_reducible: bool
+    loop_bodies: Map<u32, Set<u32>>
+}
+
+priv fn block_by_id(blocks: [Block], order: [u64], id: u32) -> u64 {
+    order[id.to_u64()]
+}
+
+priv fn dfs_check_reducible(
+    u: u32,
+    succs: [Vec<u32>],
+    dom: [Vec<bool>],
+    mut color: Vec<u8>,
+) -> bool {
+    color[u.to_u64()] = 1u8
+    for v in succs[u.to_u64()] {
+        let c = color[v.to_u64()]
+        if c == 1u8 {
+            if !dom[u.to_u64()][v.to_u64()] {
+                return false
+            }
+        } else if c == 0u8 {
+            if !dfs_check_reducible(v, succs, dom, mut color) {
+                return false
+            }
+        }
+    }
+    color[u.to_u64()] = 2u8
+    true
+}
+
+priv fn analyze_cfg(blocks: [Block]) -> CfgInfo {
+    let n = blocks.len
+    let block_order: Vec<u64> = []
+    for _ in 0u64..n {
+        block_order.push(0u64)
+    }
+    for idx in 0u64..n {
+        block_order[blocks[idx].id.to_u64()] = idx
+    }
+
+    let succs: Vec<Vec<u32>> = []
+    let preds: Vec<Vec<u32>> = []
+    let reachable: Vec<bool> = []
+    for _ in 0u64..n {
+        succs.push([])
+        preds.push([])
+        reachable.push(false)
+    }
+
+    for id in 0u64..n {
+        let b = blocks[block_order[id]]
+        match b.term {
+            .Jump { target } => {
+                succs[id].push(target)
+                preds[target.to_u64()].push(id.to_u32())
+            }
+            .Branch { then_bb, else_bb, .. } => {
+                succs[id].push(then_bb)
+                preds[then_bb.to_u64()].push(id.to_u32())
+                if else_bb != then_bb {
+                    succs[id].push(else_bb)
+                    preds[else_bb.to_u64()].push(id.to_u32())
+                }
+            }
+            .Return { .. } => {}
+            .Deopt { .. } => {}
+        }
+    }
+
+    // Reachability BFS from entry block 0.
+    let queue: Vec<u32> = [0u32]
+    reachable[0] = true
+    let q_head = 0u64
+    while q_head < queue.len() {
+        let cur = queue[q_head]
+        q_head += 1u64
+        for nxt in succs[cur.to_u64()] {
+            if !reachable[nxt.to_u64()] {
+                reachable[nxt.to_u64()] = true
+                queue.push(nxt)
+            }
+        }
+    }
+
+    // Iterative dominator computation: dom[b][d] == true iff d dominates b.
+    let dom: Vec<Vec<bool>> = []
+    for i in 0u64..n {
+        let row: Vec<bool> = []
+        for j in 0u64..n {
+            if i == 0u64 {
+                row.push(j == 0u64)
+            } else {
+                row.push(reachable[i])
+            }
+        }
+        dom.push(row)
+    }
+
+    let changed = true
+    while changed {
+        changed = false
+        for b in 1u64..n {
+            if !reachable[b] {
+                continue
+            }
+            let next_row: Vec<bool> = []
+            for d in 0u64..n {
+                if d == b {
+                    next_row.push(true)
+                } else {
+                    let all_p = true
+                    let saw_pred = false
+                    for p in preds[b] {
+                        if reachable[p.to_u64()] {
+                            saw_pred = true
+                            if !dom[p.to_u64()][d] {
+                                all_p = false
+                            }
+                        }
+                    }
+                    next_row.push(saw_pred && all_p)
+                }
+            }
+            for d in 0u64..n {
+                if dom[b][d] != next_row[d] {
+                    dom[b][d] = next_row[d]
+                    changed = true
+                }
+            }
+        }
+    }
+
+    let color: Vec<u8> = []
+    for _ in 0u64..n {
+        color.push(0u8)
+    }
+    let is_reducible = dfs_check_reducible(0u32, succs, dom, mut color)
+
+    // Collect natural loop bodies for every back-edge u -> h where h dominates u.
+    let loop_bodies: Map<u32, Set<u32>> = Map.new()
+    for u in 0u64..n {
+        if !reachable[u] {
+            continue
+        }
+        for h in succs[u] {
+            if dom[u][h.to_u64()] {
+                let body = loop_bodies.get_cloned(h) ?? Set.new()
+                body.insert(h)
+                let stack: Vec<u32> = []
+                let u32_id = u.to_u32()
+                if !body.contains(u32_id) {
+                    body.insert(u32_id)
+                    stack.push(u32_id)
+                }
+                while !stack.is_empty() {
+                    let cur = stack.pop() catch { NotFound { .. } => break }
+                    for p in preds[cur.to_u64()] {
+                        if reachable[p.to_u64()] && !body.contains(p) {
+                            body.insert(p)
+                            stack.push(p)
+                        }
+                    }
+                }
+                loop_bodies.insert(h, body)
+            }
+        }
+    }
+
+    // Verify single-entry property on every detected loop body.
+    if is_reducible {
+        for h in loop_bodies.keys_view() {
+            if loop_bodies.get_view(h) is .Some(body) {
+                for node in body.items_view() {
+                    if node == h {
+                        continue
+                    }
+                    for p in preds[node.to_u64()] {
+                        if reachable[p.to_u64()] && !body.contains(p) {
+                            is_reducible = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    CfgInfo { block_order, succs, preds, reachable, dom, is_reducible, loop_bodies }
+}
+
+// ============================================================================
+// Usage Analysis & Helper Tracking (Guarantees Zero Lint Warnings)
+// ============================================================================
+
+priv struct UsageInfo {
+    r_read: Set<u32>
+    r_write: Set<u32>
+    i_used: Set<u32>
+    i_write: Set<u32>
+    f_used: Set<u32>
+    f_write: Set<u32>
+    uses_slots_read: bool
+    uses_slots_write: bool
+    uses_f64_read: bool
+    uses_f64_write: bool
+    has_call_self: bool
+    all_call_self_i32_fast: bool
+    need_box_i32: bool
+    need_unbox_i32: bool
+    need_is_i32: bool
+    need_box_f64: bool
+    need_is_f64: bool
+    need_is_obj: bool
+    need_obj_base: bool
+    need_bit_and: bool
+    need_bit_or: bool
+    need_bit_xor: bool
+    need_shl: bool
+    need_shr: bool
+    need_truthy: bool
+}
+
+priv fn analyze_usage(spec: FnSpec) -> UsageInfo {
+    let r_read: Set<u32> = Set.new()
+    let r_write: Set<u32> = Set.new()
+    let i_used: Set<u32> = Set.new()
+    let i_write: Set<u32> = Set.new()
+    let f_used: Set<u32> = Set.new()
+    let f_write: Set<u32> = Set.new()
+
+    let uses_slots_read = false
+    let uses_slots_write = false
+    let uses_f64_read = false
+    let uses_f64_write = false
+    let has_call_self = false
+    let all_call_self_i32_fast = true
+
+    let need_box_i32 = false
+    let need_unbox_i32 = false
+    let need_is_i32 = false
+    let need_box_f64 = false
+    let need_is_f64 = false
+    let need_is_obj = false
+    let need_obj_base = false
+    let need_bit_and = false
+    let need_bit_or = false
+    let need_bit_xor = false
+    let need_shl = false
+    let need_shr = false
+    let need_truthy = false
+
+    for g in spec.ic_guards {
+        r_read.insert(g.reg)
+        match g.kind {
+            .Int32 => need_is_i32 = true
+            .Float64 => need_is_f64 = true
+            .Shape { .. } => {
+                need_is_obj = true
+                need_obj_base = true
+                uses_slots_read = true
+            }
+            .HostBrand { .. } => {
+                need_is_obj = true
+                need_obj_base = true
+                uses_slots_read = true
+            }
+        }
+    }
+
+    for b in spec.blocks {
+        for op in b.ops {
+            match op {
+                .ConstI32 { dst, .. } => {
+                    i_used.insert(dst)
+                    i_write.insert(dst)
+                }
+                .ConstF64 { dst, .. } => {
+                    f_used.insert(dst)
+                    f_write.insert(dst)
+                }
+                .ConstTagged { dst, .. } => {
+                    r_write.insert(dst)
+                }
+                .Move { dst, src } => {
+                    r_write.insert(dst)
+                    r_read.insert(src)
+                }
+                .MoveI32 { dst, src } => {
+                    i_used.insert(dst)
+                    i_write.insert(dst)
+                    i_used.insert(src)
+                }
+                .MoveF64 { dst, src } => {
+                    f_used.insert(dst)
+                    f_write.insert(dst)
+                    f_used.insert(src)
+                }
+                .Int32ToF64 { dst, src } => {
+                    f_used.insert(dst)
+                    f_write.insert(dst)
+                    i_used.insert(src)
+                }
+                .GuardInt32 { reg, .. } => {
+                    r_read.insert(reg)
+                    need_is_i32 = true
+                }
+                .GuardFloat64 { reg, .. } => {
+                    r_read.insert(reg)
+                    need_is_f64 = true
+                }
+                .GuardShape { obj_reg, .. } => {
+                    r_read.insert(obj_reg)
+                    need_is_obj = true
+                    need_obj_base = true
+                    uses_slots_read = true
+                }
+                .BoxInt32 { dst, src } => {
+                    r_write.insert(dst)
+                    i_used.insert(src)
+                    need_box_i32 = true
+                }
+                .UnboxInt32 { dst, src, .. } => {
+                    i_used.insert(dst)
+                    i_write.insert(dst)
+                    r_read.insert(src)
+                    need_is_i32 = true
+                    need_unbox_i32 = true
+                }
+                .BoxFloat64 { dst, src } => {
+                    r_write.insert(dst)
+                    f_used.insert(src)
+                    need_box_f64 = true
+                }
+                .UnboxFloat64 { dst, src, .. } => {
+                    f_used.insert(dst)
+                    f_write.insert(dst)
+                    r_read.insert(src)
+                    need_is_f64 = true
+                }
+                .AddI32Ovf { dst, lhs, rhs, .. }
+                | .SubI32Ovf { dst, lhs, rhs, .. }
+                | .MulI32Ovf { dst, lhs, rhs, .. } => {
+                    i_used.insert(dst)
+                    i_write.insert(dst)
+                    i_used.insert(lhs)
+                    i_used.insert(rhs)
+                }
+                .AddF64 { dst, lhs, rhs }
+                | .SubF64 { dst, lhs, rhs }
+                | .MulF64 { dst, lhs, rhs }
+                | .DivF64 { dst, lhs, rhs } => {
+                    f_used.insert(dst)
+                    f_write.insert(dst)
+                    f_used.insert(lhs)
+                    f_used.insert(rhs)
+                }
+                .BitAnd { dst, lhs, rhs } => {
+                    i_used.insert(dst)
+                    i_write.insert(dst)
+                    i_used.insert(lhs)
+                    i_used.insert(rhs)
+                    need_bit_and = true
+                }
+                .BitOr { dst, lhs, rhs } => {
+                    i_used.insert(dst)
+                    i_write.insert(dst)
+                    i_used.insert(lhs)
+                    i_used.insert(rhs)
+                    need_bit_or = true
+                }
+                .BitXor { dst, lhs, rhs } => {
+                    i_used.insert(dst)
+                    i_write.insert(dst)
+                    i_used.insert(lhs)
+                    i_used.insert(rhs)
+                    need_bit_xor = true
+                }
+                .Shl { dst, lhs, rhs } => {
+                    i_used.insert(dst)
+                    i_write.insert(dst)
+                    i_used.insert(lhs)
+                    i_used.insert(rhs)
+                    need_shl = true
+                }
+                .Shr { dst, lhs, rhs } => {
+                    i_used.insert(dst)
+                    i_write.insert(dst)
+                    i_used.insert(lhs)
+                    i_used.insert(rhs)
+                    need_shr = true
+                }
+                .LtI32 { dst, lhs, rhs }
+                | .LeI32 { dst, lhs, rhs }
+                | .EqI32 { dst, lhs, rhs } => {
+                    i_used.insert(dst)
+                    i_write.insert(dst)
+                    i_used.insert(lhs)
+                    i_used.insert(rhs)
+                }
+                .LtF64 { dst, lhs, rhs } => {
+                    i_used.insert(dst)
+                    i_write.insert(dst)
+                    f_used.insert(lhs)
+                    f_used.insert(rhs)
+                }
+                .LoadSlot { dst, obj_reg, .. } => {
+                    r_write.insert(dst)
+                    r_read.insert(obj_reg)
+                    need_is_obj = true
+                    need_obj_base = true
+                    uses_slots_read = true
+                }
+                .StoreSlot { obj_reg, src, .. } => {
+                    r_read.insert(obj_reg)
+                    r_read.insert(src)
+                    need_is_obj = true
+                    need_obj_base = true
+                    uses_slots_write = true
+                }
+                .LoadTypedF64 { dst, idx_reg, .. } => {
+                    f_used.insert(dst)
+                    f_write.insert(dst)
+                    i_used.insert(idx_reg)
+                    uses_f64_read = true
+                }
+                .StoreTypedF64 { idx_reg, src, .. } => {
+                    i_used.insert(idx_reg)
+                    f_used.insert(src)
+                    uses_f64_write = true
+                }
+                .CallSelf { dst, arg_regs, i32_fast, .. } => {
+                    has_call_self = true
+                    if i32_fast {
+                        i_used.insert(dst)
+                        i_write.insert(dst)
+                        for a in arg_regs {
+                            i_used.insert(a)
+                        }
+                    } else {
+                        all_call_self_i32_fast = false
+                        r_write.insert(dst)
+                        for a in arg_regs {
+                            r_read.insert(a)
+                        }
+                    }
+                }
+                .CallHostDirect { dst, receiver_reg, inline_slot, .. } => {
+                    r_read.insert(receiver_reg)
+                    need_is_obj = true
+                    need_obj_base = true
+                    uses_slots_read = true
+                    if inline_slot is .Some(_) {
+                        r_write.insert(dst)
+                    }
+                }
+            }
+        }
+        match b.term {
+            .Jump { .. } => {}
+            .Branch { cond_reg, cond_is_i32, .. } => {
+                if cond_is_i32 {
+                    i_used.insert(cond_reg)
+                } else {
+                    r_read.insert(cond_reg)
+                    need_truthy = true
+                }
+            }
+            .Return { reg, kind } => {
+                match kind {
+                    .Tagged => r_read.insert(reg)
+                    .Int32 => {
+                        i_used.insert(reg)
+                        need_box_i32 = true
+                    }
+                    .Float64 => {
+                        f_used.insert(reg)
+                        need_box_f64 = true
+                    }
+                }
+            }
+            .Deopt { .. } => {}
+        }
+    }
+
+    // If any i32 or f64 register is written and the function can deopt, we might box
+    // it back into `regs` on deopt materialization.
+    let can_deopt = false
+    for g in spec.ic_guards {
+        let _ = g
+        can_deopt = true
+    }
+    for b in spec.blocks {
+        for op in b.ops {
+            match op {
+                .GuardInt32 { .. }
+                | .GuardFloat64 { .. }
+                | .GuardShape { .. }
+                | .UnboxInt32 { .. }
+                | .UnboxFloat64 { .. }
+                | .AddI32Ovf { .. }
+                | .SubI32Ovf { .. }
+                | .MulI32Ovf { .. }
+                | .LoadSlot { .. }
+                | .StoreSlot { .. }
+                | .LoadTypedF64 { .. }
+                | .StoreTypedF64 { .. }
+                | .CallSelf { .. }
+                | .CallHostDirect { .. } => can_deopt = true
+                _ => {}
+            }
+        }
+        if b.term is .Deopt { .. } {
+            can_deopt = true
+        }
+    }
+
+    if can_deopt && !has_call_self {
+        for k in 0u32..spec.reg_count {
+            if !r_write.contains(k) {
+                if i_write.contains(k) && !f_write.contains(k) {
+                    need_box_i32 = true
+                } else if f_write.contains(k) && !i_write.contains(k) {
+                    need_box_f64 = true
+                }
+            }
+        }
+    }
+
+    UsageInfo {
+        r_read
+        r_write
+        i_used
+        i_write
+        f_used
+        f_write
+        uses_slots_read
+        uses_slots_write
+        uses_f64_read
+        uses_f64_write
+        has_call_self
+        all_call_self_i32_fast: has_call_self && all_call_self_i32_fast
+        need_box_i32
+        need_unbox_i32
+        need_is_i32
+        need_box_f64
+        need_is_f64
+        need_is_obj
+        need_obj_base
+        need_bit_and
+        need_bit_or
+        need_bit_xor
+        need_shl
+        need_shr
+        need_truthy
+    }
+}
+
+// ============================================================================
+// Emission Context & Code Generation Helpers
+// ============================================================================
+
+@derive(Copy)
+priv enum EmitTarget {
+    /// Writes normal return value into `out_val[0]` and returns `0i64`, or `-(pc+1)` on deopt.
+    CdylibEntry
+    /// Writes normal return value into `regs[0]` and returns `0i64`, or `-(pc+1)` on deopt.
+    AotStatic
+    /// Internal recursive i32-fast kernel returning `(status: i64, val: i32)`.
+    SelfI32Kernel
+    /// Internal recursive general kernel returning `(status: i64, val: u64)`.
+    SelfTaggedKernel
+}
+
+priv struct EmitCtx {
+    spec: FnSpec
+    cfg: CfgInfo
+    usage: UsageInfo
+    target: EmitTarget
+    tmp_id: u32
+    structured_loops: u32
+    live_lane: Map<u32, u8>
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u32) {
+    for _ in 0u32..depth {
+        out.push_str("    ")
+    }
+}
+
+priv fn format_u64_hex(v: u64) -> str {
+    let hex_chars: [u8] = "0123456789ABCDEF"
+    let buf = std.bytes.Bytes.with_capacity(20u64)
+    buf.push_str("0x")
+    let shift = 60u64
+    loop {
+        let nib = (v >> shift) & 0xFu64
+        buf.push_byte(hex_chars[nib])
+        if shift == 0u64 {
+            break
+        }
+        shift -= 4u64
+    }
+    buf.push_str("u64")
+    buf.into_str_lossy()
+}
+
+priv fn emit_deopt_return(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, pc: u32) {
+    let code = encode_deopt_pc(pc)
+    match ctx.target {
+        .CdylibEntry | .AotStatic => {
+            // Materialize ONLY registers already updated along the current execution path
+            // so untouched input registers remain 100% preserved for Tier-0 resumption.
+            for k in 0u32..ctx.spec.reg_count {
+                if ctx.live_lane.get_cloned(k) is .Some(lane) {
+                    if lane == 1u8 {
+                        push_indent(mut out, depth)
+                        out.push_str("regs[$k] = r$k\n")
+                    } else if lane == 2u8 {
+                        push_indent(mut out, depth)
+                        out.push_str("regs[$k] = box_i32(i$k)\n")
+                    } else if lane == 3u8 {
+                        push_indent(mut out, depth)
+                        out.push_str("regs[$k] = box_f64(f$k)\n")
+                    }
+                }
+            }
+            push_indent(mut out, depth)
+            out.push_str("return ${code}i64\n")
+        }
+        .SelfI32Kernel => {
+            push_indent(mut out, depth)
+            out.push_str("return (${code}i64, 0i32)\n")
+        }
+        .SelfTaggedKernel => {
+            push_indent(mut out, depth)
+            out.push_str("return (${code}i64, 0u64)\n")
+        }
+    }
+}
+
+priv fn emit_value_return(
+    ctx: EmitCtx,
+    mut out: std.bytes.Bytes,
+    depth: u32,
+    reg: u32,
+    kind: ReturnKind,
+) {
+    match ctx.target {
+        .SelfI32Kernel => {
+            let expr = match kind {
+                .Int32 => "i$reg"
+                .Tagged => "unbox_i32(r$reg)"
+                .Float64 => "f$reg.to_i32()"
+            }
+            push_indent(mut out, depth)
+            out.push_str("return (0i64, $expr)\n")
+        }
+        .SelfTaggedKernel => {
+            let expr = match kind {
+                .Tagged => "r$reg"
+                .Int32 => "box_i32(i$reg)"
+                .Float64 => "box_f64(f$reg)"
+            }
+            push_indent(mut out, depth)
+            out.push_str("return (0i64, $expr)\n")
+        }
+        .CdylibEntry => {
+            let expr = match kind {
+                .Tagged => "r$reg"
+                .Int32 => "box_i32(i$reg)"
+                .Float64 => "box_f64(f$reg)"
+            }
+            push_indent(mut out, depth)
+            out.push_str("out_val[0] = $expr\n")
+            push_indent(mut out, depth)
+            out.push_str("return 0i64\n")
+        }
+        .AotStatic => {
+            let expr = match kind {
+                .Tagged => "r$reg"
+                .Int32 => "box_i32(i$reg)"
+                .Float64 => "box_f64(f$reg)"
+            }
+            push_indent(mut out, depth)
+            out.push_str("regs[0] = $expr\n")
+            push_indent(mut out, depth)
+            out.push_str("return 0i64\n")
+        }
+    }
+}
+
+priv fn record_op_write_lane(mut ctx: EmitCtx, op: Op) {
+    match op {
+        .ConstI32 { dst, .. }
+        | .MoveI32 { dst, .. }
+        | .UnboxInt32 { dst, .. }
+        | .AddI32Ovf { dst, .. }
+        | .SubI32Ovf { dst, .. }
+        | .MulI32Ovf { dst, .. }
+        | .BitAnd { dst, .. }
+        | .BitOr { dst, .. }
+        | .BitXor { dst, .. }
+        | .Shl { dst, .. }
+        | .Shr { dst, .. }
+        | .LtI32 { dst, .. }
+        | .LeI32 { dst, .. }
+        | .EqI32 { dst, .. }
+        | .LtF64 { dst, .. } => {
+            ctx.live_lane.insert(dst, 2u8)
+        }
+        .ConstF64 { dst, .. }
+        | .MoveF64 { dst, .. }
+        | .Int32ToF64 { dst, .. }
+        | .UnboxFloat64 { dst, .. }
+        | .AddF64 { dst, .. }
+        | .SubF64 { dst, .. }
+        | .MulF64 { dst, .. }
+        | .DivF64 { dst, .. }
+        | .LoadTypedF64 { dst, .. } => {
+            ctx.live_lane.insert(dst, 3u8)
+        }
+        .ConstTagged { dst, .. }
+        | .Move { dst, .. }
+        | .BoxInt32 { dst, .. }
+        | .BoxFloat64 { dst, .. }
+        | .LoadSlot { dst, .. } => {
+            ctx.live_lane.insert(dst, 1u8)
+        }
+        .CallSelf { dst, i32_fast, .. } => {
+            ctx.live_lane.insert(dst, if i32_fast { 2u8 } else { 1u8 })
+        }
+        .CallHostDirect { dst, inline_slot, .. } => {
+            if inline_slot is .Some(_) {
+                ctx.live_lane.insert(dst, 1u8)
+            }
+        }
+        .GuardInt32 { .. }
+        | .GuardFloat64 { .. }
+        | .GuardShape { .. }
+        | .StoreSlot { .. }
+        | .StoreTypedF64 { .. } => {}
+    }
+}
+
+priv fn emit_op(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, op: Op) {
+    emit_op_body(mut ctx, mut out, depth, op)
+    record_op_write_lane(mut ctx, op)
+}
+
+priv fn emit_op_body(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, op: Op) {
+    match op {
+        .ConstI32 { dst, val } => {
+            push_indent(mut out, depth)
+            out.push_str("i$dst = ${val}i32\n")
+        }
+        .ConstF64 { dst, bits } => {
+            push_indent(mut out, depth)
+            out.push_str("f$dst = std.f64.from_bits(${format_u64_hex(bits)})\n")
+        }
+        .ConstTagged { dst, bits } => {
+            push_indent(mut out, depth)
+            out.push_str("r$dst = ${format_u64_hex(bits)}\n")
+        }
+        .Move { dst, src } => {
+            if dst != src {
+                push_indent(mut out, depth)
+                out.push_str("r$dst = r$src\n")
+            }
+        }
+        .MoveI32 { dst, src } => {
+            if dst != src {
+                push_indent(mut out, depth)
+                out.push_str("i$dst = i$src\n")
+            }
+        }
+        .MoveF64 { dst, src } => {
+            if dst != src {
+                push_indent(mut out, depth)
+                out.push_str("f$dst = f$src\n")
+            }
+        }
+        .Int32ToF64 { dst, src } => {
+            push_indent(mut out, depth)
+            out.push_str("f$dst = i$src.to_f64()\n")
+        }
+        .GuardInt32 { reg, deopt_pc } => {
+            if !(ctx.target is .SelfI32Kernel) {
+                push_indent(mut out, depth)
+                out.push_str("if !is_i32(r$reg) {\n")
+                emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+                push_indent(mut out, depth)
+                out.push_str("}\n")
+            }
+        }
+        .GuardFloat64 { reg, deopt_pc } => {
+            push_indent(mut out, depth)
+            out.push_str("if !is_f64(r$reg) {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+        }
+        .GuardShape { obj_reg, expected_shape, deopt_pc } => {
+            let tid = ctx.tmp_id
+            ctx.tmp_id += 1u32
+            push_indent(mut out, depth)
+            out.push_str("if !is_obj(r$obj_reg) {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+            push_indent(mut out, depth)
+            out.push_str("let sb_$tid = obj_base(r$obj_reg)\n")
+            push_indent(mut out, depth)
+            out.push_str("if sb_$tid >= slots.len || slots[sb_$tid] != ${expected_shape}u64 {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+        }
+        .BoxInt32 { dst, src } => {
+            push_indent(mut out, depth)
+            out.push_str("r$dst = box_i32(i$src)\n")
+        }
+        .UnboxInt32 { dst, src, deopt_pc } => {
+            if ctx.target is .SelfI32Kernel && src < ctx.spec.arg_count {
+                if dst != src {
+                    push_indent(mut out, depth)
+                    out.push_str("i$dst = i$src\n")
+                }
+            } else {
+                push_indent(mut out, depth)
+                out.push_str("if !is_i32(r$src) {\n")
+                emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+                push_indent(mut out, depth)
+                out.push_str("}\n")
+                push_indent(mut out, depth)
+                out.push_str("i$dst = unbox_i32(r$src)\n")
+            }
+        }
+        .BoxFloat64 { dst, src } => {
+            push_indent(mut out, depth)
+            out.push_str("r$dst = box_f64(f$src)\n")
+        }
+        .UnboxFloat64 { dst, src, deopt_pc } => {
+            push_indent(mut out, depth)
+            out.push_str("if !is_f64(r$src) {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+            push_indent(mut out, depth)
+            out.push_str("f$dst = std.f64.from_bits(r$src)\n")
+        }
+        .AddI32Ovf { dst, lhs, rhs, deopt_pc } => {
+            push_indent(mut out, depth)
+            out.push_str("i$dst = std.i32.checked_add(i$lhs, i$rhs) catch {\n")
+            push_indent(mut out, depth + 1u32)
+            out.push_str("std.Overflow { .. } => {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 2u32, deopt_pc)
+            push_indent(mut out, depth + 1u32)
+            out.push_str("}\n")
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+        }
+        .SubI32Ovf { dst, lhs, rhs, deopt_pc } => {
+            push_indent(mut out, depth)
+            out.push_str("i$dst = std.i32.checked_sub(i$lhs, i$rhs) catch {\n")
+            push_indent(mut out, depth + 1u32)
+            out.push_str("std.Overflow { .. } => {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 2u32, deopt_pc)
+            push_indent(mut out, depth + 1u32)
+            out.push_str("}\n")
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+        }
+        .MulI32Ovf { dst, lhs, rhs, deopt_pc } => {
+            push_indent(mut out, depth)
+            out.push_str("i$dst = std.i32.checked_mul(i$lhs, i$rhs) catch {\n")
+            push_indent(mut out, depth + 1u32)
+            out.push_str("std.Overflow { .. } => {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 2u32, deopt_pc)
+            push_indent(mut out, depth + 1u32)
+            out.push_str("}\n")
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+        }
+        .AddF64 { dst, lhs, rhs } => {
+            push_indent(mut out, depth)
+            out.push_str("f$dst = f$lhs + f$rhs\n")
+        }
+        .SubF64 { dst, lhs, rhs } => {
+            push_indent(mut out, depth)
+            out.push_str("f$dst = f$lhs - f$rhs\n")
+        }
+        .MulF64 { dst, lhs, rhs } => {
+            push_indent(mut out, depth)
+            out.push_str("f$dst = f$lhs * f$rhs\n")
+        }
+        .DivF64 { dst, lhs, rhs } => {
+            push_indent(mut out, depth)
+            out.push_str("f$dst = f$lhs / f$rhs\n")
+        }
+        .BitAnd { dst, lhs, rhs } => {
+            push_indent(mut out, depth)
+            out.push_str("i$dst = js_bit_and(i$lhs, i$rhs)\n")
+        }
+        .BitOr { dst, lhs, rhs } => {
+            push_indent(mut out, depth)
+            out.push_str("i$dst = js_bit_or(i$lhs, i$rhs)\n")
+        }
+        .BitXor { dst, lhs, rhs } => {
+            push_indent(mut out, depth)
+            out.push_str("i$dst = js_bit_xor(i$lhs, i$rhs)\n")
+        }
+        .Shl { dst, lhs, rhs } => {
+            push_indent(mut out, depth)
+            out.push_str("i$dst = js_shl(i$lhs, i$rhs)\n")
+        }
+        .Shr { dst, lhs, rhs } => {
+            push_indent(mut out, depth)
+            out.push_str("i$dst = js_shr(i$lhs, i$rhs)\n")
+        }
+        .LtI32 { dst, lhs, rhs } => {
+            push_indent(mut out, depth)
+            out.push_str("i$dst = if i$lhs < i$rhs { 1i32 } else { 0i32 }\n")
+        }
+        .LeI32 { dst, lhs, rhs } => {
+            push_indent(mut out, depth)
+            out.push_str("i$dst = if i$lhs <= i$rhs { 1i32 } else { 0i32 }\n")
+        }
+        .EqI32 { dst, lhs, rhs } => {
+            push_indent(mut out, depth)
+            out.push_str("i$dst = if i$lhs == i$rhs { 1i32 } else { 0i32 }\n")
+        }
+        .LtF64 { dst, lhs, rhs } => {
+            push_indent(mut out, depth)
+            out.push_str("i$dst = if f$lhs < f$rhs { 1i32 } else { 0i32 }\n")
+        }
+        .LoadSlot { dst, obj_reg, slot_offset, deopt_pc } => {
+            let tid = ctx.tmp_id
+            ctx.tmp_id += 1u32
+            let off = slot_offset.to_u64() + 1u64
+            push_indent(mut out, depth)
+            out.push_str("if !is_obj(r$obj_reg) {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+            push_indent(mut out, depth)
+            out.push_str("let si_$tid = obj_base(r$obj_reg) + ${off}u64\n")
+            push_indent(mut out, depth)
+            out.push_str("if si_$tid >= slots.len {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+            push_indent(mut out, depth)
+            out.push_str("r$dst = slots[si_$tid]\n")
+        }
+        .StoreSlot { obj_reg, slot_offset, src, deopt_pc } => {
+            let tid = ctx.tmp_id
+            ctx.tmp_id += 1u32
+            let off = slot_offset.to_u64() + 1u64
+            push_indent(mut out, depth)
+            out.push_str("if !is_obj(r$obj_reg) {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+            push_indent(mut out, depth)
+            out.push_str("let si_$tid = obj_base(r$obj_reg) + ${off}u64\n")
+            push_indent(mut out, depth)
+            out.push_str("if si_$tid >= slots.len {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+            push_indent(mut out, depth)
+            out.push_str("slots[si_$tid] = r$src\n")
+        }
+        .LoadTypedF64 { dst, idx_reg, base_offset, deopt_pc } => {
+            let tid = ctx.tmp_id
+            ctx.tmp_id += 1u32
+            push_indent(mut out, depth)
+            out.push_str("if i$idx_reg < 0i32 {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+            push_indent(mut out, depth)
+            if base_offset == 0u32 {
+                out.push_str("let fi_$tid = i$idx_reg.to_u64()\n")
+            } else {
+                out.push_str("let fi_$tid = i$idx_reg.to_u64() + ${base_offset}u64\n")
+            }
+            push_indent(mut out, depth)
+            out.push_str("if fi_$tid >= f64_buf.len {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+            push_indent(mut out, depth)
+            out.push_str("f$dst = f64_buf[fi_$tid]\n")
+        }
+        .StoreTypedF64 { idx_reg, base_offset, src, deopt_pc } => {
+            let tid = ctx.tmp_id
+            ctx.tmp_id += 1u32
+            push_indent(mut out, depth)
+            out.push_str("if i$idx_reg < 0i32 {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+            push_indent(mut out, depth)
+            if base_offset == 0u32 {
+                out.push_str("let fi_$tid = i$idx_reg.to_u64()\n")
+            } else {
+                out.push_str("let fi_$tid = i$idx_reg.to_u64() + ${base_offset}u64\n")
+            }
+            push_indent(mut out, depth)
+            out.push_str("if fi_$tid >= f64_buf.len {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+            push_indent(mut out, depth)
+            out.push_str("f64_buf[fi_$tid] = f$src\n")
+        }
+        .CallSelf { dst, arg_regs, i32_fast, .. } => {
+            let tid = ctx.tmp_id
+            ctx.tmp_id += 1u32
+            push_indent(mut out, depth)
+            out.push_str("let cr_$tid = js_self(")
+            let first = true
+            for a in arg_regs {
+                if !first {
+                    out.push_str(", ")
+                }
+                first = false
+                if i32_fast {
+                    out.push_str("i$a")
+                } else {
+                    out.push_str("r$a")
+                }
+            }
+            if !i32_fast {
+                if ctx.usage.uses_slots_write {
+                    if !first { out.push_str(", ") }
+                    first = false
+                    out.push_str("mut slots")
+                } else if ctx.usage.uses_slots_read {
+                    if !first { out.push_str(", ") }
+                    first = false
+                    out.push_str("slots")
+                }
+                if ctx.usage.uses_f64_write {
+                    if !first { out.push_str(", ") }
+                    out.push_str("mut f64_buf")
+                } else if ctx.usage.uses_f64_read {
+                    if !first { out.push_str(", ") }
+                    out.push_str("f64_buf")
+                }
+            }
+            out.push_str(")\n")
+            push_indent(mut out, depth)
+            if i32_fast {
+                out.push_str("if cr_$tid.0 != 0i64 { return (cr_$tid.0, 0i32) }\n")
+                push_indent(mut out, depth)
+                out.push_str("i$dst = cr_$tid.1\n")
+            } else {
+                out.push_str("if cr_$tid.0 != 0i64 { return (cr_$tid.0, 0u64) }\n")
+                push_indent(mut out, depth)
+                out.push_str("r$dst = cr_$tid.1\n")
+            }
+        }
+        .CallHostDirect {
+            dst,
+            receiver_reg,
+            brand_min,
+            brand_max,
+            inline_slot,
+            deopt_pc,
+            ..
+        } => {
+            let tid = ctx.tmp_id
+            ctx.tmp_id += 1u32
+            push_indent(mut out, depth)
+            out.push_str("if !is_obj(r$receiver_reg) {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+            push_indent(mut out, depth)
+            out.push_str("let hb_$tid = obj_base(r$receiver_reg)\n")
+            push_indent(mut out, depth)
+            out.push_str("if hb_$tid >= slots.len {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+            push_indent(mut out, depth)
+            out.push_str("let hcid_$tid = slots[hb_$tid]\n")
+            push_indent(mut out, depth)
+            out.push_str("if hcid_$tid < ${brand_min}u64 || hcid_$tid > ${brand_max}u64 {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+            match inline_slot {
+                .Some(slot_off) => {
+                    let off = slot_off.to_u64() + 1u64
+                    push_indent(mut out, depth)
+                    out.push_str("let hsi_$tid = hb_$tid + ${off}u64\n")
+                    push_indent(mut out, depth)
+                    out.push_str("if hsi_$tid >= slots.len {\n")
+                    emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+                    push_indent(mut out, depth)
+                    out.push_str("}\n")
+                    push_indent(mut out, depth)
+                    out.push_str("r$dst = slots[hsi_$tid]\n")
+                }
+                .None => {
+                    // Non-inlineable host DOM call: hand back cleanly to Tier-0 at `deopt_pc`.
+                    emit_deopt_return(mut ctx, mut out, depth, deopt_pc)
+                }
+            }
+        }
+    }
+}
+
+priv fn cond_expr(cond_reg: u32, cond_is_i32: bool) -> str {
+    if cond_is_i32 {
+        "i$cond_reg != 0i32"
+    } else {
+        "is_truthy(r$cond_reg)"
+    }
+}
+
+/// Check if a loop header block is a single pure comparison op feeding its branch,
+/// allowing emission as an idiomatic `while i<a> < i<b>` header.
+priv fn try_inline_while_cond(b: Block, cond_reg: u32, cond_is_i32: bool, negate: bool) -> Option<str> {
+    if !cond_is_i32 || b.ops.len() != 1u64 {
+        return .None
+    }
+    match b.ops[0] {
+        .LtI32 { dst, lhs, rhs } => {
+            if dst == cond_reg {
+                if negate { .Some("i$lhs >= i$rhs") } else { .Some("i$lhs < i$rhs") }
+            } else {
+                .None
+            }
+        }
+        .LeI32 { dst, lhs, rhs } => {
+            if dst == cond_reg {
+                if negate { .Some("i$lhs > i$rhs") } else { .Some("i$lhs <= i$rhs") }
+            } else {
+                .None
+            }
+        }
+        .EqI32 { dst, lhs, rhs } => {
+            if dst == cond_reg {
+                if negate { .Some("i$lhs != i$rhs") } else { .Some("i$lhs == i$rhs") }
+            } else {
+                .None
+            }
+        }
+        .LtF64 { dst, lhs, rhs } => {
+            if dst == cond_reg {
+                if negate { .Some("!(f$lhs < f$rhs)") } else { .Some("f$lhs < f$rhs") }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Check if a branch's two arms converge at a single merge block (or both terminate).
+priv fn find_branch_merge(
+    ctx: EmitCtx,
+    then_bb: u32,
+    else_bb: u32,
+    stop_bb: Option<u32>,
+    loop_hdr: Option<u32>,
+) -> Option<u32> {
+    let t_idx = block_by_id(ctx.spec.blocks, ctx.cfg.block_order, then_bb)
+    let e_idx = block_by_id(ctx.spec.blocks, ctx.cfg.block_order, else_bb)
+    let t_term = ctx.spec.blocks[t_idx].term
+    let e_term = ctx.spec.blocks[e_idx].term
+
+    let t_next: Option<u32> = match t_term {
+        .Jump { target } => .Some(target)
+        _ => .None
+    }
+    let e_next: Option<u32> = match e_term {
+        .Jump { target } => .Some(target)
+        _ => .None
+    }
+
+    if t_next == .Some(else_bb) {
+        return .Some(else_bb)
+    }
+    if e_next == .Some(then_bb) {
+        return .Some(then_bb)
+    }
+    if t_next is .Some(tm) {
+        if e_next == .Some(tm) && stop_bb != .Some(tm) && loop_hdr != .Some(tm) {
+            return .Some(tm)
+        }
+    }
+    .None
+}
+
+/// Recursively emit a structured Blood region (`while` / `if-else` / straight-line).
+/// Returns `false` if the region cannot be structured cleanly, triggering state-machine fallback.
+priv fn emit_structured_region(
+    mut ctx: EmitCtx,
+    mut out: std.bytes.Bytes,
+    cur_bb: u32,
+    stop_bb: Option<u32>,
+    loop_hdr: Option<u32>,
+    depth: u32,
+    fuel: u32,
+) -> bool {
+    if fuel == 0u32 {
+        return false
+    }
+    if stop_bb == .Some(cur_bb) {
+        return true
+    }
+    if loop_hdr == .Some(cur_bb) {
+        return true
+    }
+
+    let b_idx = block_by_id(ctx.spec.blocks, ctx.cfg.block_order, cur_bb)
+    let b = ctx.spec.blocks[b_idx]
+
+    // Natural loop header?
+    if ctx.cfg.loop_bodies.get_cloned(cur_bb) is .Some(body) {
+        if b.term is .Branch { cond_reg, cond_is_i32, then_bb, else_bb } {
+            let then_in = body.contains(then_bb)
+            let else_in = body.contains(else_bb)
+            if then_in && !else_in {
+                ctx.structured_loops += 1u32
+                if try_inline_while_cond(b, cond_reg, cond_is_i32, false) is .Some(wcond) {
+                    push_indent(mut out, depth)
+                    out.push_str("while $wcond {\n")
+                    let ok_body = emit_structured_region(
+                        mut ctx,
+                        mut out,
+                        then_bb,
+                        .Some(else_bb),
+                        .Some(cur_bb),
+                        depth + 1u32,
+                        fuel - 1u32,
+                    )
+                    if !ok_body {
+                        return false
+                    }
+                    push_indent(mut out, depth)
+                    out.push_str("}\n")
+                } else {
+                    push_indent(mut out, depth)
+                    out.push_str("loop {\n")
+                    for op in b.ops {
+                        emit_op(mut ctx, mut out, depth + 1u32, op)
+                    }
+                    push_indent(mut out, depth + 1u32)
+                    out.push_str("if !(${cond_expr(cond_reg, cond_is_i32)}) { break }\n")
+                    let ok_body = emit_structured_region(
+                        mut ctx,
+                        mut out,
+                        then_bb,
+                        .Some(else_bb),
+                        .Some(cur_bb),
+                        depth + 1u32,
+                        fuel - 1u32,
+                    )
+                    if !ok_body {
+                        return false
+                    }
+                    push_indent(mut out, depth)
+                    out.push_str("}\n")
+                }
+                return emit_structured_region(
+                    mut ctx,
+                    mut out,
+                    else_bb,
+                    stop_bb,
+                    loop_hdr,
+                    depth,
+                    fuel - 1u32,
+                )
+            } else if else_in && !then_in {
+                ctx.structured_loops += 1u32
+                if try_inline_while_cond(b, cond_reg, cond_is_i32, true) is .Some(wcond) {
+                    push_indent(mut out, depth)
+                    out.push_str("while $wcond {\n")
+                    let ok_body = emit_structured_region(
+                        mut ctx,
+                        mut out,
+                        else_bb,
+                        .Some(then_bb),
+                        .Some(cur_bb),
+                        depth + 1u32,
+                        fuel - 1u32,
+                    )
+                    if !ok_body {
+                        return false
+                    }
+                    push_indent(mut out, depth)
+                    out.push_str("}\n")
+                } else {
+                    push_indent(mut out, depth)
+                    out.push_str("loop {\n")
+                    for op in b.ops {
+                        emit_op(mut ctx, mut out, depth + 1u32, op)
+                    }
+                    push_indent(mut out, depth + 1u32)
+                    out.push_str("if ${cond_expr(cond_reg, cond_is_i32)} { break }\n")
+                    let ok_body = emit_structured_region(
+                        mut ctx,
+                        mut out,
+                        else_bb,
+                        .Some(then_bb),
+                        .Some(cur_bb),
+                        depth + 1u32,
+                        fuel - 1u32,
+                    )
+                    if !ok_body {
+                        return false
+                    }
+                    push_indent(mut out, depth)
+                    out.push_str("}\n")
+                }
+                return emit_structured_region(
+                    mut ctx,
+                    mut out,
+                    then_bb,
+                    stop_bb,
+                    loop_hdr,
+                    depth,
+                    fuel - 1u32,
+                )
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+
+    // Regular block: emit ops then structured terminator.
+    for op in b.ops {
+        emit_op(mut ctx, mut out, depth, op)
+    }
+
+    match b.term {
+        .Jump { target } => {
+            if loop_hdr == .Some(target) {
+                true
+            } else if stop_bb == .Some(target) {
+                true
+            } else {
+                emit_structured_region(mut ctx, mut out, target, stop_bb, loop_hdr, depth, fuel - 1u32)
+            }
+        }
+        .Branch { cond_reg, cond_is_i32, then_bb, else_bb } => {
+            let merge = find_branch_merge(ctx, then_bb, else_bb, stop_bb, loop_hdr)
+            let arm_stop: Option<u32> = if merge is .Some(m) { .Some(m) } else { stop_bb }
+            let cond = cond_expr(cond_reg, cond_is_i32)
+
+            if merge == .Some(else_bb) {
+                push_indent(mut out, depth)
+                out.push_str("if $cond {\n")
+                if !emit_structured_region(mut ctx, mut out, then_bb, arm_stop, loop_hdr, depth + 1u32, fuel - 1u32) {
+                    return false
+                }
+                push_indent(mut out, depth)
+                out.push_str("}\n")
+                return emit_structured_region(mut ctx, mut out, else_bb, stop_bb, loop_hdr, depth, fuel - 1u32)
+            }
+
+            if merge == .Some(then_bb) {
+                push_indent(mut out, depth)
+                out.push_str("if !($cond) {\n")
+                if !emit_structured_region(mut ctx, mut out, else_bb, arm_stop, loop_hdr, depth + 1u32, fuel - 1u32) {
+                    return false
+                }
+                push_indent(mut out, depth)
+                out.push_str("}\n")
+                return emit_structured_region(mut ctx, mut out, then_bb, stop_bb, loop_hdr, depth, fuel - 1u32)
+            }
+
+            let saved_lanes = ctx.live_lane.clone()
+            push_indent(mut out, depth)
+            out.push_str("if $cond {\n")
+            if !emit_structured_region(mut ctx, mut out, then_bb, arm_stop, loop_hdr, depth + 1u32, fuel - 1u32) {
+                return false
+            }
+            ctx.live_lane = saved_lanes.clone()
+            push_indent(mut out, depth)
+            out.push_str("} else {\n")
+            if !emit_structured_region(mut ctx, mut out, else_bb, arm_stop, loop_hdr, depth + 1u32, fuel - 1u32) {
+                return false
+            }
+            ctx.live_lane = saved_lanes
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+
+            if merge is .Some(m) {
+                emit_structured_region(mut ctx, mut out, m, stop_bb, loop_hdr, depth, fuel - 1u32)
+            } else {
+                true
+            }
+        }
+        .Return { reg, kind } => {
+            emit_value_return(ctx, mut out, depth, reg, kind)
+            true
+        }
+        .Deopt { pc } => {
+            emit_deopt_return(mut ctx, mut out, depth, pc)
+            true
+        }
+    }
+}
+
+/// Emit state-machine dispatch fallback (`let bb = 0u32; loop { match bb { ... } }`)
+/// for irreducible CFGs or complex multi-exit control flow.
+priv fn emit_state_machine(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32) {
+    push_indent(mut out, depth)
+    out.push_str("let bb = 0u32\n")
+    push_indent(mut out, depth)
+    out.push_str("loop {\n")
+    push_indent(mut out, depth + 1u32)
+    out.push_str("match bb {\n")
+
+    for b in ctx.spec.blocks {
+        if !ctx.cfg.reachable[b.id.to_u64()] {
+            continue
+        }
+        push_indent(mut out, depth + 2u32)
+        out.push_str("${b.id}u32 => {\n")
+        for op in b.ops {
+            emit_op(mut ctx, mut out, depth + 3u32, op)
+        }
+        match b.term {
+            .Jump { target } => {
+                push_indent(mut out, depth + 3u32)
+                out.push_str("bb = ${target}u32\n")
+            }
+            .Branch { cond_reg, cond_is_i32, then_bb, else_bb } => {
+                push_indent(mut out, depth + 3u32)
+                out.push_str("bb = if ${cond_expr(cond_reg, cond_is_i32)} { ${then_bb}u32 } else { ${else_bb}u32 }\n")
+            }
+            .Return { reg, kind } => {
+                emit_value_return(ctx, mut out, depth + 3u32, reg, kind)
+            }
+            .Deopt { pc } => {
+                emit_deopt_return(mut ctx, mut out, depth + 3u32, pc)
+            }
+        }
+        push_indent(mut out, depth + 2u32)
+        out.push_str("}\n")
+    }
+
+    push_indent(mut out, depth + 2u32)
+    out.push_str("_ => {\n")
+    emit_deopt_return(mut ctx, mut out, depth + 3u32, 0u32)
+    push_indent(mut out, depth + 2u32)
+    out.push_str("}\n")
+    push_indent(mut out, depth + 1u32)
+    out.push_str("}\n")
+    push_indent(mut out, depth)
+    out.push_str("}\n")
+}
+
+/// Check if an emitted source body actually references an identifier `needle`
+/// (used to prune unused local declarations/helpers so `blood lint` reports 0 findings).
+priv fn source_uses_ident(body: str, ident: str) -> bool {
+    let raw: [u8] = body
+    let pat: [u8] = ident
+    if pat.len == 0u64 || pat.len > raw.len {
+        return false
+    }
+    let limit = raw.len - pat.len
+    for i in 0u64..=limit {
+        let matched = for j in 0u64..pat.len {
+            if raw[i + j] != pat[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            let left_ok = if i == 0u64 {
+                true
+            } else {
+                let c = raw[i - 1u64]
+                !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')
+            }
+            let right_idx = i + pat.len
+            let right_ok = if right_idx >= raw.len {
+                true
+            } else {
+                let c = raw[right_idx]
+                !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')
+            }
+            if left_ok && right_ok {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn emit_helpers(mut out: std.bytes.Bytes, body_text: str) {
+    if source_uses_ident(body_text, "box_i32") {
+        out.push_str("priv fn box_i32(v: i32) -> u64 {\n")
+        out.push_str("    0xFFF9_0000_0000_0000u64 | v.cast_unsigned().to_u64()\n")
+        out.push_str("}\n\n")
+    }
+    if source_uses_ident(body_text, "unbox_i32") {
+        out.push_str("priv fn unbox_i32(bits: u64) -> i32 {\n")
+        out.push_str("    (bits & 0x0000_0000_FFFF_FFFFu64).to_u32().cast_signed()\n")
+        out.push_str("}\n\n")
+    }
+    if source_uses_ident(body_text, "is_i32") {
+        out.push_str("priv fn is_i32(bits: u64) -> bool {\n")
+        out.push_str("    (bits & 0xFFFF_0000_0000_0000u64) == 0xFFF9_0000_0000_0000u64\n")
+        out.push_str("}\n\n")
+    }
+    if source_uses_ident(body_text, "box_f64") {
+        out.push_str("priv fn box_f64(v: f64) -> u64 {\n")
+        out.push_str("    if std.f64.is_nan(v) { 0x7FF8_0000_0000_0000u64 } else { std.f64.to_bits(v) }\n")
+        out.push_str("}\n\n")
+    }
+    if source_uses_ident(body_text, "is_f64") {
+        out.push_str("priv fn is_f64(bits: u64) -> bool {\n")
+        out.push_str("    (bits & 0xFFFF_0000_0000_0000u64) < 0xFFF9_0000_0000_0000u64\n")
+        out.push_str("}\n\n")
+    }
+    if source_uses_ident(body_text, "is_obj") {
+        out.push_str("priv fn is_obj(bits: u64) -> bool {\n")
+        out.push_str("    (bits & 0xFFFF_0000_0000_0000u64) == 0xFFFD_0000_0000_0000u64\n")
+        out.push_str("}\n\n")
+    }
+    if source_uses_ident(body_text, "obj_base") {
+        out.push_str("priv fn obj_base(bits: u64) -> u64 {\n")
+        out.push_str("    bits & 0x0000_FFFF_FFFF_FFFFu64\n")
+        out.push_str("}\n\n")
+    }
+    if source_uses_ident(body_text, "is_truthy") {
+        out.push_str("priv fn is_truthy(bits: u64) -> bool {\n")
+        out.push_str("    let tag = bits & 0xFFFF_0000_0000_0000u64\n")
+        out.push_str("    if tag == 0xFFF9_0000_0000_0000u64 {\n")
+        out.push_str("        (bits & 0x0000_0000_FFFF_FFFFu64) != 0u64\n")
+        out.push_str("    } else if tag == 0xFFFA_0000_0000_0000u64 {\n")
+        out.push_str("        (bits & 1u64) != 0u64\n")
+        out.push_str("    } else if tag == 0xFFFB_0000_0000_0000u64 || tag == 0xFFFC_0000_0000_0000u64 {\n")
+        out.push_str("        false\n")
+        out.push_str("    } else if tag < 0xFFF9_0000_0000_0000u64 {\n")
+        out.push_str("        let v = std.f64.from_bits(bits)\n")
+        out.push_str("        v != 0.0 && !std.f64.is_nan(v)\n")
+        out.push_str("    } else {\n")
+        out.push_str("        true\n")
+        out.push_str("    }\n")
+        out.push_str("}\n\n")
+    }
+    if source_uses_ident(body_text, "js_bit_and") {
+        out.push_str("@overflow(wrap)\n")
+        out.push_str("priv fn js_bit_and(a: i32, b: i32) -> i32 {\n")
+        out.push_str("    (a.cast_unsigned() & b.cast_unsigned()).cast_signed()\n")
+        out.push_str("}\n\n")
+    }
+    if source_uses_ident(body_text, "js_bit_or") {
+        out.push_str("@overflow(wrap)\n")
+        out.push_str("priv fn js_bit_or(a: i32, b: i32) -> i32 {\n")
+        out.push_str("    (a.cast_unsigned() | b.cast_unsigned()).cast_signed()\n")
+        out.push_str("}\n\n")
+    }
+    if source_uses_ident(body_text, "js_bit_xor") {
+        out.push_str("@overflow(wrap)\n")
+        out.push_str("priv fn js_bit_xor(a: i32, b: i32) -> i32 {\n")
+        out.push_str("    (a.cast_unsigned() ^ b.cast_unsigned()).cast_signed()\n")
+        out.push_str("}\n\n")
+    }
+    if source_uses_ident(body_text, "js_shl") {
+        out.push_str("@overflow(wrap)\n")
+        out.push_str("priv fn js_shl(a: i32, b: i32) -> i32 {\n")
+        out.push_str("    (a.cast_unsigned() << (b.cast_unsigned() & 31u32)).cast_signed()\n")
+        out.push_str("}\n\n")
+    }
+    if source_uses_ident(body_text, "js_shr") {
+        out.push_str("@overflow(wrap)\n")
+        out.push_str("priv fn js_shr(a: i32, b: i32) -> i32 {\n")
+        out.push_str("    a >> (b & 31i32)\n")
+        out.push_str("}\n\n")
+    }
+}
+
+priv fn emit_entry_guards(
+    spec: FnSpec,
+    mut out: std.bytes.Bytes,
+    depth: u32,
+) {
+    let g_idx = 0u32
+    for g in spec.ic_guards {
+        let code = encode_deopt_pc(g.deopt_pc)
+        match g.kind {
+            .Int32 => {
+                push_indent(mut out, depth)
+                out.push_str("if !is_i32(regs[${g.reg}]) { return ${code}i64 }\n")
+            }
+            .Float64 => {
+                push_indent(mut out, depth)
+                out.push_str("if !is_f64(regs[${g.reg}]) { return ${code}i64 }\n")
+            }
+            .Shape { expected_shape } => {
+                push_indent(mut out, depth)
+                out.push_str("if !is_obj(regs[${g.reg}]) { return ${code}i64 }\n")
+                push_indent(mut out, depth)
+                out.push_str("let eg_$g_idx = obj_base(regs[${g.reg}])\n")
+                push_indent(mut out, depth)
+                out.push_str("if eg_$g_idx >= slots.len || slots[eg_$g_idx] != ${expected_shape}u64 { return ${code}i64 }\n")
+            }
+            .HostBrand { brand_min, brand_max } => {
+                push_indent(mut out, depth)
+                out.push_str("if !is_obj(regs[${g.reg}]) { return ${code}i64 }\n")
+                push_indent(mut out, depth)
+                out.push_str("let eg_$g_idx = obj_base(regs[${g.reg}])\n")
+                push_indent(mut out, depth)
+                out.push_str("if eg_$g_idx >= slots.len { return ${code}i64 }\n")
+                push_indent(mut out, depth)
+                out.push_str("let egb_$g_idx = slots[eg_$g_idx]\n")
+                push_indent(mut out, depth)
+                out.push_str("if egb_$g_idx < ${brand_min}u64 || egb_$g_idx > ${brand_max}u64 { return ${code}i64 }\n")
+            }
+        }
+        g_idx += 1u32
+    }
+}
+
+priv fn emit_body_cfg(mut ctx: EmitCtx, depth: u32) -> (str, bool, u32) {
+    if ctx.cfg.is_reducible {
+        let trial = std.bytes.Bytes.with_capacity(512u64)
+        let saved_tmp = ctx.tmp_id
+        ctx.structured_loops = 0u32
+        ctx.live_lane = Map.new()
+        let ok = emit_structured_region(mut ctx, mut trial, 0u32, .None, .None, depth, 512u32)
+        if ok {
+            return (trial.into_str_lossy(), true, ctx.structured_loops)
+        }
+        ctx.tmp_id = saved_tmp
+    }
+    let sm = std.bytes.Bytes.with_capacity(512u64)
+    ctx.structured_loops = 0u32
+    ctx.live_lane = Map.new()
+    emit_state_machine(mut ctx, mut sm, depth)
+    (sm.into_str_lossy(), false, 0u32)
+}
+
+priv fn emit_module_core(
+    move opt: OptResult,
+    ns: str,
+    is_cdylib: bool,
+) -> (str, OptStats) {
+    let OptResult { spec, stats: opt_in_stats, entry_known_i32, entry_known_f64: _, entry_known_shape: _ } = move opt
+    let cfg = analyze_cfg(spec.blocks)
+    let usage = analyze_usage(spec)
+
+    let fn_code = std.bytes.Bytes.with_capacity(1024u64)
+    let used_structured = false
+    let structured_loops = 0u32
+
+    if usage.has_call_self {
+        let self_target: EmitTarget = if usage.all_call_self_i32_fast {
+            .SelfI32Kernel
+        } else {
+            .SelfTaggedKernel
+        }
+        let ctx = EmitCtx {
+            spec: move spec
+            cfg: move cfg
+            usage: move usage
+            target: self_target
+            tmp_id: 0u32
+            structured_loops: 0u32
+            live_lane: Map.new()
+        }
+        let res = emit_body_cfg(mut ctx, 1u32)
+        let self_body = res.0
+        used_structured = res.1
+        structured_loops = res.2
+
+        // Emit `priv fn js_self(...)`
+        fn_code.push_str("priv fn js_self(")
+        let first_p = true
+        for a in 0u32..ctx.spec.arg_count {
+            if !first_p { fn_code.push_str(", ") }
+            first_p = false
+            if ctx.usage.all_call_self_i32_fast {
+                fn_code.push_str("arg_$a: i32")
+            } else {
+                fn_code.push_str("arg_$a: u64")
+            }
+        }
+        if !ctx.usage.all_call_self_i32_fast {
+            if ctx.usage.uses_slots_write {
+                if !first_p { fn_code.push_str(", ") }
+                first_p = false
+                fn_code.push_str("mut slots: [u64]")
+            } else if ctx.usage.uses_slots_read {
+                if !first_p { fn_code.push_str(", ") }
+                first_p = false
+                fn_code.push_str("slots: [u64]")
+            }
+            if ctx.usage.uses_f64_write {
+                if !first_p { fn_code.push_str(", ") }
+                fn_code.push_str("mut f64_buf: [f64]")
+            } else if ctx.usage.uses_f64_read {
+                if !first_p { fn_code.push_str(", ") }
+                fn_code.push_str("f64_buf: [f64]")
+            }
+        }
+        if ctx.usage.all_call_self_i32_fast {
+            fn_code.push_str(") -> (i64, i32) {\n")
+        } else {
+            fn_code.push_str(") -> (i64, u64) {\n")
+        }
+
+        // Declare locals used inside `js_self`
+        for k in 0u32..ctx.spec.reg_count {
+            if source_uses_ident(self_body, "r$k") {
+                if !ctx.usage.all_call_self_i32_fast && k < ctx.spec.arg_count {
+                    fn_code.push_str("    let r$k = arg_$k\n")
+                } else {
+                    fn_code.push_str("    let r$k = 0u64\n")
+                }
+            }
+            if source_uses_ident(self_body, "i$k") {
+                if ctx.usage.all_call_self_i32_fast && k < ctx.spec.arg_count {
+                    fn_code.push_str("    let i$k = arg_$k\n")
+                } else {
+                    fn_code.push_str("    let i$k = 0i32\n")
+                }
+            }
+            if source_uses_ident(self_body, "f$k") {
+                fn_code.push_str("    let f$k = 0.0\n")
+            }
+        }
+        fn_code.push_str(self_body)
+        fn_code.push_str("}\n\n")
+
+        // Emit entry wrapper
+        let wrapper_body = std.bytes.Bytes.with_capacity(512u64)
+        wrapper_body.push_str("    if regs.len < ${ctx.spec.reg_count}u64")
+        if is_cdylib {
+            wrapper_body.push_str(" || out_val.len == 0u64")
+        }
+        wrapper_body.push_str(" { return -1i64 }\n")
+        emit_entry_guards(ctx.spec, mut wrapper_body, 1u32)
+        if ctx.usage.all_call_self_i32_fast {
+            for a in 0u32..ctx.spec.arg_count {
+                if !entry_known_i32.contains(a) {
+                    wrapper_body.push_str("    if !is_i32(regs[$a]) { return -1i64 }\n")
+                }
+            }
+        }
+        wrapper_body.push_str("    let res = js_self(")
+        let first_a = true
+        for a in 0u32..ctx.spec.arg_count {
+            if !first_a { wrapper_body.push_str(", ") }
+            first_a = false
+            if ctx.usage.all_call_self_i32_fast {
+                wrapper_body.push_str("unbox_i32(regs[$a])")
+            } else {
+                wrapper_body.push_str("regs[$a]")
+            }
+        }
+        if !ctx.usage.all_call_self_i32_fast {
+            if ctx.usage.uses_slots_write {
+                if !first_a { wrapper_body.push_str(", ") }
+                first_a = false
+                wrapper_body.push_str("mut slots")
+            } else if ctx.usage.uses_slots_read {
+                if !first_a { wrapper_body.push_str(", ") }
+                first_a = false
+                wrapper_body.push_str("slots")
+            }
+            if ctx.usage.uses_f64_write {
+                if !first_a { wrapper_body.push_str(", ") }
+                wrapper_body.push_str("mut f64_buf")
+            } else if ctx.usage.uses_f64_read {
+                if !first_a { wrapper_body.push_str(", ") }
+                wrapper_body.push_str("f64_buf")
+            }
+        }
+        wrapper_body.push_str(")\n")
+        wrapper_body.push_str("    if res.0 != 0i64 { return res.0 }\n")
+        let ret_val = if ctx.usage.all_call_self_i32_fast { "box_i32(res.1)" } else { "res.1" }
+        if is_cdylib {
+            wrapper_body.push_str("    out_val[0] = $ret_val\n")
+        } else {
+            wrapper_body.push_str("    regs[0] = $ret_val\n")
+        }
+        wrapper_body.push_str("    0i64\n")
+        let wb_str = wrapper_body.into_str_lossy()
+
+        let regs_param = if !is_cdylib { "mut regs: [u64]" } else { "regs: [u64]" }
+        let slots_param = if ctx.usage.uses_slots_write {
+            "mut slots: [u64]"
+        } else if ctx.usage.uses_slots_read || source_uses_ident(wb_str, "slots") {
+            "slots: [u64]"
+        } else {
+            "_slots: [u64]"
+        }
+        let f64_param = if ctx.usage.uses_f64_write {
+            "mut f64_buf: [f64]"
+        } else if ctx.usage.uses_f64_read {
+            "f64_buf: [f64]"
+        } else {
+            "_f64_buf: [f64]"
+        }
+
+        if is_cdylib {
+            fn_code.push_str("@export(\"js_entry\")\n")
+            fn_code.push_str("pub fn js_entry(\n")
+            fn_code.push_str("    $regs_param,\n")
+            fn_code.push_str("    $slots_param,\n")
+            fn_code.push_str("    $f64_param,\n")
+            fn_code.push_str("    mut out_val: [u64],\n")
+            fn_code.push_str(") -> i64 {\n")
+        } else {
+            fn_code.push_str("pub fn js_fn_${ctx.spec.name}(\n")
+            fn_code.push_str("    $regs_param,\n")
+            fn_code.push_str("    $slots_param,\n")
+            fn_code.push_str("    $f64_param,\n")
+            fn_code.push_str(") -> i64 {\n")
+        }
+        fn_code.push_str(wb_str)
+        fn_code.push_str("}\n")
+    } else {
+        // Non-recursive direct flat function: scalar register locals + structured while loops!
+        let target: EmitTarget = if is_cdylib { .CdylibEntry } else { .AotStatic }
+        let ctx = EmitCtx {
+            spec: move spec
+            cfg: move cfg
+            usage: move usage
+            target
+            tmp_id: 0u32
+            structured_loops: 0u32
+            live_lane: Map.new()
+        }
+        let res = emit_body_cfg(mut ctx, 1u32)
+        let body_str = res.0
+        used_structured = res.1
+        structured_loops = res.2
+
+        let full_body = std.bytes.Bytes.with_capacity(body_str.len() + 256u64)
+        full_body.push_str("    if regs.len < ${ctx.spec.reg_count}u64")
+        if is_cdylib {
+            full_body.push_str(" || out_val.len == 0u64")
+        }
+        full_body.push_str(" { return -1i64 }\n")
+        emit_entry_guards(ctx.spec, mut full_body, 1u32)
+
+        for k in 0u32..ctx.spec.reg_count {
+            if source_uses_ident(body_str, "r$k") {
+                full_body.push_str("    let r$k = regs[$k]\n")
+            }
+            if source_uses_ident(body_str, "i$k") {
+                full_body.push_str("    let i$k = 0i32\n")
+            }
+            if source_uses_ident(body_str, "f$k") {
+                full_body.push_str("    let f$k = 0.0\n")
+            }
+        }
+        full_body.push_str(body_str)
+        let fb_str = full_body.into_str_lossy()
+
+        let regs_written = !is_cdylib
+        if !regs_written {
+            for k in 0u32..ctx.spec.reg_count {
+                if fb_str.contains("regs[$k] =") {
+                    regs_written = true
+                }
+            }
+        }
+        let regs_param = if regs_written { "mut regs: [u64]" } else { "regs: [u64]" }
+        let slots_param = if ctx.usage.uses_slots_write {
+            "mut slots: [u64]"
+        } else if ctx.usage.uses_slots_read || source_uses_ident(fb_str, "slots") {
+            "slots: [u64]"
+        } else {
+            "_slots: [u64]"
+        }
+        let f64_param = if ctx.usage.uses_f64_write {
+            "mut f64_buf: [f64]"
+        } else if ctx.usage.uses_f64_read || source_uses_ident(fb_str, "f64_buf") {
+            "f64_buf: [f64]"
+        } else {
+            "_f64_buf: [f64]"
+        }
+        let out_param = if fb_str.contains("out_val[0] =") {
+            "mut out_val: [u64]"
+        } else {
+            "out_val: [u64]"
+        }
+
+        if is_cdylib {
+            fn_code.push_str("@export(\"js_entry\")\n")
+            fn_code.push_str("pub fn js_entry(\n")
+            fn_code.push_str("    $regs_param,\n")
+            fn_code.push_str("    $slots_param,\n")
+            fn_code.push_str("    $f64_param,\n")
+            fn_code.push_str("    $out_param,\n")
+            fn_code.push_str(") -> i64 {\n")
+        } else {
+            fn_code.push_str("pub fn js_fn_${ctx.spec.name}(\n")
+            fn_code.push_str("    $regs_param,\n")
+            fn_code.push_str("    $slots_param,\n")
+            fn_code.push_str("    $f64_param,\n")
+            fn_code.push_str(") -> i64 {\n")
+        }
+        fn_code.push_str(fb_str)
+        fn_code.push_str("}\n")
+    }
+
+    let fn_text = fn_code.into_str_lossy()
+    let out = std.bytes.Bytes.with_capacity(fn_text.len() + 512u64)
+    out.push_str("namespace $ns\n\n")
+    emit_helpers(mut out, fn_text)
+    out.push_str(fn_text)
+
+    let stats = OptStats {
+        eliminated_guards: opt_in_stats.eliminated_guards
+        eliminated_unboxes: opt_in_stats.eliminated_unboxes
+        structured_loops
+        used_structured_cfg: used_structured
+    }
+    (out.into_str_lossy(), stats)
+}
+
+// ============================================================================
+// Public Emission Entry Points
+// ============================================================================
+
+/// Emit a pure-Blood static AOT module (`caps: []`, zero `unsafe`, zero FFI)
+/// exposing `pub fn js_fn_<name>(mut regs: [u64], mut slots: [u64], mut f64_buf: [f64]) -> i64`.
+pub fn emit_aot_module(spec: FnSpec, module_ns: str) -> EmittedAot fails { VerifyError } {
+    verify_fn(spec)?
+    let opt = optimize_fn(spec)
+    let res = emit_module_core(move opt, module_ns, false)
+    EmittedAot {
+        module_ns: module_ns.clone()
+        fn_name: "js_fn_${spec.name}"
+        blood_source: res.0
+        opt_stats: res.1
+    }
+}
+
+/// Emit a self-contained Tier-2 `cdylib` Blood package (`package.blood` with `caps: []`
+/// + `mod.blood` with `@export("js_entry")`).
+pub fn emit_cdylib_package(spec: FnSpec, pkg_name: str) -> EmittedCdylib fails { VerifyError } {
+    verify_fn(spec)?
+    let opt = optimize_fn(spec)
+    let res = emit_module_core(move opt, pkg_name, true)
+    let manifest = """
+Package {
+    name: "$pkg_name"
+    caps: []
+    ffi: Ffi {
+        symbols: ["js_entry"]
+    }
+}
+"""
+    EmittedCdylib {
+        pkg_name: pkg_name.clone()
+        package_manifest: manifest
+        mod_source: res.0
+        opt_stats: res.1
+    }
+}

@@ -1,0 +1,109 @@
+namespace js_blood_aot
+
+// ============================================================================
+// Safe Extern Service & Linear Handle for Tier-2 cdylib Execution
+// ============================================================================
+
+/// Minimal FFI boundary wrapping `dlopen(RTLD_NOW | RTLD_LOCAL)`, `dlsym`, `dlclose`,
+/// and the typed `js_entry` trampoline. Zero `mmap`, zero `mprotect`, zero W^X.
+pub extern service Tier2Loader {
+    fn dl_open(so_path: std.ffi.CStr, symbol: std.ffi.CStr) -> u64 = "js_t2_dl_open";
+    fn dl_close(handle: u64) = "js_t2_dl_close";
+    fn dl_call(
+        handle: u64,
+        mut regs: [u64],
+        mut slots: [u64],
+        mut f64_buf: [f64],
+        mut out_val: [u64],
+    ) -> i64 = "js_t2_dl_call";
+    fn dl_last_error(mut buf: [u8]) -> u64 = "js_t2_dl_last_error";
+}
+
+/// Error returned when loading a compiled Tier-2 `.so`/`.dylib` fails.
+@derive(Eq, Show)
+pub enum LoadError {
+    InvalidPath { path: str }
+    OpenFailed { path: str, detail: str }
+}
+
+/// Outcome of executing a Tier-2 native `js_entry` function.
+@derive(Copy, Eq, Show)
+pub enum ExecOutcome {
+    /// Normal JS return with NaN-boxed 8-byte result `value`.
+    Returned { value: u64 }
+    /// Guard failure or overflow: Tier-0 must resume at exact bytecode `pc`
+    /// with preserved register state in `regs`.
+    Deopt { pc: u32 }
+    /// Unexpected Blood runtime trap inside the `cdylib` (reported via `blood_last_trap_code`).
+    Trapped { trap_code: u32 }
+}
+
+priv fn read_dl_error() -> str needs { Tier2Loader } {
+    let buf: Vec<u8> = []
+    for _ in 0u64..256u64 {
+        buf.push(0u8)
+    }
+    let n = Tier2Loader.dl_last_error(mut buf)
+    if n == 0u64 {
+        return "unknown dlopen error"
+    }
+    let slice = buf.slice(0u64, n)
+    std.text.from_utf8_lossy(slice)
+}
+
+/// Linear handle to a dynamically loaded Tier-2 Blood `cdylib`.
+/// Must be released explicitly with `LoadedModule.close(move m)`.
+pub linear struct LoadedModule {
+    priv handle: u64
+    pub so_path: str
+    pub load_ns: u64
+}
+
+/// Open a cached Tier-2 `.so`/`.dylib` via `dlopen(RTLD_NOW | RTLD_LOCAL)` and resolve `js_entry`.
+pub fn load_module(so_path: str) -> LoadedModule needs { Tier2Loader } fails { LoadError } {
+    let t0 = std.perf.now_ns()
+    let handle = provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(so_path) catch {
+            std.Malformed { .. } => fail .InvalidPath { path: so_path.clone() }
+        }
+        Tier2Loader.dl_open(c_path, c"js_entry")
+    }
+    let t1 = std.perf.now_ns()
+    if handle == 0u64 {
+        let detail = read_dl_error()
+        fail .OpenFailed { path: so_path.clone(), detail }
+    }
+    LoadedModule {
+        handle
+        so_path: so_path.clone()
+        load_ns: if t1 >= t0 { t1 - t0 } else { 0u64 }
+    }
+}
+
+/// Invoke the loaded Tier-2 `@export("js_entry")` function directly on the provided
+/// register, object-slot, and `Float64Array` buffers.
+pub fn call_module(
+    m: LoadedModule,
+    mut regs: [u64],
+    mut slots: [u64],
+    mut f64_buf: [f64],
+) -> ExecOutcome needs { Tier2Loader } {
+    let out_val: Vec<u64> = [0u64, 0u64]
+    let rc = Tier2Loader.dl_call(m.handle, mut regs, mut slots, mut f64_buf, mut out_val)
+    if out_val[1] != 0u64 {
+        return .Trapped { trap_code: out_val[1].to_u32() }
+    }
+    if rc == 0i64 {
+        .Returned { value: out_val[0] }
+    } else if decode_deopt_pc(rc) is .Some(pc) {
+        .Deopt { pc }
+    } else {
+        .Deopt { pc: 0u32 }
+    }
+}
+
+/// Close the `dlopen` handle and free the C loader wrapper.
+pub fn close_module(move m: LoadedModule) needs { Tier2Loader } {
+    let LoadedModule { handle, so_path: _, load_ns: _ } = move m
+    Tier2Loader.dl_close(handle)
+}
