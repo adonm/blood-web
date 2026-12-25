@@ -1758,14 +1758,18 @@ pub fn resolve_styles_with_sheets(
     resolve_styles_with_context(dom, external_sheets, palette, media_from_palette(palette))
 }
 
-priv fn collect_subtree_stylesheets(dom: html.Arena, root: html.NodeId) -> Vec<str> {
+priv fn collect_subtree_stylesheets_and_shadow(dom: html.Arena, root: html.NodeId) -> (Vec<str>, bool) {
     let out: Vec<str> = []
-    if root.index() >= dom.nodes.len() { return out }
+    let has_shadow = false
+    if root.index() >= dom.nodes.len() { return (out, false) }
     let stack: Vec<html.NodeId> = [root]
     while !stack.is_empty() {
         let last = stack.len() - 1
         let id = stack[last]
         stack.truncate(last)
+        if dom.nodes[id.index()].shadow_root.is_some() {
+            has_shadow = true
+        }
         if id != root {
             if dom.nodes[id.index()].kind is .Element(el) {
                 if el.tag == "style" {
@@ -1779,7 +1783,11 @@ priv fn collect_subtree_stylesheets(dom: html.Arena, root: html.NodeId) -> Vec<s
             ccur = dom.nodes[cid.index()].prev_sibling
         }
     }
-    out
+    (out, has_shadow)
+}
+
+priv fn collect_subtree_stylesheets(dom: html.Arena, root: html.NodeId) -> Vec<str> {
+    collect_subtree_stylesheets_and_shadow(dom, root).0
 }
 
 
@@ -1798,8 +1806,16 @@ priv fn ensure_rule_fast_decls(mut rule: Rule) {
     rule.fast_decls = move fds
 }
 
+priv fn precompile_sheets_fast_decls(mut sheets: Vec<Stylesheet>) {
+    for si in 0..sheets.len() {
+        for ri in 0..sheets[si].rules.len() {
+            ensure_rule_fast_decls(mut sheets[si].rules[ri])
+        }
+    }
+}
+
 priv fn apply_rule_font_pass(
-    mut rule: Rule,
+    rule: Rule,
     only_imp: bool,
     vars: Map<str, VarVal>,
     parent_style: ComputedStyle,
@@ -1812,7 +1828,6 @@ priv fn apply_rule_font_pass(
     mut cs: ColorScheme,
     mut ctx: ApplyContext,
 ) {
-    ensure_rule_fast_decls(mut rule)
     let n = rule.declarations.len()
     if rule.fast_decls.len() == n {
         for i in 0..n {
@@ -1844,7 +1859,7 @@ priv fn apply_rule_font_pass(
 }
 
 priv fn apply_rule_decls(
-    mut rule: Rule,
+    rule: Rule,
     only_imp: bool,
     vars: Map<str, VarVal>,
     parent_style: ComputedStyle,
@@ -1858,7 +1873,6 @@ priv fn apply_rule_decls(
     mut ctx: ApplyContext,
     mut var_buf: std.bytes.Bytes,
 ) {
-    ensure_rule_fast_decls(mut rule)
     let n = rule.declarations.len()
     if rule.fast_decls.len() == n {
         for i in 0..n {
@@ -1929,12 +1943,15 @@ priv fn compute_element_style(
     let style_attr_idx: Option<u64> = .None
     for ai in 0..el.attrs.len() {
         let an = el.attrs[ai].name
-        if class_attr_idx.is_none() && (an == "class" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "class"))) {
-            class_attr_idx = .Some(ai)
-        } else if id_attr_idx.is_none() && (an == "id" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "id"))) {
+        let alen = an.len()
+        if alen == 5 {
+            if class_attr_idx.is_none() && (an == "class" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "class"))) {
+                class_attr_idx = .Some(ai)
+            } else if style_attr_idx.is_none() && (an == "style" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "style"))) {
+                style_attr_idx = .Some(ai)
+            }
+        } else if alen == 2 && id_attr_idx.is_none() && (an == "id" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "id"))) {
             id_attr_idx = .Some(ai)
-        } else if style_attr_idx.is_none() && (an == "style" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "style"))) {
-            style_attr_idx = .Some(ai)
         }
     }
 
@@ -2005,6 +2022,164 @@ priv fn compute_element_style(
         return move ua_st
     }
 
+    // Lazy compile fast_decls on matched rules before delegating to read-only cascade core.
+    for mr in matched {
+        let si = mr.sheet_idx.to_u64()
+        let ri = mr.rule_idx.to_u64()
+        if mr.context_rank == 0 {
+            ensure_rule_fast_decls(mut sr_sheets[si].rules[ri])
+        } else {
+            ensure_rule_fast_decls(mut sheets[si].rules[ri])
+        }
+    }
+
+    cascade_matched_element_ro(
+        dom, id, el, move ua_st, parent_style, parent_meta, parent_var_id,
+        sheets, sr_sheets, outer_unlayered_rank, inline_decls, palette, media, empty_meta,
+        mut root_font, mut root_lh, mut el_var_id, mut el_meta,
+        mut var_pool, mut var_pool_has_revert,
+        mut matched, mut matched_outer_imp, mut matched_shadow_imp,
+        mut matched_before, mut matched_after, mut matched_first_line, mut var_buf,
+    )
+}
+
+priv fn compute_element_style_ro(
+    dom: html.Arena,
+    id: html.NodeId,
+    el: html.ElementData,
+    item: ScopeStackItem,
+    parent_style: ComputedStyle,
+    parent_meta: NodeColorMeta,
+    parent_var_id: u64,
+    sheets: Vec<Stylesheet>,
+    scope_index: RuleIndex,
+    outer_unlayered_rank: u32,
+    scope_ctx: MatchCtx,
+    containers: Vec<ContainerAncestor>,
+    palette: Palette,
+    media: MediaContext,
+    empty_meta: NodeColorMeta,
+    mut root_font: f32,
+    mut root_lh: f32,
+    mut el_var_id: u64,
+    mut el_meta: NodeColorMeta,
+    mut next_bloom: u64,
+    mut out_self_bloom: u64,
+    mut var_pool: Vec<Map<str, VarVal>>,
+    mut var_pool_has_revert: Vec<bool>,
+    mut seen_spans: Vec<(u64, u64)>,
+    mut matched: Vec<MatchedRule>,
+    mut matched_outer_imp: Vec<MatchedRule>,
+    mut matched_shadow_imp: Vec<MatchedRule>,
+    mut matched_before: Vec<MatchedRule>,
+    mut matched_after: Vec<MatchedRule>,
+    mut matched_first_line: Vec<MatchedRule>,
+    mut var_buf: std.bytes.Bytes,
+) -> ComputedStyle {
+    let ua_st = ComputedStyle.inherit_from(parent_style)
+    apply_ua_defaults(el, mut ua_st, palette)
+
+    let id_attr_idx: Option<u64> = .None
+    let class_attr_idx: Option<u64> = .None
+    let style_attr_idx: Option<u64> = .None
+    for ai in 0..el.attrs.len() {
+        let an = el.attrs[ai].name
+        let alen = an.len()
+        if alen == 5 {
+            if class_attr_idx.is_none() && (an == "class" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "class"))) {
+                class_attr_idx = .Some(ai)
+            } else if style_attr_idx.is_none() && (an == "style" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "style"))) {
+                style_attr_idx = .Some(ai)
+            }
+        } else if alen == 2 && id_attr_idx.is_none() && (an == "id" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "id"))) {
+            id_attr_idx = .Some(ai)
+        }
+    }
+
+    matched.clear()
+    matched_before.clear()
+    matched_after.clear()
+    matched_first_line.clear()
+
+    let el_scope_ctx = MatchCtx {
+        scope_id: scope_ctx.scope_id
+        shadow_root: scope_ctx.shadow_root
+        shadow_host: scope_ctx.shadow_host
+        featureless_host: false
+        in_featureless_not: false
+        cached_sib_node: .Some(id)
+        cached_from_start: item.from_start
+        cached_from_end: item.from_end
+    }
+    let self_bloom = match_index_for_element(
+        dom, id, el, id_attr_idx, class_attr_idx, item.ancestor_bloom, sheets, scope_index, 1, el_scope_ctx,
+        containers, media,
+        mut seen_spans, mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+    )
+    out_self_bloom = self_bloom
+    next_bloom = item.ancestor_bloom | self_bloom
+
+    let inline_decls: Vec<Declaration> = match style_attr_idx {
+        .Some(si) => parse_declarations(el.attrs[si].value)
+        .None => []
+    }
+
+    if matched.is_empty()
+        && inline_decls.is_empty()
+        && matched_before.is_empty()
+        && matched_after.is_empty()
+        && matched_first_line.is_empty()
+    {
+        el_var_id = parent_var_id
+        el_meta.color_scheme = parent_meta.color_scheme
+        if is_root_element(dom, id) && el.tag == "html" {
+            root_font = ua_st.font_size
+            root_lh = ua_st.font_size * ua_st.line_height
+        }
+        return move ua_st
+    }
+
+    let empty_sr: Vec<Stylesheet> = []
+    cascade_matched_element_ro(
+        dom, id, el, move ua_st, parent_style, parent_meta, parent_var_id,
+        sheets, empty_sr, outer_unlayered_rank, inline_decls, palette, media, empty_meta,
+        mut root_font, mut root_lh, mut el_var_id, mut el_meta,
+        mut var_pool, mut var_pool_has_revert,
+        mut matched, mut matched_outer_imp, mut matched_shadow_imp,
+        mut matched_before, mut matched_after, mut matched_first_line, mut var_buf,
+    )
+}
+
+priv fn cascade_matched_element_ro(
+    dom: html.Arena,
+    id: html.NodeId,
+    el: html.ElementData,
+    move ua_st_in: ComputedStyle,
+    parent_style: ComputedStyle,
+    parent_meta: NodeColorMeta,
+    parent_var_id: u64,
+    sheets: Vec<Stylesheet>,
+    sr_sheets: Vec<Stylesheet>,
+    outer_unlayered_rank: u32,
+    inline_decls: Vec<Declaration>,
+    palette: Palette,
+    media: MediaContext,
+    empty_meta: NodeColorMeta,
+    mut root_font: f32,
+    mut root_lh: f32,
+    mut el_var_id: u64,
+    mut el_meta: NodeColorMeta,
+    mut var_pool: Vec<Map<str, VarVal>>,
+    mut var_pool_has_revert: Vec<bool>,
+    mut matched: Vec<MatchedRule>,
+    mut matched_outer_imp: Vec<MatchedRule>,
+    mut matched_shadow_imp: Vec<MatchedRule>,
+    mut matched_before: Vec<MatchedRule>,
+    mut matched_after: Vec<MatchedRule>,
+    mut matched_first_line: Vec<MatchedRule>,
+    mut var_buf: std.bytes.Bytes,
+) -> ComputedStyle {
+    let ua_st = move ua_st_in
     // Scan matched rule flags & inline decls once (zero Rule indexing or cloning!).
     let any_flags: u8 = 0
     matched_outer_imp.clear()
@@ -2137,13 +2312,13 @@ priv fn compute_element_style(
             let ri = mr.rule_idx.to_u64()
             if mr.context_rank == 0 {
                 apply_rule_font_pass(
-                    mut sr_sheets[si].rules[ri], false, var_pool[el_var_id],
+                    sr_sheets[si].rules[ri], false, var_pool[el_var_id],
                     parent_style, ua_st, prev_fs, palette, parent_meta.color_scheme, prev_cs,
                     mut fs_st, mut cs, mut ctx,
                 )
             } else {
                 apply_rule_font_pass(
-                    mut sheets[si].rules[ri], false, var_pool[el_var_id],
+                    sheets[si].rules[ri], false, var_pool[el_var_id],
                     parent_style, ua_st, prev_fs, palette, parent_meta.color_scheme, prev_cs,
                     mut fs_st, mut cs, mut ctx,
                 )
@@ -2186,7 +2361,7 @@ priv fn compute_element_style(
                     cur_bucket = .Some(b)
                 }
                 apply_rule_font_pass(
-                    mut sheets[mr.sheet_idx.to_u64()].rules[mr.rule_idx.to_u64()], true, var_pool[el_var_id],
+                    sheets[mr.sheet_idx.to_u64()].rules[mr.rule_idx.to_u64()], true, var_pool[el_var_id],
                     parent_style, ua_st, prev_fs, palette, parent_meta.color_scheme, prev_cs,
                     mut fs_st, mut cs, mut ctx,
                 )
@@ -2215,7 +2390,7 @@ priv fn compute_element_style(
                     cur_bucket = .Some(b)
                 }
                 apply_rule_font_pass(
-                    mut sr_sheets[mr.sheet_idx.to_u64()].rules[mr.rule_idx.to_u64()], true, var_pool[el_var_id],
+                    sr_sheets[mr.sheet_idx.to_u64()].rules[mr.rule_idx.to_u64()], true, var_pool[el_var_id],
                     parent_style, ua_st, prev_fs, palette, parent_meta.color_scheme, prev_cs,
                     mut fs_st, mut cs, mut ctx,
                 )
@@ -2251,13 +2426,13 @@ priv fn compute_element_style(
             let ri = mr.rule_idx.to_u64()
             if mr.context_rank == 0 {
                 apply_rule_decls(
-                    mut sr_sheets[si].rules[ri], false, var_pool[el_var_id],
+                    sr_sheets[si].rules[ri], false, var_pool[el_var_id],
                     parent_style, ua_st, prev_st, palette, parent_meta, prev_meta,
                     mut s_rev, mut el_meta, mut ctx, mut var_buf,
                 )
             } else {
                 apply_rule_decls(
-                    mut sheets[si].rules[ri], false, var_pool[el_var_id],
+                    sheets[si].rules[ri], false, var_pool[el_var_id],
                     parent_style, ua_st, prev_st, palette, parent_meta, prev_meta,
                     mut s_rev, mut el_meta, mut ctx, mut var_buf,
                 )
@@ -2299,7 +2474,7 @@ priv fn compute_element_style(
                     cur_bucket = .Some(b)
                 }
                 apply_rule_decls(
-                    mut sheets[mr.sheet_idx.to_u64()].rules[mr.rule_idx.to_u64()], true, var_pool[el_var_id],
+                    sheets[mr.sheet_idx.to_u64()].rules[mr.rule_idx.to_u64()], true, var_pool[el_var_id],
                     parent_style, ua_st, prev_st, palette, parent_meta, prev_meta,
                     mut s_rev, mut el_meta, mut ctx, mut var_buf,
                 )
@@ -2327,7 +2502,7 @@ priv fn compute_element_style(
                     cur_bucket = .Some(b)
                 }
                 apply_rule_decls(
-                    mut sr_sheets[mr.sheet_idx.to_u64()].rules[mr.rule_idx.to_u64()], true, var_pool[el_var_id],
+                    sr_sheets[mr.sheet_idx.to_u64()].rules[mr.rule_idx.to_u64()], true, var_pool[el_var_id],
                     parent_style, ua_st, prev_st, palette, parent_meta, prev_meta,
                     mut s_rev, mut el_meta, mut ctx, mut var_buf,
                 )
@@ -2344,13 +2519,13 @@ priv fn compute_element_style(
             let ri = mr.rule_idx.to_u64()
             if mr.context_rank == 0 {
                 apply_rule_decls(
-                    mut sr_sheets[si].rules[ri], false, var_pool[el_var_id],
+                    sr_sheets[si].rules[ri], false, var_pool[el_var_id],
                     parent_style, parent_style, parent_style, palette, parent_meta, empty_meta,
                     mut ua_st, mut el_meta, mut ctx, mut var_buf,
                 )
             } else {
                 apply_rule_decls(
-                    mut sheets[si].rules[ri], false, var_pool[el_var_id],
+                    sheets[si].rules[ri], false, var_pool[el_var_id],
                     parent_style, parent_style, parent_style, palette, parent_meta, empty_meta,
                     mut ua_st, mut el_meta, mut ctx, mut var_buf,
                 )
@@ -2381,7 +2556,7 @@ priv fn compute_element_style(
                     applied_fast_inline_imp = true
                 }
                 apply_rule_decls(
-                    mut sheets[mr.sheet_idx.to_u64()].rules[mr.rule_idx.to_u64()], true, var_pool[el_var_id],
+                    sheets[mr.sheet_idx.to_u64()].rules[mr.rule_idx.to_u64()], true, var_pool[el_var_id],
                     parent_style, parent_style, parent_style, palette, parent_meta, empty_meta,
                     mut ua_st, mut el_meta, mut ctx, mut var_buf,
                 )
@@ -2400,7 +2575,7 @@ priv fn compute_element_style(
         if !matched_shadow_imp.is_empty() {
             for mr in matched_shadow_imp {
                 apply_rule_decls(
-                    mut sr_sheets[mr.sheet_idx.to_u64()].rules[mr.rule_idx.to_u64()], true, var_pool[el_var_id],
+                    sr_sheets[mr.sheet_idx.to_u64()].rules[mr.rule_idx.to_u64()], true, var_pool[el_var_id],
                     parent_style, parent_style, parent_style, palette, parent_meta, empty_meta,
                     mut ua_st, mut el_meta, mut ctx, mut var_buf,
                 )
@@ -2601,29 +2776,27 @@ priv fn resolve_tree_scope(
             }
             .Element(el) => {
                 if parent_idx_opt is .Some(pidx) {
-                    let share_cls_opt: Option<Option<u64>> = if enable_sib_cache {
+                    let share_opt: Option<(Option<u64>, u64)> = if enable_sib_cache {
                         check_element_shareable(dom, id, el, own_sr, scope_index)
                     } else {
                         .None
                     }
-                    if share_cls_opt is .Some(cls_idx_opt) {
+                    if share_opt is .Some((cls_idx_opt, key_hash)) {
                         let p_equiv = node_equiv[pidx]
-                        let cls_str = match cls_idx_opt {
-                            .Some(ci) => el.attrs[ci].value
-                            .None => ""
-                        }
                         let slot = parent_cache_bucket[p_equiv]
                         let hit_ei: Option<u64> = .None
                         if slot > 0 {
                             let bi = (slot - 1).to_u64()
                             let blen = sib_buckets[bi].len()
                             for ei in 0..blen {
-                                if sib_buckets[bi][ei].tag == el.tag
-                                    && sib_buckets[bi][ei].class_val == cls_str
-                                    && sib_buckets[bi][ei].ns == el.r#namespace
-                                {
-                                    hit_ei = .Some(ei)
-                                    break
+                                if sib_buckets[bi][ei].key_hash == key_hash {
+                                    let cidx = sib_buckets[bi][ei].node_idx
+                                    if dom.nodes[cidx].kind is .Element(cel) {
+                                        if sibling_elements_style_equivalent(cel, el, scope_index) {
+                                            hit_ei = .Some(ei)
+                                            break
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2656,22 +2829,20 @@ priv fn resolve_tree_scope(
                             )
                             let has_kids = dom.nodes[nidx].first_child.is_some()
                             let entry = SiblingCacheEntry {
-                                tag: el.tag.clone()
-                                class_val: cls_str.clone()
-                                ns: el.r#namespace.clone()
+                                key_hash
                                 node_idx: nidx
                                 self_bloom: if has_kids { el_self_bloom } else { 0u64 }
                                 has_bloom: has_kids
                             }
                             if slot == 0 {
-                                if sib_buckets.len() < 512 {
-                                    sib_buckets.push([move entry])
+                                if sib_buckets.len() < 2048 {
+                                    sib_buckets.push([entry])
                                     parent_cache_bucket[p_equiv] = sib_buckets.len().to_u32()
                                 }
                             } else {
                                 let bi = (slot - 1).to_u64()
-                                if sib_buckets[bi].len() < 16 {
-                                    sib_buckets[bi].push(move entry)
+                                if sib_buckets[bi].len() < 32 {
+                                    sib_buckets[bi].push(entry)
                                 }
                             }
                             move st_miss
@@ -2888,6 +3059,917 @@ pub fn resolve_styles_with_context(
     resolve_styles_with_context_inner(dom, external_sheets, palette, media, true)
 }
 
+priv fn inherited_style_changed(a: ComputedStyle, b: ComputedStyle) -> bool {
+    a.color != b.color
+        || a.font_size != b.font_size
+        || a.line_height != b.line_height
+        || a.font_weight != b.font_weight
+        || a.italic != b.italic
+        || a.underline != b.underline
+        || a.line_through != b.line_through
+        || a.monospace != b.monospace
+        || a.ahem != b.ahem
+        || a.preserve_ws != b.preserve_ws
+        || a.nowrap != b.nowrap
+        || a.text_align != b.text_align
+        || a.text_transform != b.text_transform
+        || a.visibility_hidden != b.visibility_hidden
+        || a.visibility_collapse != b.visibility_collapse
+        || a.cursor_pointer != b.cursor_pointer
+        || a.break_word != b.break_word
+        || a.break_all != b.break_all
+        || a.direction != b.direction
+        || a.writing_mode != b.writing_mode
+        || a.zoom != b.zoom
+        || a.border_collapse != b.border_collapse
+        || a.caption_side_bottom != b.caption_side_bottom
+        || a.border_spacing_h != b.border_spacing_h
+        || a.border_spacing_v != b.border_spacing_v
+}
+
+priv fn compute_element_bloom_full(el: html.ElementData) -> u64 {
+    let sb = bloom_bits_str('t', el.tag, true)
+    for ai in 0..el.attrs.len() {
+        let an = el.attrs[ai].name
+        if an == "id" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "id")) {
+            sb = sb | bloom_bits_str('#', el.attrs[ai].value, false)
+        } else if an == "class" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "class")) {
+            let cb: [u8] = el.attrs[ai].value
+            let cn = cb.len()
+            let k: u64 = 0
+            while k < cn {
+                while k < cn && is_ws(cb[k]) { k += 1 }
+                if k >= cn { break }
+                let start = k
+                while k < cn && !is_ws(cb[k]) { k += 1 }
+                sb = sb | bloom_bits_bytes('.', cb, start, k, false)
+            }
+        }
+    }
+    sb
+}
+
+priv fn find_root_font_metrics(dom: html.Arena, styles: Vec<ComputedStyle>) -> (f32, f32) {
+    let ccur = dom.nodes[html.ROOT_NODE.index()].first_child
+    while ccur is .Some(cid) {
+        if dom.nodes[cid.index()].kind is .Element(el) {
+            if el.tag == "html" && cid.index() < styles.len() {
+                let fs = styles[cid.index()].font_size
+                return (fs, fs * styles[cid.index()].line_height)
+            }
+        }
+        ccur = dom.nodes[cid.index()].next_sibling
+    }
+    (16.0, 19.2)
+}
+
+priv fn compute_single_node_sib_indices(dom: html.Arena, id: html.NodeId) -> (i64, i64) {
+    let from_start: i64 = 1
+    let p = dom.nodes[id.index()].prev_sibling
+    while p is .Some(pid) {
+        if dom.nodes[pid.index()].kind is .Element(_) {
+            from_start += 1
+        }
+        p = dom.nodes[pid.index()].prev_sibling
+    }
+    let from_end: i64 = 1
+    let n = dom.nodes[id.index()].next_sibling
+    while n is .Some(nid) {
+        if dom.nodes[nid.index()].kind is .Element(_) {
+            from_end += 1
+        }
+        n = dom.nodes[nid.index()].next_sibling
+    }
+    (from_start, from_end)
+}
+
+priv fn restyle_dirty_nodes_core(
+    mut tree: Tree,
+    dom: html.Arena,
+    dirty_nodes: Vec<html.NodeId>,
+    mut sheets: Vec<Stylesheet>,
+    index: RuleIndex,
+    palette: Palette,
+    media: MediaContext,
+    always_restyle_subtrees: bool,
+) {
+    if dirty_nodes.is_empty() || dom.nodes.is_empty() { return }
+    let n = dom.len()
+    let needs_full = tree.styles.len() != n
+    if !needs_full {
+        for dn in dirty_nodes {
+            if dn == html.ROOT_NODE {
+                needs_full = true
+                break
+            }
+        }
+    }
+    if needs_full {
+        let layer_table = build_layer_rank_table(sheets)
+        let styles: Vec<ComputedStyle> = Vec.with_capacity(n)
+        let node_var_id: Vec<u64> = Vec.with_capacity(n)
+        let node_meta: Vec<NodeColorMeta> = Vec.with_capacity(n)
+        let node_equiv: Vec<u64> = Vec.with_capacity(n)
+        let parent_cache_bucket: Vec<u32> = Vec.with_capacity(n)
+        let default_st = ComputedStyle.root_default(palette)
+        let default_meta = NodeColorMeta {}
+        for i in 0..n {
+            styles.push(default_st.clone())
+            node_var_id.push(0)
+            node_meta.push(default_meta.clone())
+            node_equiv.push(i)
+            parent_cache_bucket.push(0)
+        }
+        let var_pool: Vec<Map<str, VarVal>> = [Map.new()]
+        let var_pool_has_revert: Vec<bool> = [false]
+        let root_font: f32 = 16.0
+        let root_lh: f32 = 19.2
+        resolve_tree_scope(
+            dom, html.ROOT_NODE, .None, mut sheets, layer_table, palette, media, 0, true,
+            mut root_font, mut root_lh, mut styles, mut var_pool, mut var_pool_has_revert,
+            mut node_var_id, mut node_meta, mut node_equiv, mut parent_cache_bucket,
+        )
+        tree.styles = move styles
+        return
+    }
+
+    let root_metrics = find_root_font_metrics(dom, tree.styles)
+    let root_font = root_metrics.0
+    let root_lh = root_metrics.1
+    let root_default_st = ComputedStyle.root_default(palette)
+    let empty_meta = NodeColorMeta {}
+    let scope_ctx = MatchCtx {}
+
+    let matched: Vec<MatchedRule> = []
+    let matched_outer_imp: Vec<MatchedRule> = []
+    let matched_shadow_imp: Vec<MatchedRule> = []
+    let matched_before: Vec<MatchedRule> = []
+    let matched_after: Vec<MatchedRule> = []
+    let matched_first_line: Vec<MatchedRule> = []
+    let seen_spans: Vec<(u64, u64)> = []
+    let var_buf = std.bytes.Bytes.with_capacity(64)
+
+    let restyled: Set<u64> = Set.new()
+    let dirty_set: Set<u64> = Set.new()
+    for dn in dirty_nodes {
+        if dn.index() < n {
+            dirty_set.insert(dn.index())
+        }
+    }
+
+    for dn in dirty_nodes {
+        let d_idx = dn.index()
+        if d_idx >= n || restyled.contains(d_idx) { continue }
+
+        // Build ancestor chain from top down (`root -> ... -> parent`) to reconstruct bloom/vars/containers.
+        let anc_chain: Vec<html.NodeId> = []
+        let acur = dom.nodes[d_idx].parent
+        let guard: u32 = 0
+        while acur is .Some(aid) && guard < 128 {
+            guard += 1
+            anc_chain.push(aid)
+            acur = dom.nodes[aid.index()].parent
+        }
+        anc_chain.reverse()
+
+        let anc_bloom: u64 = 0
+        let var_pool: Vec<Map<str, VarVal>> = [Map.new()]
+        let var_pool_has_revert: Vec<bool> = [false]
+        let anc_var_id: u64 = 0
+        let anc_meta = NodeColorMeta {}
+        let containers: Vec<ContainerAncestor> = []
+
+        let need_anc_replay = index.has_custom_props || index.has_container_queries
+        for ai in 0..anc_chain.len() {
+            let aid = anc_chain[ai]
+            let aidx = aid.index()
+            if dom.nodes[aidx].kind is .Element(ael) {
+                if need_anc_replay {
+                    let parent_st = if ai > 0 { tree.styles[anc_chain[ai - 1].index()] } else { root_default_st }
+                    let a_sr_sheets: Vec<Stylesheet> = []
+                    let a_sr_lt = LayerRankTable { rule_ranks: [], unlayered_rank: 0 }
+                    let a_has_sr = false
+                    let a_next_bloom = anc_bloom
+                    let a_self_bloom: u64 = 0
+                    let a_el_meta = NodeColorMeta {}
+                    let a_el_var_id: u64 = anc_var_id
+                    let a_item = ScopeStackItem {
+                        id: aid
+                        ancestor_bloom: anc_bloom
+                        from_start: 0
+                        from_end: 0
+                        container_depth: containers.len().to_u32()
+                    }
+                    let a_st = compute_element_style(
+                        dom, aid, ael, a_item, parent_st, anc_meta, anc_var_id, dom.nodes[aidx].shadow_root,
+                        mut sheets, index, index.unlayered_rank, scope_ctx, containers,
+                        palette, media, empty_meta,
+                        mut root_font, mut root_lh, mut a_sr_sheets, mut a_sr_lt, mut a_has_sr,
+                        mut a_el_var_id, mut a_el_meta, mut a_next_bloom, mut a_self_bloom,
+                        mut var_pool, mut var_pool_has_revert, mut seen_spans,
+                        mut matched, mut matched_outer_imp, mut matched_shadow_imp,
+                        mut matched_before, mut matched_after, mut matched_first_line, mut var_buf,
+                    )
+                    if a_el_meta.container_type > 0 {
+                        let parent_cw = if containers.is_empty() { media.viewport_width } else { containers[containers.len() - 1].width }
+                        let cw = match a_st.width {
+                            .Some(w) => w
+                            .None => match a_st.width_percent {
+                                .Some(pct) => parent_cw * pct / 100.0
+                                .None => a_st.max_width ?? parent_cw
+                            }
+                        }
+                        let cnames: Vec<str> = if a_el_meta.container_name.is_empty() {
+                            []
+                        } else {
+                            split_ws_top_level(a_el_meta.container_name)
+                        }
+                        containers.push(ContainerAncestor {
+                            names: move cnames
+                            width: cw
+                            height: a_st.height
+                            is_size: a_el_meta.container_type == 2
+                            font_size: a_st.font_size
+                        })
+                    }
+                    anc_var_id = a_el_var_id
+                    anc_meta = move a_el_meta
+                    anc_bloom = a_next_bloom
+                } else if index.has_ancestor_bloom_rules {
+                    anc_bloom = anc_bloom | compute_element_bloom_full(ael)
+                }
+            }
+        }
+
+        // Now traverse the dirty node (and descendants when needed) using a local stack.
+        let sib_idx = if index.has_ancestor_pseudo_or_sibling {
+            compute_single_node_sib_indices(dom, dn)
+        } else {
+            (0i64, 0i64)
+        }
+        let work_items: Vec<ScopeStackItem> = [ScopeStackItem {
+            id: dn
+            ancestor_bloom: anc_bloom
+            from_start: sib_idx.0
+            from_end: sib_idx.1
+            container_depth: containers.len().to_u32()
+        }]
+        let work_var_ids: Vec<u64> = [anc_var_id]
+        let work_metas: Vec<NodeColorMeta> = [anc_meta.clone()]
+        let work_force_kids: Vec<bool> = [always_restyle_subtrees]
+
+        while !work_items.is_empty() {
+            let last = work_items.len() - 1
+            let item = work_items[last]
+            let p_var_id = work_var_ids[last]
+            let p_meta = work_metas[last].clone()
+            let force_kids = work_force_kids[last]
+            work_items.truncate(last)
+            work_var_ids.truncate(last)
+            work_metas.truncate(last)
+            work_force_kids.truncate(last)
+
+            if containers.len() > item.container_depth.to_u64() {
+                containers.truncate(item.container_depth.to_u64())
+            }
+            let cid = item.id
+            let cidx = cid.index()
+            restyled.insert(cidx)
+
+            let parent_st = match dom.nodes[cidx].parent {
+                .Some(pid) => tree.styles[pid.index()]
+                .None => root_default_st
+            }
+            let next_bloom = item.ancestor_bloom
+            let el_var_id = p_var_id
+            let el_meta = NodeColorMeta {}
+            let propagate_kids = force_kids
+
+            match dom.nodes[cidx].kind {
+                .Document => {
+                    tree.styles[cidx] = ComputedStyle.root_default(palette)
+                }
+                .Text(_) | .Comment(_) => {
+                    el_meta.color_scheme = p_meta.color_scheme
+                    tree.styles[cidx] = ComputedStyle.inherit_from(parent_st)
+                }
+                .Element(el) => {
+                    let sr_sheets: Vec<Stylesheet> = []
+                    let sr_lt = LayerRankTable { rule_ranks: [], unlayered_rank: 0 }
+                    let has_sr = false
+                    let self_bloom: u64 = 0
+                    let computed = compute_element_style(
+                        dom, cid, el, item, parent_st, p_meta, p_var_id, dom.nodes[cidx].shadow_root,
+                        mut sheets, index, index.unlayered_rank, scope_ctx, containers,
+                        palette, media, empty_meta,
+                        mut root_font, mut root_lh, mut sr_sheets, mut sr_lt, mut has_sr,
+                        mut el_var_id, mut el_meta, mut next_bloom, mut self_bloom,
+                        mut var_pool, mut var_pool_has_revert, mut seen_spans,
+                        mut matched, mut matched_outer_imp, mut matched_shadow_imp,
+                        mut matched_before, mut matched_after, mut matched_first_line, mut var_buf,
+                    )
+                    if !propagate_kids {
+                        if inherited_style_changed(tree.styles[cidx], computed)
+                            || el_var_id != p_var_id
+                            || el_meta.color_scheme != p_meta.color_scheme
+                            || el_meta.container_type > 0
+                        {
+                            propagate_kids = true
+                        }
+                    }
+                    if el_meta.container_type > 0 {
+                        let parent_cw = if containers.is_empty() { media.viewport_width } else { containers[containers.len() - 1].width }
+                        let cw = match computed.width {
+                            .Some(w) => w
+                            .None => match computed.width_percent {
+                                .Some(pct) => parent_cw * pct / 100.0
+                                .None => computed.max_width ?? parent_cw
+                            }
+                        }
+                        let cnames: Vec<str> = if el_meta.container_name.is_empty() {
+                            []
+                        } else {
+                            split_ws_top_level(el_meta.container_name)
+                        }
+                        containers.push(ContainerAncestor {
+                            names: move cnames
+                            width: cw
+                            height: computed.height
+                            is_size: el_meta.container_type == 2
+                            font_size: computed.font_size
+                        })
+                    }
+                    tree.styles[cidx] = move computed
+                }
+            }
+
+            if propagate_kids && dom.nodes[cidx].last_child.is_some() {
+                let child_cdepth = containers.len().to_u32()
+                let before_len = work_items.len()
+                push_children_with_sib_indices(
+                    dom, cidx, next_bloom, child_cdepth, index.has_ancestor_pseudo_or_sibling, mut work_items,
+                )
+                let pushed = work_items.len() - before_len
+                for _ in 0..pushed {
+                    work_var_ids.push(el_var_id)
+                    work_metas.push(el_meta.clone())
+                    work_force_kids.push(force_kids)
+                }
+            }
+        }
+    }
+}
+
+/// Incrementally restyle ONLY the specified `dirty_nodes` (and their subtrees) using a pre-parsed
+/// `sheets` + `RuleIndex` (typically built via `RuleIndex.build(sheets)`).
+pub fn restyle_dirty_nodes_with_index(
+    mut tree: Tree,
+    dom: html.Arena,
+    dirty_nodes: Vec<html.NodeId>,
+    mut sheets: Vec<Stylesheet>,
+    index: RuleIndex,
+    palette: Palette,
+    media: MediaContext,
+) {
+    restyle_dirty_nodes_core(mut tree, dom, dirty_nodes, mut sheets, index, palette, media, true)
+}
+
+/// Incrementally restyle ONLY the nodes invalidated by a Stylo `InvalidationSet` rooted at
+/// `mutated_node`, propagating into descendants only when inherited styles/vars change.
+pub fn restyle_for_invalidation_with_index(
+    mut tree: Tree,
+    dom: html.Arena,
+    mutated_node: html.NodeId,
+    inv: InvalidationSet,
+    mut sheets: Vec<Stylesheet>,
+    index: RuleIndex,
+    palette: Palette,
+    media: MediaContext,
+) {
+    let dirty = index.collect_invalidated_nodes(dom, mutated_node, inv)
+    if dirty.is_empty() { return }
+    restyle_dirty_nodes_core(mut tree, dom, dirty, mut sheets, index, palette, media, false)
+}
+
+/// Incrementally restyle ONLY the specified `dirty_nodes` (and their affected subtrees) in `tree`.
+pub fn restyle_dirty_nodes(
+    mut tree: Tree,
+    dom: html.Arena,
+    dirty_nodes: Vec<html.NodeId>,
+    external_sheets: Vec<str>,
+    palette: Palette,
+    media: MediaContext,
+) {
+    if dirty_nodes.is_empty() || dom.nodes.is_empty() { return }
+    let sheets: Vec<Stylesheet> = []
+    for raw in external_sheets {
+        sheets.push(parse_stylesheet_with_context(raw, media))
+    }
+    let inline_sheets = collect_subtree_stylesheets(dom, html.ROOT_NODE)
+    for raw in inline_sheets {
+        sheets.push(parse_stylesheet_with_context(raw, media))
+    }
+    let layer_table = build_layer_rank_table(sheets)
+    let index = build_rule_index_ex(sheets, layer_table, false)
+    restyle_dirty_nodes_core(mut tree, dom, dirty_nodes, mut sheets, index, palette, media, true)
+}
+
+priv struct FrontierNode {
+    item: ScopeStackItem
+    parent_idx: u64
+    parent_var_id: u64
+    containers: Vec<ContainerAncestor>
+}
+
+priv struct ChunkStyleOut {
+    nidx: u64
+    style: ComputedStyle
+}
+
+@derive(Copy)
+priv struct ChunkSibEntry {
+    key_hash: u64
+    node_idx: u64
+    out_idx: u64
+    var_id: u64
+    self_bloom: u64 = 0
+    has_bloom: bool = false
+}
+
+priv fn push_container_if_needed(
+    dom: html.Arena,
+    nidx: u64,
+    computed: ComputedStyle,
+    el_meta: NodeColorMeta,
+    base_styles: Vec<ComputedStyle>,
+    media: MediaContext,
+    mut containers: Vec<ContainerAncestor>,
+) {
+    if el_meta.container_type == 0 { return }
+    let parent_cw = if containers.is_empty() {
+        let found_w = media.viewport_width
+        let pw_cur = dom.nodes[nidx].parent
+        let pw_g: u32 = 0
+        while pw_cur is .Some(pn) && pw_g < 32 {
+            pw_g += 1
+            let pidx = pn.index()
+            if pidx < base_styles.len() {
+                if base_styles[pidx].width is .Some(pw_v) {
+                    found_w = pw_v
+                    break
+                }
+                if base_styles[pidx].max_width is .Some(pmx) && pmx < found_w {
+                    found_w = pmx
+                }
+            }
+            pw_cur = dom.nodes[pidx].parent
+        }
+        found_w
+    } else {
+        containers[containers.len() - 1].width
+    }
+    let parent_ch = if containers.is_empty() {
+        let found_h = media.viewport_height
+        let ph_cur = dom.nodes[nidx].parent
+        let ph_g: u32 = 0
+        while ph_cur is .Some(pn) && ph_g < 32 {
+            ph_g += 1
+            let pidx = pn.index()
+            if pidx < base_styles.len() {
+                if base_styles[pidx].height is .Some(ph_v) {
+                    found_h = ph_v
+                    break
+                }
+            }
+            ph_cur = dom.nodes[pidx].parent
+        }
+        found_h
+    } else {
+        containers[containers.len() - 1].height ?? media.viewport_height
+    }
+    let cw = match computed.width {
+        .Some(w) => w
+        .None => match computed.width_percent {
+            .Some(pct) => parent_cw * pct / 100.0
+            .None => computed.max_width ?? parent_cw
+        }
+    }
+    let is_vert_c = computed.writing_mode == .VerticalRl || computed.writing_mode == .VerticalLr
+    let ch_opt: Option<f32> = if el_meta.container_type == 2 || is_vert_c {
+        match computed.height {
+            .Some(h) => .Some(h)
+            .None => match computed.height_percent {
+                .Some(pct) => .Some(parent_ch * pct / 100.0)
+                .None => .Some(computed.max_height ?? parent_ch)
+            }
+        }
+    } else {
+        .None
+    }
+    let cnames: Vec<str> = if el_meta.container_name.is_empty() {
+        []
+    } else {
+        split_ws_top_level(el_meta.container_name)
+    }
+    containers.push(ContainerAncestor {
+        names: move cnames
+        width: cw
+        height: ch_opt
+        is_size: el_meta.container_type == 2
+        font_size: computed.font_size
+    })
+}
+
+priv fn resolve_frontier_chunk_ro(
+    dom: html.Arena,
+    sheets: Vec<Stylesheet>,
+    scope_index: RuleIndex,
+    outer_unlayered_rank: u32,
+    frontier: Vec<FrontierNode>,
+    lo: u64,
+    hi: u64,
+    base_styles: Vec<ComputedStyle>,
+    base_meta: Vec<NodeColorMeta>,
+    base_var_pool: Vec<Map<str, VarVal>>,
+    base_var_revert: Vec<bool>,
+    root_font_in: f32,
+    root_lh_in: f32,
+    palette: Palette,
+    media: MediaContext,
+) -> Vec<ChunkStyleOut> {
+    let chunk_out: Vec<ChunkStyleOut> = Vec.with_capacity((hi - lo) * 4 + 8)
+    let local_out_idx: Map<u64, u64> = Map.new()
+    let local_meta_map: Map<u64, NodeColorMeta> = Map.new()
+    let local_var_id_map: Map<u64, u64> = Map.new()
+    let local_equiv: Map<u64, u64> = Map.new()
+    let local_cache_bucket: Map<u64, u32> = Map.new()
+    let sib_buckets: Vec<Vec<ChunkSibEntry>> = []
+
+    let var_pool: Vec<Map<str, VarVal>> = base_var_pool.clone()
+    let var_pool_has_revert: Vec<bool> = base_var_revert.clone()
+    let empty_meta = NodeColorMeta {}
+    let scope_ctx = MatchCtx {}
+    let root_font = root_font_in
+    let root_lh = root_lh_in
+
+    let matched: Vec<MatchedRule> = []
+    let matched_outer_imp: Vec<MatchedRule> = []
+    let matched_shadow_imp: Vec<MatchedRule> = []
+    let matched_before: Vec<MatchedRule> = []
+    let matched_after: Vec<MatchedRule> = []
+    let matched_first_line: Vec<MatchedRule> = []
+    let seen_spans: Vec<(u64, u64)> = []
+    let var_buf = std.bytes.Bytes.with_capacity(64)
+
+    let stack: Vec<ScopeStackItem> = Vec.with_capacity(64)
+    let containers: Vec<ContainerAncestor> = []
+
+    for fi in lo..hi {
+        let fn_node = frontier[fi]
+        containers.clear()
+        for ca in fn_node.containers {
+            containers.push(ca.clone())
+        }
+        stack.clear()
+        stack.push(fn_node.item)
+
+        while !stack.is_empty() {
+            let last = stack.len() - 1
+            let item = stack[last]
+            stack.truncate(last)
+            if containers.len() > item.container_depth.to_u64() {
+                containers.truncate(item.container_depth.to_u64())
+            }
+            let id = item.id
+            let nidx = id.index()
+            let next_bloom = item.ancestor_bloom
+            let el_self_bloom: u64 = 0
+
+            let pidx = match dom.nodes[nidx].parent {
+                .Some(p) => p.index()
+                .None => fn_node.parent_idx
+            }
+            let p_var_id = local_var_id_map.get_cloned(pidx) ?? fn_node.parent_var_id
+            let el_var_id: u64 = p_var_id
+            let el_meta = NodeColorMeta {}
+
+            let parent_st = match local_out_idx.get_cloned(pidx) {
+                .Some(oi) => chunk_out[oi].style
+                .None => base_styles[pidx]
+            }
+            let parent_meta = match local_meta_map.get_cloned(pidx) {
+                .Some(pm) => move pm
+                .None => base_meta[pidx].clone()
+            }
+
+            let computed = match dom.nodes[nidx].kind {
+                .Document => ComputedStyle.root_default(palette)
+                .Text(_) | .Comment(_) => {
+                    el_meta.color_scheme = parent_meta.color_scheme
+                    ComputedStyle.inherit_from(parent_st)
+                }
+                .Element(el) => {
+                    let share_opt: Option<(Option<u64>, u64)> = check_element_shareable(
+                        dom, id, el, dom.nodes[nidx].shadow_root, scope_index,
+                    )
+                    if share_opt is .Some((cls_idx_opt, key_hash)) {
+                        let p_equiv = local_equiv.get_cloned(pidx) ?? pidx
+                        let slot = local_cache_bucket.get_cloned(p_equiv) ?? 0u32
+                        let hit_ei: Option<u64> = .None
+                        if slot > 0 {
+                            let bi = (slot - 1).to_u64()
+                            let blen = sib_buckets[bi].len()
+                            for ei in 0..blen {
+                                if sib_buckets[bi][ei].key_hash == key_hash {
+                                    let cidx = sib_buckets[bi][ei].node_idx
+                                    if dom.nodes[cidx].kind is .Element(cel) {
+                                        if sibling_elements_style_equivalent(cel, el, scope_index) {
+                                            hit_ei = .Some(ei)
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if hit_ei is .Some(ei) {
+                            let bi = (slot - 1).to_u64()
+                            let cached = sib_buckets[bi][ei]
+                            el_var_id = cached.var_id
+                            el_meta = local_meta_map.get_cloned(cached.node_idx) ?? empty_meta.clone()
+                            if !scope_index.has_ancestor_pseudo_or_sibling {
+                                local_equiv.insert(nidx, cached.node_idx)
+                            }
+                            if scope_index.has_ancestor_bloom_rules && dom.nodes[nidx].first_child.is_some() {
+                                if !sib_buckets[bi][ei].has_bloom {
+                                    sib_buckets[bi][ei].self_bloom = compute_element_bloom(el, cls_idx_opt)
+                                    sib_buckets[bi][ei].has_bloom = true
+                                }
+                                next_bloom = item.ancestor_bloom | sib_buckets[bi][ei].self_bloom
+                            }
+                            chunk_out[cached.out_idx].style.clone()
+                        } else {
+                            let st_miss = compute_element_style_ro(
+                                dom, id, el, item, parent_st, parent_meta, p_var_id,
+                                sheets, scope_index, outer_unlayered_rank, scope_ctx, containers,
+                                palette, media, empty_meta,
+                                mut root_font, mut root_lh,
+                                mut el_var_id, mut el_meta, mut next_bloom, mut el_self_bloom,
+                                mut var_pool, mut var_pool_has_revert, mut seen_spans,
+                                mut matched, mut matched_outer_imp, mut matched_shadow_imp,
+                                mut matched_before, mut matched_after, mut matched_first_line, mut var_buf,
+                            )
+                            let has_kids = dom.nodes[nidx].first_child.is_some()
+                            let out_idx = chunk_out.len()
+                            let entry = ChunkSibEntry {
+                                key_hash
+                                node_idx: nidx
+                                out_idx
+                                var_id: el_var_id
+                                self_bloom: if has_kids { el_self_bloom } else { 0u64 }
+                                has_bloom: has_kids
+                            }
+                            if slot == 0 {
+                                if sib_buckets.len() < 512 {
+                                    sib_buckets.push([entry])
+                                    local_cache_bucket.insert(p_equiv, sib_buckets.len().to_u32())
+                                }
+                            } else {
+                                let bi = (slot - 1).to_u64()
+                                if sib_buckets[bi].len() < 32 {
+                                    sib_buckets[bi].push(entry)
+                                }
+                            }
+                            move st_miss
+                        }
+                    } else {
+                        compute_element_style_ro(
+                            dom, id, el, item, parent_st, parent_meta, p_var_id,
+                            sheets, scope_index, outer_unlayered_rank, scope_ctx, containers,
+                            palette, media, empty_meta,
+                            mut root_font, mut root_lh,
+                            mut el_var_id, mut el_meta, mut next_bloom, mut el_self_bloom,
+                            mut var_pool, mut var_pool_has_revert, mut seen_spans,
+                            mut matched, mut matched_outer_imp, mut matched_shadow_imp,
+                            mut matched_before, mut matched_after, mut matched_first_line, mut var_buf,
+                        )
+                    }
+                }
+            }
+
+            if el_meta.container_type > 0 {
+                push_container_if_needed(dom, nidx, computed, el_meta, base_styles, media, mut containers)
+            }
+            let child_cdepth = containers.len().to_u32()
+            let cur_out_idx = chunk_out.len()
+            chunk_out.push(ChunkStyleOut { nidx, style: move computed })
+            let has_kids = dom.nodes[nidx].last_child.is_some()
+            if has_kids {
+                local_out_idx.insert(nidx, cur_out_idx)
+                if el_var_id != p_var_id {
+                    local_var_id_map.insert(nidx, el_var_id)
+                }
+                if el_meta.color_scheme != .Auto || el_meta.container_type > 0 {
+                    local_meta_map.insert(nidx, move el_meta)
+                }
+                push_children_with_sib_indices(
+                    dom, nidx, next_bloom, child_cdepth, scope_index.has_ancestor_pseudo_or_sibling, mut stack,
+                )
+            } else if el_meta.color_scheme != .Auto || el_meta.container_type > 0 {
+                local_meta_map.insert(nidx, move el_meta)
+            }
+        }
+    }
+    chunk_out
+}
+
+priv fn resolve_styles_parallel_inner(
+    dom: html.Arena,
+    external_sheets: Vec<str>,
+    palette: Palette,
+    media: MediaContext,
+    width_override: u64,
+) -> Tree needs { std.tasks.Tasks } {
+    let width = if width_override > 0 { width_override } else { std.tasks.Tasks.width() }
+    if dom.nodes.len() < 256 || width <= 1 {
+        return resolve_styles_with_context(dom, external_sheets, palette, media)
+    }
+
+    let (inline_sheets, has_shadow) = collect_subtree_stylesheets_and_shadow(dom, html.ROOT_NODE)
+    if has_shadow {
+        return resolve_styles_with_context(dom, external_sheets, palette, media)
+    }
+
+    let sheets: Vec<Stylesheet> = if external_sheets.len() >= 2 {
+        std.tasks.par_map(external_sheets, { raw => parse_stylesheet_with_context(raw, media) })
+    } else {
+        let s: Vec<Stylesheet> = []
+        for raw in external_sheets {
+            s.push(parse_stylesheet_with_context(raw, media))
+        }
+        move s
+    }
+    for raw in inline_sheets {
+        sheets.push(parse_stylesheet_with_context(raw, media))
+    }
+
+    let layer_table = build_layer_rank_table(sheets)
+    let scope_index = build_rule_index_ex(sheets, layer_table, false)
+    precompile_sheets_fast_decls(mut sheets)
+
+    let n = dom.len()
+    let styles: Vec<ComputedStyle> = Vec.with_capacity(n)
+    let node_var_id: Vec<u64> = Vec.with_capacity(n)
+    let node_meta: Vec<NodeColorMeta> = Vec.with_capacity(n)
+    let default_st = ComputedStyle.root_default(palette)
+    let default_meta = NodeColorMeta {}
+    for _ in 0..n {
+        styles.push(default_st.clone())
+        node_var_id.push(0)
+        node_meta.push(default_meta.clone())
+    }
+    let var_pool: Vec<Map<str, VarVal>> = [Map.new()]
+    let var_pool_has_revert: Vec<bool> = [false]
+    let root_font: f32 = 16.0
+    let root_lh: f32 = 19.2
+    let empty_meta = NodeColorMeta {}
+    let scope_ctx = MatchCtx {}
+
+    let matched: Vec<MatchedRule> = []
+    let matched_outer_imp: Vec<MatchedRule> = []
+    let matched_shadow_imp: Vec<MatchedRule> = []
+    let matched_before: Vec<MatchedRule> = []
+    let matched_after: Vec<MatchedRule> = []
+    let matched_first_line: Vec<MatchedRule> = []
+    let seen_spans: Vec<(u64, u64)> = []
+    let var_buf = std.bytes.Bytes.with_capacity(64)
+
+    // Serial BFS top levels until we reach a parallel frontier of >= 8 independent subtrees.
+    let cur_level: Vec<FrontierNode> = [FrontierNode {
+        item: ScopeStackItem {
+            id: html.ROOT_NODE
+            ancestor_bloom: 0
+            from_start: 0
+            from_end: 0
+            container_depth: 0
+        }
+        parent_idx: 0
+        parent_var_id: 0
+        containers: []
+    }]
+    let resolved_count: u64 = 0
+    let min_frontier = std.num.max(8u64, width)
+
+    while !cur_level.is_empty() && cur_level.len() < min_frontier {
+        let next_level: Vec<FrontierNode> = []
+        for fn_node in cur_level {
+            let id = fn_node.item.id
+            let nidx = id.index()
+            resolved_count += 1
+            let next_bloom = fn_node.item.ancestor_bloom
+            let el_self_bloom: u64 = 0
+            let el_var_id = fn_node.parent_var_id
+            let el_meta = NodeColorMeta {}
+            let containers = fn_node.containers.clone()
+
+            let computed = match dom.nodes[nidx].kind {
+                .Document => ComputedStyle.root_default(palette)
+                .Text(_) | .Comment(_) => {
+                    el_meta.color_scheme = node_meta[fn_node.parent_idx].color_scheme
+                    ComputedStyle.inherit_from(styles[fn_node.parent_idx])
+                }
+                .Element(el) => {
+                    let parent_st = match dom.nodes[nidx].parent {
+                        .Some(p) => styles[p.index()]
+                        .None => default_st
+                    }
+                    let parent_meta = match dom.nodes[nidx].parent {
+                        .Some(p) => node_meta[p.index()]
+                        .None => empty_meta
+                    }
+                    compute_element_style_ro(
+                        dom, id, el, fn_node.item, parent_st, parent_meta, fn_node.parent_var_id,
+                        sheets, scope_index, layer_table.unlayered_rank, scope_ctx, containers,
+                        palette, media, empty_meta,
+                        mut root_font, mut root_lh,
+                        mut el_var_id, mut el_meta, mut next_bloom, mut el_self_bloom,
+                        mut var_pool, mut var_pool_has_revert, mut seen_spans,
+                        mut matched, mut matched_outer_imp, mut matched_shadow_imp,
+                        mut matched_before, mut matched_after, mut matched_first_line, mut var_buf,
+                    )
+                }
+            }
+            if el_meta.container_type > 0 {
+                push_container_if_needed(dom, nidx, computed, el_meta, styles, media, mut containers)
+            }
+            styles[nidx] = move computed
+            node_var_id[nidx] = el_var_id
+            node_meta[nidx] = move el_meta
+
+            if dom.nodes[nidx].last_child.is_some() {
+                let child_items: Vec<ScopeStackItem> = []
+                push_children_with_sib_indices(
+                    dom, nidx, next_bloom, containers.len().to_u32(),
+                    scope_index.has_ancestor_pseudo_or_sibling, mut child_items,
+                )
+                // Reverse to preserve natural document order on the frontier.
+                child_items.reverse()
+                for ci in child_items {
+                    next_level.push(FrontierNode {
+                        item: ci
+                        parent_idx: nidx
+                        parent_var_id: el_var_id
+                        containers: containers.clone()
+                    })
+                }
+            }
+        }
+        cur_level = move next_level
+    }
+
+    if !cur_level.is_empty() {
+        let total = cur_level.len()
+        let num_chunks = std.num.min(total, width * 2)
+        let chunk_ranges: Vec<(u64, u64)> = Vec.with_capacity(num_chunks)
+        let base_sz = total / num_chunks
+        let rem = total % num_chunks
+        let pos: u64 = 0
+        for ci in 0..num_chunks {
+            let len = base_sz + (if ci < rem { 1u64 } else { 0u64 })
+            chunk_ranges.push((pos, pos + len))
+            pos += len
+        }
+
+        let results = std.tasks.par_map(chunk_ranges, { range =>
+            resolve_frontier_chunk_ro(
+                dom, sheets, scope_index, layer_table.unlayered_rank,
+                cur_level, range.0, range.1,
+                styles, node_meta, var_pool, var_pool_has_revert,
+                root_font, root_lh, palette, media,
+            )
+        })
+        for chunk in move results {
+            for entry in move chunk {
+                styles[entry.nidx] = move entry.style
+            }
+        }
+    }
+
+    Tree { styles }
+}
+
+/// Safe parallel style resolution using Blood's `std.tasks.Tasks` work-stealing pool.
+/// Automatically falls back to serial `resolve_styles_with_context` when `dom.nodes.len() < 256`,
+/// `std.tasks.Tasks.width() <= 1`, or shadow trees are present. Produces 100% bit-exact styles
+/// identical to `resolve_styles_with_context` while keeping `pkg/css` capability-free (`caps: []`).
+pub fn resolve_styles_parallel(
+    dom: html.Arena,
+    external_sheets: Vec<str>,
+    palette: Palette,
+    media: MediaContext,
+) -> Tree needs { std.tasks.Tasks } {
+    resolve_styles_parallel_inner(dom, external_sheets, palette, media, 0)
+}
+
 priv fn apply_ua_defaults(el: html.ElementData, mut st: ComputedStyle, palette: Palette) {
     let tag = el.tag
     match tag {
@@ -3056,9 +4138,10 @@ priv fn apply_ua_defaults(el: html.ElementData, mut st: ComputedStyle, palette: 
         let has_hidden = false
         for ai in 0..el.attrs.len() {
             let an = el.attrs[ai].name
-            if dir_idx.is_none() && (an == "dir" || html.eq_ignore_ascii_case(an, "dir")) {
+            let alen = an.len()
+            if alen == 3 && dir_idx.is_none() && (an == "dir" || html.eq_ignore_ascii_case(an, "dir")) {
                 dir_idx = .Some(ai)
-            } else if !has_hidden && (an == "hidden" || html.eq_ignore_ascii_case(an, "hidden")) {
+            } else if alen == 6 && !has_hidden && (an == "hidden" || html.eq_ignore_ascii_case(an, "hidden")) {
                 has_hidden = true
             }
         }
