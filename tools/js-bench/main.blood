@@ -1,0 +1,718 @@
+namespace js_bench
+
+@derive(std.Json)
+pub struct BenchResult {
+    pub ok: bool
+    pub name: str
+    pub result: str
+    pub parse_ms: f64
+    pub exec_ms: f64
+    pub median_ms: f64
+    pub min_ms: f64
+    pub max_ms: f64
+    pub instructions: u64
+    pub ic_hits: u64
+    pub ic_misses: u64
+    pub gc_reclaimed: u64
+    pub iters: u64
+    pub warmup: u64
+    pub console_logs: Vec<str>
+    pub error: str
+}
+
+@derive(std.Json)
+priv struct SuiteReport {
+    ok: bool
+    total_ms: f64
+    total_instructions: u64
+    benchmarks: Vec<BenchResult>
+}
+
+pub fn write_stdout(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("js_bench: stdout write error")
+    }
+}
+
+priv fn usage_text() -> str {
+    "js_bench CLI (pure Blood):\n  js_bench <file.js> [--iters N] [--warmup W] [--max-instructions N] [--name LABEL]\n  js_bench --inline <code> [--iters N] [--warmup W]\n  js_bench --dom <file.html> [--iters N] [--warmup W]\n  js_bench --suite [--iters N] [--warmup W]\n  js_bench --compare [--engines LIST] [--rounds N] [--iters N] [--warmup W]\n                     [--filter SUBSTR] [--no-dom] [--no-optional]\n                     [--out PATH] [--diff BASE.json] [--diff-engine NAME]\n                     [--bin-release PATH] [--bin-pgo PATH]\n  js_bench --diff-only <base.json> <cur.json> [--diff-engine NAME]\n  js_bench --list"
+}
+
+priv fn sort_f64s(mut xs: Vec<f64>) {
+    let n = xs.len()
+    let i: u64 = 1
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = key
+        i += 1
+    }
+}
+
+pub fn median_of(xs: Vec<f64>) -> f64 {
+    if xs.is_empty() {
+        return 0.0
+    }
+    let copy = xs.clone()
+    sort_f64s(mut copy)
+    let n = copy.len()
+    let mid = n / 2
+    if n % 2 == 1 {
+        copy[mid]
+    } else {
+        (copy[mid - 1] + copy[mid]) * 0.5
+    }
+}
+
+pub fn min_of(xs: Vec<f64>) -> f64 {
+    if xs.is_empty() {
+        return 0.0
+    }
+    let m = xs[0]
+    let i: u64 = 1
+    while i < xs.len() {
+        if xs[i] < m {
+            m = xs[i]
+        }
+        i += 1
+    }
+    m
+}
+
+pub fn max_of(xs: Vec<f64>) -> f64 {
+    if xs.is_empty() {
+        return 0.0
+    }
+    let m = xs[0]
+    let i: u64 = 1
+    while i < xs.len() {
+        if xs[i] > m {
+            m = xs[i]
+        }
+        i += 1
+    }
+    m
+}
+
+pub fn ns_to_ms(ns: u64) -> f64 {
+    ns.to_f64() / 1_000_000.0
+}
+
+priv fn measure_js_parse_ms(source: str) -> f64 {
+    // Wrap source in an uninvoked function declaration so the VM lexes, parses,
+    // and compiles the full AST + bytecode chunk without executing the body.
+    let probe = "function __js_bench_parse_probe__() {\n$source\n}"
+    let vm = js.Vm.new()
+    let t0 = std.perf.now_ns()
+    let res = try vm.eval_standalone(probe)
+    let t1 = std.perf.now_ns()
+    if res.is_ok() {
+        ns_to_ms(t1 - t0)
+    } else {
+        0.0
+    }
+}
+
+priv fn pick_result_str(val: js.Value, heap: js.Heap, logs: Vec<str>) -> str {
+    if val is .Undefined && !logs.is_empty() {
+        logs[logs.len() - 1].clone()
+    } else {
+        val.to_display(heap)
+    }
+}
+
+pub fn error_result(name: str, msg: str, iters: u64, warmup: u64) -> BenchResult {
+    BenchResult {
+        ok: false
+        name: name.clone()
+        result: ""
+        parse_ms: 0.0
+        exec_ms: 0.0
+        median_ms: 0.0
+        min_ms: 0.0
+        max_ms: 0.0
+        instructions: 0
+        ic_hits: 0
+        ic_misses: 0
+        gc_reclaimed: 0
+        iters
+        warmup
+        console_logs: []
+        error: msg.clone()
+    }
+}
+
+pub fn bench_js_source(
+    name: str,
+    source: str,
+    iters: u64,
+    warmup: u64,
+    max_insns: u64,
+) -> BenchResult {
+    let parse_samples: Vec<f64> = []
+    let parse_runs: u64 = if iters >= 3 { 3 } else { 1 }
+    let pi: u64 = 0
+    while pi < parse_runs {
+        parse_samples.push(measure_js_parse_ms(source))
+        pi += 1
+    }
+    let parse_ms = median_of(parse_samples)
+
+    let total_runs = warmup + iters
+    let samples: Vec<f64> = []
+    let last_result = ""
+    let last_insns: u64 = 0
+    let last_ic_hits: u64 = 0
+    let last_ic_misses: u64 = 0
+    let last_gc: u64 = 0
+    let last_logs: Vec<str> = []
+
+    let i: u64 = 0
+    while i < total_runs {
+        let vm = js.Vm.new()
+        vm.max_instructions = max_insns
+        vm.set_user_agent("Vixen/0.9 (Blood)")
+        let t0 = std.perf.now_ns()
+        let eval_res = try vm.eval_standalone(source)
+        let t1 = std.perf.now_ns()
+        let val = match move eval_res {
+            .Ok(v) => v
+            .Err(e) => return error_result(name, e.message(), iters, warmup)
+        }
+        if i >= warmup {
+            samples.push(ns_to_ms(t1 - t0))
+        }
+        if i + 1 == total_runs {
+            last_result = pick_result_str(val, vm.heap, vm.console_logs)
+            last_insns = vm.instructions
+            last_ic_hits = vm.ic_hits
+            last_ic_misses = vm.ic_misses
+            last_logs = vm.console_logs.clone()
+            let gc = vm.collect_garbage()
+            last_gc = gc.reclaimed_objects
+        }
+        i += 1
+    }
+
+    let med = median_of(samples)
+    let clamped_parse = if parse_ms > med { med } else { parse_ms }
+    let exec_ms = if med > clamped_parse { med - clamped_parse } else { 0.0 }
+
+    BenchResult {
+        ok: true
+        name: name.clone()
+        result: last_result
+        parse_ms: clamped_parse
+        exec_ms
+        median_ms: med
+        min_ms: min_of(samples)
+        max_ms: max_of(samples)
+        instructions: last_insns
+        ic_hits: last_ic_hits
+        ic_misses: last_ic_misses
+        gc_reclaimed: last_gc
+        iters
+        warmup
+        console_logs: last_logs
+        error: ""
+    }
+}
+
+priv fn extract_inline_scripts(dom: html.Arena) -> Vec<str> {
+    let out: Vec<str> = []
+    let script_ids = dom.get_elements_by_tag_name(html.ROOT_NODE, "script")
+    for sid in script_ids {
+        if dom.get_element_attr(sid, "src").is_some() {
+            continue
+        }
+        let body = dom.text_content(sid)
+        if !body.trim().is_empty() {
+            out.push(body)
+        }
+    }
+    out
+}
+
+pub fn bench_dom_source(
+    name: str,
+    markup: str,
+    iters: u64,
+    warmup: u64,
+    max_insns: u64,
+) -> BenchResult {
+    let total_runs = warmup + iters
+    let parse_samples: Vec<f64> = []
+    let total_samples: Vec<f64> = []
+    let last_result = ""
+    let last_insns: u64 = 0
+    let last_ic_hits: u64 = 0
+    let last_ic_misses: u64 = 0
+    let last_gc: u64 = 0
+    let last_logs: Vec<str> = []
+
+    let i: u64 = 0
+    while i < total_runs {
+        let vm = js.Vm.new()
+        vm.max_instructions = max_insns
+        vm.set_user_agent("Vixen/0.9 (Blood)")
+        let t0 = std.perf.now_ns()
+        let dom = html.parse_html(markup)
+        let t_parse = std.perf.now_ns()
+        let scripts = extract_inline_scripts(dom)
+        let last_val: js.Value = .Undefined
+        for src in scripts {
+            let eval_res = try vm.eval(src, mut dom)
+            match move eval_res {
+                .Ok(v) => last_val = v
+                .Err(e) => return error_result(name, e.message(), iters, warmup)
+            }
+        }
+        let t1 = std.perf.now_ns()
+        if i >= warmup {
+            parse_samples.push(ns_to_ms(t_parse - t0))
+            total_samples.push(ns_to_ms(t1 - t0))
+        }
+        if i + 1 == total_runs {
+            last_result = pick_result_str(last_val, vm.heap, vm.console_logs)
+            last_insns = vm.instructions
+            last_ic_hits = vm.ic_hits
+            last_ic_misses = vm.ic_misses
+            last_logs = vm.console_logs.clone()
+            let gc = vm.collect_garbage()
+            last_gc = gc.reclaimed_objects
+        }
+        i += 1
+    }
+
+    let med = median_of(total_samples)
+    let pmed = median_of(parse_samples)
+    let clamped_parse = if pmed > med { med } else { pmed }
+    let exec_ms = if med > clamped_parse { med - clamped_parse } else { 0.0 }
+
+    BenchResult {
+        ok: true
+        name: name.clone()
+        result: last_result
+        parse_ms: clamped_parse
+        exec_ms
+        median_ms: med
+        min_ms: min_of(total_samples)
+        max_ms: max_of(total_samples)
+        instructions: last_insns
+        ic_hits: last_ic_hits
+        ic_misses: last_ic_misses
+        gc_reclaimed: last_gc
+        iters
+        warmup
+        console_logs: last_logs
+        error: ""
+    }
+}
+
+priv fn run_builtin_suite(iters: u64, warmup: u64, max_insns: u64) -> SuiteReport {
+    let entries = builtin_corpus()
+    let results: Vec<BenchResult> = []
+    let all_ok = true
+    let total_insns: u64 = 0
+    let t0 = std.perf.now_ns()
+    for entry in entries {
+        let res = if entry.is_dom {
+            bench_dom_source(entry.name, entry.source, iters, warmup, max_insns)
+        } else {
+            bench_js_source(entry.name, entry.source, iters, warmup, max_insns)
+        }
+        if !res.ok {
+            all_ok = false
+        }
+        total_insns += res.instructions
+        results.push(move res)
+    }
+    let t1 = std.perf.now_ns()
+    SuiteReport {
+        ok: all_ok
+        total_ms: ns_to_ms(t1 - t0)
+        total_instructions: total_insns
+        benchmarks: move results
+    }
+}
+
+pub fn read_file_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .Err("js_bench: cannot read `$path`")
+        std.Malformed { .. } => .Err("js_bench: invalid UTF-8 in `$path`")
+    }
+}
+
+priv fn parse_u64_arg(flag: str, raw: str) -> Result<u64, str> {
+    try { .Ok(std.num.parse_u64(raw)?) } catch {
+        std.Malformed { .. } => .Err("js_bench: invalid integer for $flag: `$raw`")
+        std.Overflow { .. } => .Err("js_bench: integer overflow for $flag: `$raw`")
+    }
+}
+
+priv fn split_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.is_empty() {
+            write_stdout("${usage_text()}\n")
+            return 0u8
+        }
+
+        let mode = ""
+        let target = ""
+        let diff_base_only = ""
+        let diff_cur_only = ""
+        let label = ""
+        let iters_set = false
+        let iters: u64 = 1
+        let warmup_set = false
+        let warmup: u64 = 0
+        let rounds: u64 = 4
+        let max_insns: u64 = 500_000_000
+        let req_engines: Vec<str> = []
+        let filters: Vec<str> = []
+        let no_dom = false
+        let include_optional = true
+        let out_path = "/tmp/s17_js_bench_baseline.json"
+        let diff_path = ""
+        let diff_engine = ""
+        let bin_release = ""
+        let bin_pgo = ""
+
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "-h" || arg == "--help" {
+                write_stdout("${usage_text()}\n")
+                return 0u8
+            } else if arg == "--list" {
+                for b in builtin_corpus() {
+                    let kind = if b.is_dom { "DOM" } else { "JS " }
+                    write_stdout("${b.name}\t[$kind]\t(${b.category})\t${b.description}\n")
+                }
+                return 0u8
+            } else if arg == "--suite" {
+                mode = "suite"
+                i += 1
+            } else if arg == "--compare" {
+                mode = "compare"
+                i += 1
+            } else if arg == "--diff-only" {
+                if i + 2 >= args.len() {
+                    std.sys.Stdio.eprintln("js_bench: --diff-only requires <base.json> <cur.json>")
+                    return 2u8
+                }
+                mode = "diff-only"
+                diff_base_only = args[i + 1].clone()
+                diff_cur_only = args[i + 2].clone()
+                i += 3
+            } else if arg == "--inline" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("js_bench: --inline requires a code argument")
+                    return 2u8
+                }
+                mode = "inline"
+                target = args[i + 1].clone()
+                i += 2
+            } else if arg == "--dom" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("js_bench: --dom requires an HTML file path")
+                    return 2u8
+                }
+                mode = "dom"
+                target = args[i + 1].clone()
+                i += 2
+            } else if arg == "--file" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("js_bench: --file requires a JS file path")
+                    return 2u8
+                }
+                mode = "file"
+                target = args[i + 1].clone()
+                i += 2
+            } else if arg == "--name" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("js_bench: --name requires a label")
+                    return 2u8
+                }
+                label = args[i + 1].clone()
+                i += 2
+            } else if arg == "--engines" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("js_bench: --engines requires a comma-separated list")
+                    return 2u8
+                }
+                req_engines = split_csv(args[i + 1])
+                i += 2
+            } else if arg == "--filter" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("js_bench: --filter requires a substring")
+                    return 2u8
+                }
+                filters = split_csv(args[i + 1])
+                i += 2
+            } else if arg == "--no-dom" {
+                no_dom = true
+                i += 1
+            } else if arg == "--no-optional" {
+                include_optional = false
+                i += 1
+            } else if arg == "--out" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("js_bench: --out requires a file path")
+                    return 2u8
+                }
+                out_path = args[i + 1].clone()
+                i += 2
+            } else if arg == "--diff" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("js_bench: --diff requires a baseline JSON path")
+                    return 2u8
+                }
+                diff_path = args[i + 1].clone()
+                i += 2
+            } else if arg == "--diff-engine" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("js_bench: --diff-engine requires an engine name")
+                    return 2u8
+                }
+                diff_engine = args[i + 1].clone()
+                i += 2
+            } else if arg == "--bin-release" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("js_bench: --bin-release requires a binary path")
+                    return 2u8
+                }
+                bin_release = args[i + 1].clone()
+                i += 2
+            } else if arg == "--bin-pgo" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("js_bench: --bin-pgo requires a binary path")
+                    return 2u8
+                }
+                bin_pgo = args[i + 1].clone()
+                i += 2
+            } else if arg == "--rounds" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("js_bench: --rounds requires a positive integer")
+                    return 2u8
+                }
+                match parse_u64_arg("--rounds", args[i + 1]) {
+                    .Ok(n) => {
+                        if n == 0 {
+                            std.sys.Stdio.eprintln("js_bench: --rounds must be >= 1")
+                            return 2u8
+                        }
+                        rounds = n
+                    }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln(e)
+                        return 2u8
+                    }
+                }
+                i += 2
+            } else if arg == "--iters" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("js_bench: --iters requires a positive integer")
+                    return 2u8
+                }
+                match parse_u64_arg("--iters", args[i + 1]) {
+                    .Ok(n) => {
+                        if n == 0 {
+                            std.sys.Stdio.eprintln("js_bench: --iters must be >= 1")
+                            return 2u8
+                        }
+                        iters = n
+                        iters_set = true
+                    }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln(e)
+                        return 2u8
+                    }
+                }
+                i += 2
+            } else if arg == "--warmup" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("js_bench: --warmup requires a non-negative integer")
+                    return 2u8
+                }
+                match parse_u64_arg("--warmup", args[i + 1]) {
+                    .Ok(n) => {
+                        warmup = n
+                        warmup_set = true
+                    }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln(e)
+                        return 2u8
+                    }
+                }
+                i += 2
+            } else if arg == "--max-instructions" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("js_bench: --max-instructions requires an integer")
+                    return 2u8
+                }
+                match parse_u64_arg("--max-instructions", args[i + 1]) {
+                    .Ok(n) => max_insns = n
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln(e)
+                        return 2u8
+                    }
+                }
+                i += 2
+            } else if arg.starts_with("-") {
+                std.sys.Stdio.eprintln("js_bench: unknown option `$arg`")
+                return 2u8
+            } else {
+                if mode.is_empty() {
+                    mode = "file"
+                    target = arg.clone()
+                } else {
+                    std.sys.Stdio.eprintln("js_bench: unexpected positional argument `$arg`")
+                    return 2u8
+                }
+                i += 1
+            }
+        }
+
+        if mode == "diff-only" {
+            return run_diff_only_cli(diff_base_only, diff_cur_only, diff_engine)
+        }
+
+        if mode == "compare" {
+            let cmp_iters = if iters_set { iters } else { 3 }
+            let cmp_warmup = if warmup_set { warmup } else { 1 }
+            let cfg = CompareConfig {
+                requested_engines: move req_engines
+                include_optional
+                filters: move filters
+                no_dom
+                rounds
+                iters: cmp_iters
+                warmup: cmp_warmup
+                out_path
+                diff_path
+                diff_engine
+                bin_release
+                bin_pgo
+            }
+            return run_compare_cli(cfg)
+        }
+
+        if !warmup_set && iters > 1 {
+            warmup = 1
+        }
+
+        if mode == "suite" {
+            let rep = run_builtin_suite(iters, warmup, max_insns)
+            let ok = rep.ok
+            write_stdout("${std.json.encode(rep)}\n")
+            return if ok { 0u8 } else { 1u8 }
+        }
+
+        if mode == "inline" {
+            let nm = if label.is_empty() { "<inline>" } else { label }
+            let res = bench_js_source(nm, target, iters, warmup, max_insns)
+            let ok = res.ok
+            write_stdout("${std.json.encode(res)}\n")
+            return if ok { 0u8 } else { 1u8 }
+        }
+
+        if mode == "file" {
+            let src = match read_file_text(target) {
+                .Ok(s) => s
+                .Err(e) => {
+                    let res = error_result(target, e, iters, warmup)
+                    write_stdout("${std.json.encode(res)}\n")
+                    return 1u8
+                }
+            }
+            let nm = if label.is_empty() { target } else { label }
+            let res = bench_js_source(nm, src, iters, warmup, max_insns)
+            let ok = res.ok
+            write_stdout("${std.json.encode(res)}\n")
+            return if ok { 0u8 } else { 1u8 }
+        }
+
+        if mode == "dom" {
+            let markup = match read_file_text(target) {
+                .Ok(s) => s
+                .Err(e) => {
+                    let res = error_result(target, e, iters, warmup)
+                    write_stdout("${std.json.encode(res)}\n")
+                    return 1u8
+                }
+            }
+            let nm = if label.is_empty() { target } else { label }
+            let res = bench_dom_source(nm, markup, iters, warmup, max_insns)
+            let ok = res.ok
+            write_stdout("${std.json.encode(res)}\n")
+            return if ok { 0u8 } else { 1u8 }
+        }
+
+        write_stdout("${usage_text()}\n")
+        2u8
+    }
+}
+
+test "median_of, min/max, geomean_of, and fixed formatting compute exact stats" {
+    let xs: Vec<f64> = [9.0, 2.0, 5.0, 1.0, 7.0]
+    assert median_of(xs) == 5.0
+    assert min_of(xs) == 1.0
+    assert max_of(xs) == 9.0
+    let even: Vec<f64> = [10.0, 2.0, 6.0, 4.0]
+    assert median_of(even) == 5.0
+    let gm = geomean_of([4.0, 9.0]) ?? 0.0
+    assert gm > 5.999 && gm < 6.001
+    assert fmt_fixed(12.346, 2) == "12.35"
+    assert fmt_fixed(0.05, 2) == "0.05"
+    assert fmt_signed_fixed(-3.45, 1) == "-3.5"
+    assert fmt_signed_fixed(3.45, 1) == "+3.5"
+}
+
+test "bench_js_source runs JS with metrics and JSON roundtrip" {
+    let res = bench_js_source("smoke-add", "let s = 0; for (let i = 1; i <= 100; i++) s += i; s;", 2, 1, 10_000_000)
+    assert res.ok
+    assert res.result == "5050"
+    assert res.instructions > 0
+    assert res.median_ms >= 0.0
+    let encoded = std.json.encode(res)
+    assert encoded.contains("\"result\":\"5050\"")
+    let decoded = (try std.json.decode<BenchResult>(encoded)).ok()
+    assert decoded.is_some()
+}
+
+test "bench_dom_source executes inline DOM script and reports result" {
+    let doc = "<!doctype html><html><body><div id='a'></div><script>const d = document.getElementById('a'); d.setAttribute('data-k', 'ok'); d.getAttribute('data-k');</script></body></html>"
+    let res = bench_dom_source("smoke-dom", doc, 1, 0, 10_000_000)
+    assert res.ok
+    assert res.result == "ok"
+    assert res.instructions > 0
+}
+
+test "builtin_corpus provides all 13 canonical JS + DOM workloads" {
+    let corpus = builtin_corpus()
+    assert corpus.len() == 13
+    let dom_count: u64 = 0
+    for c in corpus {
+        if c.is_dom {
+            dom_count += 1
+        }
+    }
+    assert dom_count == 1
+}
