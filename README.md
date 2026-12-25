@@ -40,18 +40,18 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for package dependencies, capability bo
 
 ---
 
-## Conformance (`v0.11.0`, Blood `0.0.22`)
+## Conformance (`v0.12.0`, Blood `0.0.22`)
 
 <p align="center">
-  <img src="docs/diagrams/conformance-overview.svg" alt="blood-web v0.11.0 Official Spec Conformance Scoreboard" />
+  <img src="docs/diagrams/conformance-overview.svg" alt="blood-web v0.12.0 Official Spec Conformance Scoreboard" />
 </p>
 
 - **HTML5 (`html5lib-tests`, 57 `.dat`):** `1,792 / 1,792` (**100.0%**) at `125.6 MB/s`
 - **WHATWG URL (`urltestdata.json`):** `987 / 987` (**100.0%**)
 - **WPT `css/` + `dom/`:** `227/227` (**100.0%**) · `165/169` (**97.6%**, `99.96%` subtests)
-- **WPT Expanded (`1,145` files):** `1,117 / 1,145` (**97.6%**) files · `88,028 / 88,061` (**99.96%**) subtests (`0` timeouts)
-- **WPT Round 2 (`2,280` files across 27 suites):** `1,581 / 2,280` (**69.3%**) files · `53,969 / 58,206` (**92.7%**) subtests (Modern CSS `69.9%`/`81.8%`, DOM/WebComp `61.6%`/`89.0%`, Web APIs `92.3%`/`99.2%` incl. pure-Blood modern + PQC WebCrypto `99.6%`)
-- **All 3,821 official WPT files combined:** `3,090 / 3,821` (**80.9%**) files · `153,844 / 158,118` (**97.3%**) subtests
+- **WPT Expanded (`1,145` files):** `1,118 / 1,145` (**97.6%**) files · `88,029 / 88,062` (**99.96%**) subtests (`0` timeouts)
+- **WPT Round 2 (`2,280` files across 27 suites):** `1,914 / 2,280` (**83.9%**) files · `55,896 / 58,319` (**95.8%**) subtests (Modern CSS `86.4%`/`94.1%`, DOM/WebComp `77.4%`/`91.8%`, Web APIs `94.9%`/`99.3%` incl. pure-Blood modern + PQC WebCrypto `99.6%`)
+- **All 3,821 official WPT files combined:** `3,424 / 3,821` (**89.6%**) files · `155,772 / 158,232` (**98.4%**) subtests
 - **TC39 Test262:** `2,415/2,415` (**100%**) 2k · `40,812/40,839` (**99.934%**) full non-Intl/non-AnnexB ES2025
 - **Workspace Gate:** `490/490` tests passing · `0` lint findings · `0` `unsafe`
 
@@ -62,12 +62,12 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for package dependencies, capability bo
 Import any package directly via `--path`:
 
 ```sh
-blood pkg add github:adonm/blood-web@v0.11.0 --path pkg/html
-blood pkg add github:adonm/blood-web@v0.11.0 --path pkg/css
-blood pkg add github:adonm/blood-web@v0.11.0 --path pkg/layout
-blood pkg add github:adonm/blood-web@v0.11.0 --path pkg/paint
-blood pkg add github:adonm/blood-web@v0.11.0 --path pkg/js
-blood pkg add github:adonm/blood-web@v0.11.0 --path pkg/browser --caps Clock,Fs,Stdio
+blood pkg add github:adonm/blood-web@v0.12.0 --path pkg/html
+blood pkg add github:adonm/blood-web@v0.12.0 --path pkg/css
+blood pkg add github:adonm/blood-web@v0.12.0 --path pkg/layout
+blood pkg add github:adonm/blood-web@v0.12.0 --path pkg/paint
+blood pkg add github:adonm/blood-web@v0.12.0 --path pkg/js
+blood pkg add github:adonm/blood-web@v0.12.0 --path pkg/browser --caps Clock,Fs,Stdio
 ```
 
 ## Development
