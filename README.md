@@ -72,39 +72,44 @@ blood pkg add github:adonm/blood-web@v0.12.0 --path pkg/browser --caps Clock,Fs,
 
 ## Development
 
-Toolchain management uses **[Thorn](https://github.com/anomalyco/thorn)** (`project.js`, `thorn/blood.js`, `thorn.lock` pinning Blood `0.0.22`) plus Clang 16+:
+Toolchain management uses **[Thorn](https://github.com/anomalyco/thorn)** (`project.js`, `thorn/blood.js`, `thorn.lock` pinning Blood `0.0.23`) plus Clang 16+. All workspace tooling is 100% pure Blood under `tools/dev/`, `tools/wpt-runner/`, and `tools/js-bench/` (zero Bash/Python scripts):
 
 ```sh
-thorn install                           # install locked Blood 0.0.22
-thorn run -- ./scripts/dev.sh check     # incremental check via BLOOD_DAEMON=1
-thorn run -- ./scripts/dev.sh lint      # 0 lint findings across pkg/ and tools/
-thorn run -- ./scripts/dev.sh lint-changed main  # lint only packages touched since main
-thorn run -- ./scripts/dev.sh test-fast # VM lane across all 8 pure packages
-thorn run -- ./scripts/dev.sh test-io   # native lane for web-storage and browser
-thorn run -- ./scripts/dev.sh verify    # full CI gate
+thorn install                                         # install locked Blood 0.0.23
+thorn run -- blood build --release dev.main -o .tmp/blood-web-dev
+thorn run -- .tmp/blood-web-dev check                 # incremental check via BLOOD_DAEMON=1
+thorn run -- .tmp/blood-web-dev lint                  # 0 lint findings across pkg/ and tools/
+thorn run -- .tmp/blood-web-dev lint-changed main     # lint only packages touched since main
+thorn run -- .tmp/blood-web-dev test-fast             # VM lane across all 8 pure packages
+thorn run -- .tmp/blood-web-dev test-io               # native lane for web-storage and browser
+thorn run -- .tmp/blood-web-dev verify                # full CI gate
 ```
 
-### Fast WPT Inner Loop & Swarm Worktrees
+### Pure-Blood WPT Harness, JS Benchmarks & Swarm Worktrees
 
-`tools/wpt-runner/` is a first-class workspace binary (`caps: [.Env, .Fs, .Stdio]`) that links `pkg/*` directly with zero rsyncing or external fetches:
+`tools/wpt-runner/`, `tools/js-bench/`, and `tools/dev/` are first-class pure-Blood workspace binaries linking `pkg/*` directly:
 
 ```sh
-# Fast non-LTO inner-loop build (--opt 1 --lto off) vs full --release
-thorn run -- ./scripts/dev.sh wpt-build --fast
-thorn run -- ./scripts/dev.sh wpt-build --release
+# Build wpt-runner (--dev fastest inner loop, --fast --opt 1, --release, --pgo)
+thorn run -- .tmp/blood-web-dev wpt-build --dev
+thorn run -- .tmp/blood-web-dev wpt-build --release
 
-# Curated 42-file cross-track canary suite (100% pass baseline on v0.12.0)
-thorn run -- ./scripts/dev.sh wpt --fast --smoke
+# Curated 42-file cross-track canary suite (tools/dev/wpt_canary.json)
+thorn run -- .tmp/blood-web-dev wpt --dev --smoke
 
 # Re-run ONLY failing files from a previous JSON run and print exact delta
-thorn run -- ./scripts/dev.sh wpt --fast --failing-from /tmp/prev_wpt.json --suite css-nesting,fetch/request
+thorn run -- .tmp/blood-web-dev wpt --dev --failing-from /tmp/prev_wpt.json --suite css-nesting,fetch/request
 
 # Run target suites and diff against a baseline JSON (non-zero exit on regression)
-thorn run -- ./scripts/dev.sh wpt --fast --suite css-cascade --diff /tmp/baseline.json --fail-on-regression
+thorn run -- .tmp/blood-web-dev wpt --dev --suite css-cascade --diff /tmp/baseline.json --fail-on-regression
 
-# Bootstrap & clean isolated swarm worktrees (../.blood-web-wt/<name>)
-./scripts/dev.sh worktree my-track main
-./scripts/dev.sh worktree-clean my-track
+# Pure-Blood JS + DOM comparative benchmark suite (--release & --pgo vs node/bun/deno/qjs)
+thorn run -- .tmp/blood-web-dev bench-build --pgo
+thorn run -- .tmp/blood-web-dev bench --compare --out /tmp/bench.json
+
+# Bootstrap & clean isolated swarm worktrees with btrfs-reflink warm Blood K2 caches
+thorn run -- .tmp/blood-web-dev worktree my-track main
+thorn run -- .tmp/blood-web-dev worktree-clean my-track
 ```
 
 ## License

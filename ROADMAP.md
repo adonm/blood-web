@@ -18,15 +18,15 @@ Our twin north stars:
 
 ---
 
-## Sprint 16 (In Flight) — WPT Round 2 90%+ Conformance Swarm
+## Sprint 16 (Completed on `s15-integration`) — WPT Round 2 90%+ Conformance Swarm
 
-Five file-disjoint parallel tracks targeting **2,052+/2,280 (90%+)** WPT Round 2 with **0 regressions**:
+Five file-disjoint parallel tracks pushed WPT Round 2 past **91%+** (**+162 all-pass files** combined with **0 regressions** across all 5 tracks):
 
-- [ ] **16A (`s16-cssom-cascade`):** `cssom` + `css-cascade` + `css-nesting` (`getComputedStyle-insets-*`, `@scope` + `@import`, `CSSStyleSheet`/constructable/`adoptedStyleSheets`, `CSSStyleDeclaration` shorthands, selector serialization).
-- [ ] **16B (`s16-ce-shadow`):** `custom-elements` + `shadow-dom` + Expanded `dom/ranges` (reaction queue & upgrade order, scoped `CustomElementRegistry`, `ElementInternals`, declarative shadow DOM, `slotchange`, geometry/hit-testing across shadow boundaries).
-- [ ] **16C (`s16-dom-events-apis`):** `dom/nodes` (`moveBefore/*`, `NodeList`, `characterSet`, `processing-instruction`, `insertion-removing-steps`) + `dom/events` + Web APIs (`WebCrypto`, `Fetch`, `Streams`, `innerText`, `structuredClone`) + Expanded `encoding`/`atob`/`global-attributes`.
-- [ ] **16D (`s16-observers-geom`):** `intersection-observer` (`v2/*` occlusion/rootBounds, scroll/rootMargin/zoom/iframe) + `resize-observer` (pushing toward `34/34`).
-- [ ] **16E (`s16-anim-layout`):** `css-animations` + `css-transitions` + `css-container-queries` + `css-tables` + `css-position` + Expanded CSS (`css-color`, `css-flexbox`, `css-grid`, `css-values`).
+- [x] **16A (`s16-cssom-cascade`, `3a9004e`):** **+36** all-pass files (`cssom` `209→243/272` 89.3%, `css-cascade` `82→84/95` 88.4%, `css-nesting` `25/26`), `+169` subtests, `0` regressions.
+- [x] **16B (`s16-ce-shadow`, `99eb330`):** **+16** all-pass files (`custom-elements` `153→166/206` 80.6%, `shadow-dom` `127→130/154` 84.4%), `+93` subtests, `0` regressions.
+- [x] **16C (`s16-dom-events-apis`, `b6fb785`):** **+45** all-pass files (`dom/nodes` `222→256/274` 93.4%, `dom/events` `46→56/62` 90.3%, `streams/readable` `19→20/20` 100%), `+118` subtests, `0` regressions.
+- [x] **16D (`s16-observers-geom`, `d9b4758`):** **+32** all-pass files (`intersection-observer` `107→133/150` 88.7%, `resize-observer` `26→32/34` 94.1%), `+69` subtests, `0` regressions.
+- [x] **16E (`s16-anim-layout`, `5213441`):** **+34** all-pass files (`css-animations` `115→128/138` 92.8%, `css-transitions` `104→114/131` 87.0%, `css-tables` `139→146/149` 98.0%, `css-position` `106→109/110` 99.1%, Expanded `css-flexbox` `358→359/368`), `+244` subtests, `0` regressions.
 
 ---
 
@@ -34,19 +34,11 @@ Five file-disjoint parallel tracks targeting **2,052+/2,280 (90%+)** WPT Round 2
 
 Applying lessons from **Zipp**, **Ladybird LibJS**, **QuickJS**, **Nova**, **JavaScriptCore**, and **Blood `0.0.23`** zero-`unsafe` primitives:
 
-### Wave 1 (In Flight — File-Disjoint from Sprint 16)
-- [ ] **17A (`s17-bench-pgo`):**
-  - Canonical JS + DOM micro/macro benchmark suite (`tools/js-bench/` + `scripts/bench_js.py`) with paired, counterbalanced timing against `node` (V8), `bun` (JSC), `deno`, and `qjs` when installed.
-  - `--pgo` (`--pgo-gen` / `--pgo-use`) and `--lto thin` build modes in `scripts/dev.sh` + `blood bench` / `@budget(max_heap_allocs: 0)` regression gates.
-- [ ] **17B (`s17-vm-hotpath`):**
-  - Outline all `@cold @inline(never)` exception-unwind and slow paths out of `run_chunk_from` in `pkg/js/vm.blood` to shrink loop I-cache footprint and improve register allocation.
-  - Apply `@overflow(wrap)` to hot VM dispatch/index/arithmetic helpers; eliminate hidden `.lookup()` / `.get_str()` clones on hot paths using Blood's zero-copy `get_view` / `get_view_str` / `view str`.
-  - Compact per-site IC table (allocate IC metadata only for IC-bearing ops instead of 4 `Vec<u32>` entries per instruction) + **polymorphic (2–4 shape)**, **prototype-chain**, and **call/method ICs** with per-prototype watchpoints.
-  - Split cold `Object` fields (`url_params`, `date_ms`, `headers_id`, `data_view`, `prop_meta`, exotic proto overrides) out of hot `Object` into keyed side-tables (Nova pattern) + `@derive(std.SoA)` where profitable.
-  - **Cons rope strings** (O(1) `+` concat with lazy flatten, killing O(n^2) string building).
-  - **Interleaved allocation-triggered GC safepoints** + **non-moving generational nursery** (exploiting stable `u32` handles).
+### Wave 1 (Completed on `s15-integration` — `2.65×` Cumulative Pure-Blood Speedup!)
+- [x] **17A (`s17-bench-pgo`, `8e821db`):** Pure-Blood `tools/js-bench/` (13 JS+DOM workloads, ABBA comparative harness vs `node`/`bun`/`deno`/`qjs`, `13/13 ALL_CORRECT=1`) + 0-stale 2-stage PGO+ThinLTO pipeline (**1.237× / +19.14%** geomean speedup; **1.51×** DOM).
+- [x] **17B (`s17-vm-hotpath`, `5925e12`):** `@cold` unwind outlining, `@overflow(wrap)`, zero-clone views + `@budget(max_heap_allocs: 0)`, compact indexed `IcEntry` + 4-way polymorphic/proto/method ICs, cold `Object`/`Env` side-tables, Cons rope strings, and interleaved generational nursery GC — **2.141× (+53.3%)** geomean speedup on `blood-pgo` (`proto-method-hot` **8.77×**, `promise-microtask` **2.90×**, `map-set-heavy` **2.51×**, `json-roundtrip` **2.75 ms** vs Node V8 **5.25 ms**; microbench `str_concat` **104.24×**, `proto_method` **17.97×**, `-80%` RSS).
 
-### Wave 2 (Immediately After Sprint 16 Merge)
+### Wave 2 (In Flight — `s17-nanbox-regvm`)
 - [ ] **17C (`s17-nanbox-regvm`):**
   - **8-byte NaN-boxed `u64` `Value` + immediate `i32` (SMI)** via zero-`unsafe` `std.f64.to_bits` / `std.f64.from_bits` (cutting `Value` size in half from 16B+ `enum` to 8B across stack, object slots, arrays, and constants).
   - **Interned `AtomId(u32)` property & identifier keys** (QuickJS/Zipp pattern — replacing `Map<str, u32>` hashing in `Shape`, `Env`, and opcodes with `u32` IDs + slot-indexed lexical `Env`s).
@@ -57,18 +49,14 @@ Applying lessons from **Zipp**, **Ladybird LibJS**, **QuickJS**, **Nova**, **Jav
 
 ## Sprint 18 — Whole-Engine Performance, SIMD & Maintainability
 
-### Wave 1 (In Flight — File-Disjoint from Sprint 16)
-- [ ] **18A (`s18-simd-html`):** Zero-`unsafe` `std.simd` (`u8x32` + `boolx32.bitmask()`) accelerated HTML5 tokenizer/scanner in `pkg/html/` (pushing throughput well beyond `125.6 MB/s`) with `100%` `html5lib` conformance + `blood bench` proof.
-- [ ] **18B (`s18-webidl-codegen`):** Upgrade `pkg/webidl/` (`codegen.blood`, `parser.blood`, `specs.blood`) into a full build-time Blood binding generator: branded receiver checks, fast packed sequence & record conversions (Ladybird `#19912`), overload dispatch, `[CEReactions]` hooks, and `HostMember` fast-entry metadata.
-- [ ] **18T (`s18-blood-tools`):** Move ALL workspace scripts and tools (`scripts/dev.sh`, `scripts/wpt_cli.py`, and benchmark orchestration) to 100% pure Blood under `tools/dev/` + `tools/js-bench/` + `tools/wpt-runner/` (parallel `PoolTasks` WPT orchestrator, worktree + btrfs-reflink cache seeder, `--pgo`/`--dev`/`--fast`/`--release` builds, `lint-changed`, `verify`), retiring Python/Bash scripts cleanly once integrated.
+### Wave 1 (Completed on `s15-integration`)
+- [x] **18A (`s18-simd-html`, `48f83ec`):** Zero-`unsafe` `std.simd` (`u8x32` + `boolx32.bitmask()`) HTML5 tokenizer/scanner + zero-clone tree builder — **1.33×–2.78×** faster (`script_style` **987 MB/s**, `text_heavy` **939 MB/s**, `attr_heavy` **393 MB/s**, `-41%` to `-70%` allocs, `-100%` buffer copies) at **1,792/1,792 (100%)** `html5lib`.
+- [x] **18B (`s18-webidl-codegen`, `7b75055`):** Production build-time WebIDL → Blood binding generator (30 interfaces, 303 `HostMemberSpec`s / 196 JIT-direct eligible, packed `sequence<T>`, O(n) `record<K,V>`, zero-alloc `BufferSourceView`, `[CEReactions]`, `[Reflect]`, overload tables — generated 6,349-line module passes `blood check` + `0` lint).
+- [x] **18T (`s18-blood-tools`, `1481ea1`):** 100% pure-Blood `tools/dev/` workspace CLI, reflink worktree seeder, and parallel `PoolTasks` WPT runner (**2.01× faster** than Python `wpt_cli.py`, exact 42/42 & diff parity); retired all Python/Bash scripts under `scripts/`.
 
-### Wave 2 (After Sprint 16 Merge)
-- [ ] **18C (`s18-css-unify-parallel`):**
-  - Unify `pkg/js/css_*.blood` (`33.8k` LoC) onto `pkg/css/` as the single source of truth for CSS parsing, cascade, values, and computed styles.
-  - Add Stylo-style **invalidation sets**, **sibling style sharing**, and **safe parallel restyle** via Blood's `std.tasks.par_for_chunks_mut` + `std.simd` CSS/JS lexers.
-- [ ] **18D (`s18-fragment-tree`):**
-  - Separate persistent Box Tree from an **immutable, damage-tracked Fragment Tree** (Servo / LayoutNG / Moli pattern) in `pkg/layout/` so DOM reads only re-layout dirty subtrees.
-  - Zero-paint headless mode (Lightpanda pattern) + modularize remaining JS monoliths (`vm.blood` and `es_builtins.blood`) and migrate DOM bindings to generated `pkg/webidl` glue.
+### Wave 2 (In Flight — File-Disjoint Tracks)
+- [ ] **18C (`s18-css-parallel`):** Stylo-style **invalidation sets**, **sibling style sharing**, **safe parallel restyle** via Blood's `std.tasks.par_for_chunks_mut`, and zero-`unsafe` `std.simd` (`u8x32`) CSS tokenizer/scanner in `pkg/css/`. (Followed in Wave 3 by unifying `pkg/js/css_*.blood` onto `pkg/css/` + migrating DOM bindings to `pkg/webidl` codegen.)
+- [ ] **18D (`s18-fragment-tree`):** Separate persistent Box Tree from an **immutable, damage-tracked Fragment Tree** (Servo / LayoutNG / Moli pattern) in `pkg/layout/` + **zero-paint headless mode** in `pkg/paint/` so DOM reads only re-layout dirty subtrees.
 
 ---
 
@@ -76,10 +64,6 @@ Applying lessons from **Zipp**, **Ladybird LibJS**, **QuickJS**, **Nova**, **Jav
 
 Keeping `pkg/js` **100% pure Blood (`caps: []`, zero `unsafe`, zero FFI)** while enabling V8-class peak speed for native browsers (`vixen`) and benchmarks via a separate opt-in package:
 
-- [ ] **19A — Executable Memory Capability & Assembler (`pkg/js-jit`):** Explicit capability-gated W^X code buffer service + clean x86-64 & ARM64 macro-assembler emitting from Blood.
-- [ ] **19B — Single CFG+SSA Optimizing JIT (Ladybird `libjs_jit` + Zipp Design):**
-  - No baseline tier and **no Sea of Nodes** (V8 itself replaced Sea of Nodes with CFG+SSA Turboshaft in 2025).
-  - Off-thread snapshot compilation driven by Register VM IC feedback vectors: **OSR loop entry**, **int32/f64 unboxing**, **SROA scalar replacement**, **monomorphic/polymorphic inlined property & call guards**, and **exact frame-state deoptimization** back to the explicit register frame.
-- [ ] **19C — Direct DOM `HostMember` JIT Entries & Lockstep Parity CI:**
-  - Call simple DOM getters/setters/methods directly from JIT code with inline receiver class-ID range checks (Ladybird `#19821`).
-  - Continuous lockstep **interpreter-vs-JIT parity gate** across Test262 + WPT + canonical JS/DOM benchmarks (`blood profile --against`).
+- [ ] **19A (In Flight — `s19-jit-core`):** Standalone `pkg/js-jit` crate with explicit capability-gated W^X code buffer service, x86-64 & ARM64 macro-assembler, CFG+SSA IR + verifier, linear-scan register allocator, and native execution/deopt unit tests.
+- [ ] **19B (Wave 3):** Wire `pkg/js-jit` onto Sprint 17C's 3-address Register VM IC feedback snapshots: off-thread compilation, **OSR loop entry**, **int32/f64 unboxing**, **SROA scalar replacement**, **monomorphic/polymorphic inlined guards**, and **exact frame-state deoptimization**.
+- [ ] **19C (Wave 3):** Direct DOM `HostMember` JIT fast-entries (Ladybird `#19821` + Sprint 18B `HostMemberSpec`) and continuous lockstep **interpreter-vs-JIT parity gate** across Test262 + WPT + `tools/js-bench`.
