@@ -23,6 +23,7 @@ priv struct CssRawRule {
     spec_override: Option<u64> = .None
     vp_w: f64 = 900.0
     vp_h: f64 = 600.0
+    ns_uri: Option<str> = .None
 }
 
 priv fn css_register_layer_path(full_path: str, mut layer_paths: Vec<str>) {
@@ -271,6 +272,313 @@ priv fn css_parse_import_stmt_parts(stmt: str) -> Option<(str, Option<str>, Opti
     .Some((href, layer_opt, supports_opt, scope_opt, media_text))
 }
 
+priv fn s16_resolve_css_url(base_url: str, href: str) -> str {
+    let h = href.trim()
+    if h.is_empty() { return "" }
+    let hlw = std.text.ascii_lower_str(h)
+    if hlw.starts_with("data:") || hlw.starts_with("http://") || hlw.starts_with("https://")
+        || h.starts_with("//") || h.starts_with("/")
+    {
+        return h
+    }
+    let dir = ""
+    let last_slash: Option<u64> = .None
+    for i in 0..base_url.len() {
+        if base_url.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    if last_slash is .Some(ls) {
+        let v: view str = base_url[0..(ls + 1)]
+        dir = v.to_owned()
+    }
+    let combined = "$dir$h"
+    let segs: Vec<str> = []
+    for seg in combined.split("/") {
+        if seg == "." { continue }
+        if seg == ".." {
+            if !segs.is_empty() && segs[segs.len() - 1] != ".." {
+                match try segs.pop() {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            } else {
+                segs.push("..")
+            }
+        } else {
+            segs.push(seg.clone())
+        }
+    }
+    std.text.join(segs, "/")
+}
+
+priv fn s16_preload_css_imports_for_css(mut vm: Vm, css_text: str, base_url: str, depth: u32) needs { Fetch } {
+    if depth >= 8 || !css_text.contains("@") { return }
+    let lw_all = std.text.ascii_lower_str(css_text)
+    if !lw_all.contains("@import") { return }
+    let clean = css_strip_comments(css_text)
+    let n = clean.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (clean.byte(i) == ' ' || clean.byte(i) == '\t' || clean.byte(i) == '\n' || clean.byte(i) == '\r' || clean.byte(i) == ';') {
+            i += 1
+        }
+        if i >= n { break }
+        if clean.byte(i) != '@' { break }
+        let at_start = i
+        let q: u8 = 0u8
+        while i < n {
+            let cb = clean.byte(i)
+            if q != 0u8 {
+                if cb == '\\' && i + 1 < n { i += 2; continue }
+                if cb == q { q = 0u8 }
+                i += 1
+                continue
+            }
+            if cb == '"' || cb == '\'' { q = cb; i += 1; continue }
+            if cb == '{' || cb == ';' { break }
+            i += 1
+        }
+        if i >= n || clean.byte(i) != ';' { break }
+        let stmt = { let v: view str = clean[at_start..i]; v.to_owned().trim() }
+        let stmt_lw = std.text.ascii_lower_str(stmt)
+        i += 1
+        if stmt_lw.starts_with("@charset") || stmt_lw.starts_with("@layer") {
+            continue
+        }
+        if !stmt_lw.starts_with("@import") {
+            break
+        }
+        if css_parse_import_stmt_parts(stmt) is .Some((href, _, _, _, _)) {
+            if css_decode_data_css_url(href) is .Some(dcss) {
+                s16_preload_css_imports_for_css(mut vm, dcss, base_url, depth + 1)
+                continue
+            }
+            let resolved = s16_resolve_css_url(base_url, href)
+            if resolved.is_empty() { continue }
+            let cache_oid = match vm.heap.get_own_prop(vm.global_obj, "\0import_css_cache") {
+                .Some(.Object(co)) => co
+                _ => {
+                    let co = vm.heap.alloc_object_with_proto(.None)
+                    vm.heap.set_prop(vm.global_obj, "\0import_css_cache", .Object(co))
+                    co
+                }
+            }
+            let keys_aid = match vm.heap.get_own_prop(vm.global_obj, "\0import_css_keys") {
+                .Some(.Array(ka)) => ka
+                _ => {
+                    let ka = vm.heap.alloc_array()
+                    vm.heap.set_prop(vm.global_obj, "\0import_css_keys", .Array(ka))
+                    ka
+                }
+            }
+            if vm.heap.get_own_prop(cache_oid, resolved).is_some()
+                || vm.heap.get_own_prop(cache_oid, "\0err:$resolved").is_some()
+            {
+                continue
+            }
+            match (try Fetch.fetch(resolved, "GET", "")) {
+                .Ok(rep) => {
+                    vm.heap.set_prop(cache_oid, resolved, .Str(vm.heap.alloc_str(rep.body)))
+                    vm.heap.array_push(keys_aid, .Str(vm.heap.alloc_str(resolved)))
+                    vm.dom_mutation_epoch += 1
+                    s16_preload_css_imports_for_css(mut vm, rep.body, resolved, depth + 1)
+                }
+                .Err(_) => {
+                    vm.heap.set_prop(cache_oid, "\0err:$resolved", .Bool(true))
+                }
+            }
+        }
+    }
+}
+
+priv fn s16_preload_css_imports_for_root(mut vm: Vm, dom: html.Arena, root: html.NodeId) needs { Fetch } {
+    let ep_k = "\0imp_pre_epoch_${root.raw}"
+    if vm.heap.get_own_prop(vm.global_obj, ep_k) == .Some(.Number(vm.dom_mutation_epoch.to_f64())) {
+        return
+    }
+    vm.heap.set_prop(vm.global_obj, ep_k, .Number(vm.dom_mutation_epoch.to_f64()))
+    for snid in dom_collect_style_elements_from(dom, root) {
+        if dom.get_element_attr(snid, "data-js-adopted").is_some() { continue }
+        if s13_is_stylesheet_link(dom, snid) {
+            let base_url = (dom.get_element_attr(snid, "href") ?? "").trim()
+            if s13_link_css_text(vm, dom, snid) is .Some(lcss) {
+                s16_preload_css_imports_for_css(mut vm, lcss, base_url, 0)
+            }
+        } else {
+            let css_txt = dom.text_content(snid)
+            s16_preload_css_imports_for_css(mut vm, css_txt, "", 0)
+        }
+    }
+}
+
+priv fn s16_parse_namespace_stmt(stmt: str) -> Option<(Option<str>, str)> {
+    // Returns Some((prefix_opt, uri))
+    let rest = if stmt.len() > 10 { { let v: view str = stmt[10..stmt.len()]; v.to_owned().trim() } } else { "" }
+    if rest.is_empty() { return .None }
+    let pfx: Option<str> = .None
+    let u_part = rest.clone()
+    let r_lw = std.text.ascii_lower_str(rest)
+    if !rest.starts_with("\"") && !rest.starts_with("'") && !r_lw.starts_with("url(") {
+        let sp: Option<u64> = .None
+        for i in 0..rest.len() {
+            let b = rest.byte(i)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' { sp = .Some(i); break }
+        }
+        let .Some(si) = sp else { return .None }
+        pfx = .Some({ let v: view str = rest[0..si]; v.to_owned().trim() })
+        u_part = { let v: view str = rest[si..rest.len()]; v.to_owned().trim() }
+    }
+    let u_lw = std.text.ascii_lower_str(u_part)
+    let uri = if u_part.len() >= 2 && ((u_part.starts_with("\"") && u_part.ends_with("\"")) || (u_part.starts_with("'") && u_part.ends_with("'"))) {
+        let v: view str = u_part[1..(u_part.len() - 1)]; v.to_owned()
+    } else if u_lw.starts_with("url(") && u_part.ends_with(")") && u_part.len() >= 5 {
+        let inner = { let v: view str = u_part[4..(u_part.len() - 1)]; v.to_owned().trim() }
+        if inner.len() >= 2 && ((inner.starts_with("\"") && inner.ends_with("\"")) || (inner.starts_with("'") && inner.ends_with("'"))) {
+            let v: view str = inner[1..(inner.len() - 1)]; v.to_owned()
+        } else {
+            inner
+        }
+    } else {
+        return .None
+    }
+    .Some((pfx, uri))
+}
+
+priv fn s16_extract_stylesheet_namespaces(css_text: str) -> (Option<str>, Map<str, str>) {
+    let def_ns: Option<str> = .None
+    let prefixes: Map<str, str> = Map.new()
+    if !std.text.ascii_lower_str(css_text).contains("@namespace") {
+        return (def_ns, prefixes)
+    }
+    let clean = css_strip_comments(css_text)
+    let n = clean.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (clean.byte(i) == ' ' || clean.byte(i) == '\t' || clean.byte(i) == '\n' || clean.byte(i) == '\r' || clean.byte(i) == ';') {
+            i += 1
+        }
+        if i >= n || clean.byte(i) != '@' { break }
+        let at_start = i
+        let q: u8 = 0u8
+        while i < n {
+            let cb = clean.byte(i)
+            if q != 0u8 {
+                if cb == '\\' && i + 1 < n { i += 2; continue }
+                if cb == q { q = 0u8 }
+                i += 1
+                continue
+            }
+            if cb == '"' || cb == '\'' { q = cb; i += 1; continue }
+            if cb == '{' || cb == ';' { break }
+            i += 1
+        }
+        if i >= n || clean.byte(i) != ';' { break }
+        let stmt = { let v: view str = clean[at_start..i]; v.to_owned().trim() }
+        let slw = std.text.ascii_lower_str(stmt)
+        i += 1
+        if slw.starts_with("@charset") || slw.starts_with("@import") || slw.starts_with("@layer") {
+            continue
+        }
+        if slw.starts_with("@namespace") {
+            if s16_parse_namespace_stmt(stmt) is .Some((pfx_opt, uri)) {
+                match pfx_opt {
+                    .Some(p) => prefixes.insert(p, uri)
+                    .None => def_ns = .Some(uri)
+                }
+            }
+            continue
+        }
+        break
+    }
+    (def_ns, prefixes)
+}
+
+priv fn s16_resolve_selector_namespace(
+    sel: str,
+    def_ns: Option<str>,
+    prefixes: Map<str, str>,
+) -> Option<(str, Option<str>)> {
+    let t = sel.trim()
+    if t.is_empty() { return .None }
+    // Look for top-level namespace pipe `|` on the subject (last compound selector) or single compound selector
+    let pipe_pos: Option<u64> = .None
+    let bd: i32 = 0
+    let pd: i32 = 0
+    let in_q: u8 = 0u8
+    let i: u64 = 0
+    let n = t.len()
+    let comp_start: u64 = 0
+    while i < n {
+        let b = t.byte(i)
+        if in_q != 0u8 {
+            if b == '\\' && i + 1 < n { i += 2; continue }
+            if b == in_q { in_q = 0u8 }
+            i += 1
+            continue
+        }
+        if b == '\\' && i + 1 < n { i += 2; continue }
+        if b == '"' || b == '\'' { in_q = b; i += 1; continue }
+        if b == '[' { bd += 1; i += 1; continue }
+        if b == ']' && bd > 0 { bd -= 1; i += 1; continue }
+        if b == '(' { pd += 1; i += 1; continue }
+        if b == ')' && pd > 0 { pd -= 1; i += 1; continue }
+        if bd == 0 && pd == 0 {
+            if b == ' ' || b == '\t' || b == '>' || b == '+' || b == '~' {
+                comp_start = i + 1
+                pipe_pos = .None
+            } else if b == '|' && !(i + 1 < n && t.byte(i + 1) == '|') && !(i + 1 < n && t.byte(i + 1) == '=') {
+                pipe_pos = .Some(i)
+            }
+        }
+        i += 1
+    }
+    if pipe_pos is .Some(pp) {
+        let pfx = { let v: view str = t[comp_start..pp]; v.to_owned().trim() }
+        let before = { let v: view str = t[0..comp_start]; v.to_owned() }
+        let after = { let v: view str = t[(pp + 1)..n]; v.to_owned() }
+        let stripped = "$before$after"
+        if pfx == "*" {
+            return .Some((stripped, .None))
+        }
+        if pfx.is_empty() {
+            return .Some((stripped, .Some("")))
+        }
+        if prefixes.lookup(pfx) is .Some(uri) {
+            return .Some((stripped, .Some(uri)))
+        }
+        // Undeclared namespace prefix -> selector never matches
+        return .None
+    }
+    // No explicit namespace prefix -> default namespace applies if declared!
+    .Some((t, def_ns.clone()))
+}
+
+priv fn s16_apply_stylesheet_namespaces(css_text: str, move rules: Vec<CssRawRule>) -> Vec<CssRawRule> {
+    let (def_ns, prefixes) = s16_extract_stylesheet_namespaces(css_text)
+    let has_ns_rules = def_ns.is_some() || prefixes.len() > 0
+    if !has_ns_rules {
+        let any_pipe = for r in rules {
+            if r.selector.contains("|") { break true }
+        } else { false }
+        if !any_pipe {
+            return rules
+        }
+    }
+    let out: Vec<CssRawRule> = Vec.with_capacity(rules.len())
+    for r in rules {
+        if !has_ns_rules && !r.selector.contains("|") {
+            out.push(r.clone())
+            continue
+        }
+        if s16_resolve_selector_namespace(r.selector, def_ns, prefixes) is .Some((new_sel, ns_opt)) {
+            let nr = r.clone()
+            nr.selector = new_sel
+            nr.ns_uri = ns_opt
+            out.push(nr)
+        }
+    }
+    out
+}
+
 priv fn parse_raw_css_rules_nested(
     css_text: str,
     parent_sel: str,
@@ -340,8 +648,14 @@ priv fn parse_raw_css_rules_nested(
                             if scope_opt is .Some(sc_raw) {
                                 if sc_raw.is_empty() {
                                     imp_scopes.push(CssScopeFrame { start_sel: .None, end_sel: .None, implicit_root: owner_parent })
-                                } else if css_parse_scope_prelude("($sc_raw)") is .Some((st_o, en_o)) {
-                                    imp_scopes.push(CssScopeFrame { start_sel: st_o, end_sel: en_o, implicit_root: if st_o.is_none() { owner_parent } else { .None } })
+                                } else {
+                                    let parsed_sc: Option<(Option<str>, Option<str>)> = match css_parse_scope_prelude(sc_raw) {
+                                        .Some(p) => .Some(p)
+                                        .None => css_parse_scope_prelude("($sc_raw)")
+                                    }
+                                    if parsed_sc is .Some((st_o, en_o)) {
+                                        imp_scopes.push(CssScopeFrame { start_sel: st_o, end_sel: en_o, implicit_root: if st_o.is_none() { owner_parent } else { .None } })
+                                    }
                                 }
                             }
                             if layer_opt is .Some(ln) {
@@ -362,7 +676,7 @@ priv fn parse_raw_css_rules_nested(
                             }
                         }
                     }
-                } else if !stmt_lw.starts_with("@charset") {
+                } else if !stmt_lw.starts_with("@charset") && !stmt_lw.starts_with("@namespace") {
                     in_import_preamble = false
                 }
                 i += 1
@@ -774,6 +1088,48 @@ priv fn collect_document_css_rules_for_root(vm: Vm, dom: html.Arena, root: html.
     collect_document_css_rules_for_root_uncached(vm, dom, root)
 }
 
+priv fn s16_collect_active_adopted_css(vm: Vm, dom: html.Arena, root: html.NodeId, vw: f64, vh: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    let aid_opt: Option<ArrId> = if root.raw == html.ROOT_NODE.raw {
+        vm.doc_adopted_sheets.lookup(vm.document_obj.raw)
+    } else if dom_is_shadow_root_in(vm, dom, root) {
+        vm.shadow_adopted_sheets.lookup(root.raw)
+    } else if vm.sub_documents.lookup(root.raw) is .Some(doc_oid) {
+        vm.doc_adopted_sheets.lookup(doc_oid.raw)
+    } else {
+        .None
+    }
+    let .Some(aid) = aid_opt else { return out }
+    let n = vm.heap.array_len(aid)
+    for i in 0..n {
+        if vm.heap.array_get(aid, i) is .Object(soid) {
+            if vm.heap.get_own_prop(soid, "disabled") == .Some(.Bool(true)) {
+                continue
+            }
+            let ml_opt: Option<ObjId> = match vm.heap.get_own_prop(soid, "\0sheet_media") {
+                .Some(.Object(mo)) => .Some(mo)
+                _ => match vm.heap.get_own_prop(soid, "media") {
+                    .Some(.Object(mo)) => .Some(mo)
+                    _ => .None
+                }
+            }
+            if ml_opt is .Some(mo) {
+                if vm.heap.get_own_prop(mo, "\0ml_items") is .Some(.Array(maid)) {
+                    let mtxt = s12_media_list_serialize(vm, maid)
+                    if !mtxt.is_empty() && !css_eval_media_query(mtxt, vw, vh, 0) {
+                        continue
+                    }
+                }
+            }
+            if vm.heap.get_own_prop(soid, "\0css_text") is .Some(.Str(tsid)) {
+                let t = vm.heap.get_str(tsid)
+                if !t.is_empty() { out.push(t) }
+            }
+        }
+    }
+    out
+}
+
 priv fn collect_document_css_rules_for_root_uncached(vm: Vm, dom: html.Arena, root: html.NodeId) -> Vec<CssRawRule> {
     let out: Vec<CssRawRule> = []
     let ord: u64 = 0
@@ -809,6 +1165,7 @@ priv fn collect_document_css_rules_for_root_uncached(vm: Vm, dom: html.Arena, ro
     let layer_paths: Vec<str> = []
     let next_anon: u32 = 1u32
     for snid in dom_collect_style_elements_from(dom, root) {
+        if dom.get_element_attr(snid, "data-js-adopted").is_some() { continue }
         if s14_stylesheet_excluded_by_title(vm, dom, root, snid) { continue }
         let sheet_override: Option<str> = .None
         if vm.heap.get_own_prop(vm.global_obj, "\0el_sheet_${snid.raw}") is .Some(.Object(sh_o)) {
@@ -839,15 +1196,15 @@ priv fn collect_document_css_rules_for_root_uncached(vm: Vm, dom: html.Arena, ro
         }
         if !css.trim().is_empty() {
             let owner_parent: Option<html.NodeId> = if snid.index() < dom.nodes.len() { dom.nodes[snid.index()].parent } else { .None }
-            let sub = parse_raw_css_rules_nested(css, "", "", [], owner_parent, vw, vh, mut layer_paths, mut next_anon, mut ord)
+            let sub_raw = parse_raw_css_rules_nested(css, "", "", [], owner_parent, vw, vh, mut layer_paths, mut next_anon, mut ord)
+            let sub = s16_apply_stylesheet_namespaces(css, move sub_raw)
             for r in sub { out.push(r.clone()) }
         }
     }
-    if root.raw == html.ROOT_NODE.raw {
-        for sheet_css in dom_collect_adopted_css(vm) {
-            let sub = parse_raw_css_rules_nested(sheet_css, "", "", [], .Some(root), vw, vh, mut layer_paths, mut next_anon, mut ord)
-            for r in sub { out.push(r.clone()) }
-        }
+    for sheet_css in s16_collect_active_adopted_css(vm, dom, root, vw, vh) {
+        let sub_raw = parse_raw_css_rules_nested(sheet_css, "", "", [], .Some(root), vw, vh, mut layer_paths, mut next_anon, mut ord)
+        let sub = s16_apply_stylesheet_namespaces(sheet_css, move sub_raw)
+        for r in sub { out.push(r.clone()) }
     }
     if !layer_paths.is_empty() {
         let ranks = css_compute_hierarchical_layer_ranks(layer_paths)
@@ -4377,7 +4734,16 @@ priv fn css_collect_element_cascaded_map(
     pseudo_opt: Option<str>,
     rules: Vec<CssRawRule>,
 ) -> Map<str, str> {
-    css_collect_element_cascaded_map_depth(dom, nid, pseudo_opt, rules, 0)
+    css_collect_element_cascaded_map_depth(dom, nid, pseudo_opt, rules, 0, true)
+}
+
+priv fn css_collect_element_cascaded_map_compact(
+    dom: html.Arena,
+    nid: html.NodeId,
+    pseudo_opt: Option<str>,
+    rules: Vec<CssRawRule>,
+) -> Map<str, str> {
+    css_collect_element_cascaded_map_depth(dom, nid, pseudo_opt, rules, 0, true)
 }
 
 priv fn css_collect_element_cascaded_map_depth(
@@ -4386,9 +4752,12 @@ priv fn css_collect_element_cascaded_map_depth(
     pseudo_opt: Option<str>,
     rules: Vec<CssRawRule>,
     cq_depth: u32,
+    compact_all: bool = false,
 ) -> Map<str, str> {
     let best_prio: Map<str, u64> = Map.new()
     let props: Map<str, str> = Map.new()
+    let all_prio: u64 = 0
+    let all_val = ""
     let want_pseudo = match pseudo_opt {
         .Some(p) => css_normalize_pseudo(p)
         .None => ""
@@ -4523,6 +4892,20 @@ priv fn css_collect_element_cascaded_map_depth(
     }
     let anc_ids = s14_collect_ancestor_ids(dom, nid)
     for r in rules {
+        if r.ns_uri is .Some(req_ns) {
+            if nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el_ns_chk) {
+                let el_ns = if el_ns_chk.r#namespace == "\0null" {
+                    ""
+                } else if el_ns_chk.r#namespace.is_empty() {
+                    "http://www.w3.org/1999/xhtml"
+                } else {
+                    el_ns_chk.r#namespace.clone()
+                }
+                if el_ns != req_ns { continue }
+            } else {
+                continue
+            }
+        }
         if s14_selector_leading_id(r.selector) is .Some(req_id) {
             if !anc_ids.contains(req_id) { continue }
         }
@@ -4563,7 +4946,8 @@ priv fn css_collect_element_cascaded_map_depth(
                                 let ex_hit = for pnode in path_sc {
                                     if css_matches_with_scope(dom, pnode, esel, .Some(cand)) { break true }
                                 } else { false }
-                                if !ex_hit && css_matches_with_scope(dom, cand, esel, .Some(cand)) { true } else { ex_hit }
+                                let esel_lw = std.text.ascii_lower_str(esel)
+                                if !ex_hit && (esel_lw.contains(":scope") || esel.contains("&")) && css_matches_with_scope(dom, cand, esel, .Some(cand)) { true } else { ex_hit }
                             }
                             .None => false
                         }
@@ -4596,7 +4980,16 @@ priv fn css_collect_element_cascaded_map_depth(
         let is_visited_sel = sel_base.contains(":visited")
         for (k, v, is_imp) in r.decls {
             let prio = css_pack_cascade_prio_tree(is_imp, r.tree_level, r.layer_order, spec, is_scoped, scope_dist, r.order)
-            css_cascade_insert_with_shorthand(mut best_prio, mut props, k, v, prio)
+            if compact_all && k == "all" {
+                let clw = std.text.ascii_lower_str(v.trim())
+                if css_is_wide_keyword(clw) && prio >= all_prio {
+                    all_prio = prio
+                    all_val = clw
+                }
+                css_cascade_set_one(mut best_prio, mut props, k, v, prio)
+            } else {
+                css_cascade_insert_with_shorthand(mut best_prio, mut props, k, v, prio)
+            }
             if is_imp && !is_visited_sel {
                 props.insert("\0imp:$k", "1")
             }
@@ -4637,11 +5030,30 @@ priv fn css_collect_element_cascaded_map_depth(
                     // CSS Cascade 5: revert-rule in inline style attribute rolls back the entire style attribute for this property
                     let _ = inline_vals.remove(k)
                     let _ = inline_prios.remove(k)
+                } else if compact_all && k == "all" {
+                    let clw = std.text.ascii_lower_str(final_v.trim())
+                    if css_is_wide_keyword(clw) {
+                        css_cascade_set_one(mut inline_prios, mut inline_vals, "\0inline_all", clw, prio)
+                    }
+                    css_cascade_set_one(mut inline_prios, mut inline_vals, k, final_v, prio)
+                    if is_imp {
+                        props.insert("\0imp:$k", "1")
+                    }
                 } else {
                     css_cascade_insert_with_shorthand(mut inline_prios, mut inline_vals, k, final_v, prio)
                     if is_imp {
                         props.insert("\0imp:$k", "1")
                     }
+                }
+            }
+            if compact_all {
+                if inline_vals.lookup("\0inline_all") is .Some(iav) {
+                    let iap = inline_prios.lookup("\0inline_all") ?? (3u64 << 60)
+                    if iap >= all_prio {
+                        all_prio = iap
+                        all_val = iav
+                    }
+                    let _ = inline_vals.remove("\0inline_all")
                 }
             }
             for ik in inline_vals.keys_view() {
@@ -4655,6 +5067,21 @@ priv fn css_collect_element_cascaded_map_depth(
                 }
             }
         }
+    }
+    if compact_all && all_prio > 0u64 {
+        let ov_keys: Vec<str> = []
+        for pk in props.keys_view() {
+            if !pk.starts_with("--") && !pk.starts_with("\0") && pk != "direction" && pk != "unicode-bidi" && pk != "all" {
+                let pp = best_prio.lookup(pk) ?? 0u64
+                if pp < all_prio {
+                    ov_keys.push(pk.clone())
+                }
+            }
+        }
+        for ok in ov_keys {
+            props.insert(ok.clone(), all_val.clone())
+        }
+        props.insert("\0all_fallback", all_val)
     }
     props
 }
