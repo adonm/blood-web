@@ -77,10 +77,34 @@ Toolchain management uses **[Thorn](https://github.com/anomalyco/thorn)** (`proj
 ```sh
 thorn install                           # install locked Blood 0.0.22
 thorn run -- ./scripts/dev.sh check     # incremental check via BLOOD_DAEMON=1
-thorn run -- ./scripts/dev.sh lint      # 0 lint findings across all 10 packages
+thorn run -- ./scripts/dev.sh lint      # 0 lint findings across pkg/ and tools/
+thorn run -- ./scripts/dev.sh lint-changed main  # lint only packages touched since main
 thorn run -- ./scripts/dev.sh test-fast # VM lane across all 8 pure packages
 thorn run -- ./scripts/dev.sh test-io   # native lane for web-storage and browser
 thorn run -- ./scripts/dev.sh verify    # full CI gate
+```
+
+### Fast WPT Inner Loop & Swarm Worktrees
+
+`tools/wpt-runner/` is a first-class workspace binary (`caps: [.Env, .Fs, .Stdio]`) that links `pkg/*` directly with zero rsyncing or external fetches:
+
+```sh
+# Fast non-LTO inner-loop build (--opt 1 --lto off) vs full --release
+thorn run -- ./scripts/dev.sh wpt-build --fast
+thorn run -- ./scripts/dev.sh wpt-build --release
+
+# Curated 42-file cross-track canary suite (100% pass baseline on v0.12.0)
+thorn run -- ./scripts/dev.sh wpt --fast --smoke
+
+# Re-run ONLY failing files from a previous JSON run and print exact delta
+thorn run -- ./scripts/dev.sh wpt --fast --failing-from /tmp/prev_wpt.json --suite css-nesting,fetch/request
+
+# Run target suites and diff against a baseline JSON (non-zero exit on regression)
+thorn run -- ./scripts/dev.sh wpt --fast --suite css-cascade --diff /tmp/baseline.json --fail-on-regression
+
+# Bootstrap & clean isolated swarm worktrees (../.blood-web-wt/<name>)
+./scripts/dev.sh worktree my-track main
+./scripts/dev.sh worktree-clean my-track
 ```
 
 ## License
