@@ -21,7 +21,7 @@ Pure-Blood (**zero `unsafe`, zero FFI**) modular web-platform engine workspace â
   <img src="docs/diagrams/ecosystem-tiers.svg" alt="3-Tier Zero-Unsafe Blood Browser Stack" />
 </p>
 
-See [`ARCHITECTURE.md`](ARCHITECTURE.md) for package dependencies, capability boundaries, arena layouts, and planned modularization.
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) for package dependencies, capability boundaries, and arena layouts, and [`ROADMAP.md`](ROADMAP.md) for the multi-sprint conformance, pure-safe JS VM performance, SIMD/parallel engine, and opt-in JIT roadmap.
 
 ## Workspace Packages
 
