@@ -43,6 +43,19 @@ pub enum Op {
     PopTransform
 }
 
+/// Controls how much display-list work is recorded for a laid-out document (Lightpanda zero-paint pattern).
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// Full visual paint: backgrounds, gradients, shadows, borders, text, images, SVGs, canvases, clips, hit regions.
+    Full
+    /// Zero-paint headless mode: skips all raster/gradient/shadow/SVG/text paint ops completely,
+    /// returning only viewport/content metadata (0 ops, 0 heap allocations).
+    HeadlessNoPaint
+    /// Hit-test-only headless mode: skips all visual paint ops while preserving clip/scroll/transform
+    /// scopes, CSS stacking-context order, `HitRegion`, `LinkOverlay`, and canvas hit metadata.
+    HitTestOnly
+}
+
 /// Complete flat display list for a laid-out document.
 pub struct DisplayList {
     pub viewport_width: f32
@@ -2443,6 +2456,407 @@ priv fn emit_block(
     }
     if pushed_opacity {
         ops.push(.PopOpacity)
+    }
+}
+
+priv fn emit_hit_test_stacking_children(
+    doc: layout.DisplayDoc,
+    children: Vec<layout.BlockId>,
+    in_flex_or_grid: bool,
+    has_any_positioned: bool,
+    known_pos_count: u64,
+    flags: Vec<u8>,
+    active_clip: Option<layout.Rect>,
+    decorations: Map<u32, BoxDecorations>,
+    mut ops: Vec<Op>,
+) {
+    if !has_any_positioned {
+        for cid in children {
+            emit_hit_test_block(doc, cid, false, false, false, flags, active_clip, decorations, mut ops)
+        }
+        return
+    }
+
+    let neg: Vec<LayerEntry> = []
+    let pos: Vec<LayerEntry> = []
+    let next_order: u64 = 0
+    let remaining = if known_pos_count > 0 { known_pos_count } else { doc.blocks.len() }
+    collect_positioned_descendants(doc, children, in_flex_or_grid, flags, mut remaining, mut next_order, mut neg, mut pos)
+    let local_sc_has_pos = known_pos_count == 0 || known_pos_count > next_order
+
+    if neg.len() > 1 {
+        neg.sort_by { a, b => compare_layer_entries(a, b) }
+    }
+    if pos.len() > 1 {
+        pos.sort_by { a, b => compare_layer_entries(a, b) }
+    }
+
+    for entry in neg {
+        emit_hit_test_block(doc, entry.bid, true, local_sc_has_pos, local_sc_has_pos, flags, active_clip, decorations, mut ops)
+    }
+    for cid in children {
+        let idx = cid.index()
+        if idx >= doc.blocks.len() { continue }
+        if is_positioned_block(doc.blocks[idx].style, in_flex_or_grid) { continue }
+        emit_hit_test_block(doc, cid, false, true, local_sc_has_pos, flags, active_clip, decorations, mut ops)
+    }
+    for entry in pos {
+        emit_hit_test_block(doc, entry.bid, true, local_sc_has_pos, local_sc_has_pos, flags, active_clip, decorations, mut ops)
+    }
+}
+
+priv fn emit_hit_test_block(
+    doc: layout.DisplayDoc,
+    bid: layout.BlockId,
+    as_stacking_root: bool,
+    has_any_positioned: bool,
+    local_sc_has_pos: bool,
+    flags: Vec<u8>,
+    active_clip: Option<layout.Rect>,
+    decorations: Map<u32, BoxDecorations>,
+    mut ops: Vec<Op>,
+) {
+    let idx = bid.index()
+    if idx >= doc.blocks.len() { return }
+    let node = doc.blocks[idx]
+    let st = node.style
+    if st.opacity <= 0.0 || st.clip_zero { return }
+
+    let is_container = match node.kind {
+        .Container { .. } | .FlexRow { .. } => true
+        _ => false
+    }
+    if st.visibility_hidden {
+        if !is_container { return }
+        if !flags.is_empty() && (flags[idx] & FLAG_ANY_VISIBLE) == 0 {
+            return
+        }
+    }
+    if active_clip is .Some(ac) {
+        if is_degenerate_clip(ac) { return }
+    }
+
+    let rect = node.rect
+    let vp_w = doc.viewport_width
+    let radius = nonneg_f32(st.border_radius)
+    let has_tf = false
+    let tf_tx: f32 = 0.0
+    let tf_ty: f32 = 0.0
+    let tf_sx: f32 = 1.0
+    let tf_sy: f32 = 1.0
+    if !decorations.is_empty() && node.dom_id.raw > 0 {
+        if decorations.get_view(node.dom_id.raw) is .Some(dec) {
+            if dec.corner_radii is .Some(cr) {
+                radius = f32_max(radius, cr.max_radius())
+            }
+            if !dec.transform.is_identity() {
+                has_tf = true
+                tf_tx = dec.transform.tx
+                tf_ty = dec.transform.ty
+                tf_sx = dec.transform.sx
+                tf_sy = dec.transform.sy
+            }
+        }
+    }
+
+    if !is_container && (rect.width <= 0.0 || rect.height <= 0.0) {
+        return
+    }
+
+    let self_visible = is_visible_in_clip(rect, active_clip, vp_w)
+    let tf_mark = ops.len()
+    if has_tf {
+        ops.push(.PushTransform { tx: tf_tx, ty: tf_ty, sx: tf_sx, sy: tf_sy })
+    }
+
+    let is_canvas = node.is_canvas || node.tag == "canvas"
+    let is_replaced = node.image.is_some()
+        || node.svg_markup.is_some()
+        || node.form_control.is_some()
+        || is_canvas
+
+    if is_replaced {
+        if self_visible && !st.visibility_hidden {
+            if is_canvas {
+                ops.push(.CanvasDraw { rect, dom_id: node.dom_id.raw, cmds: [] })
+            }
+            if node.interactive {
+                emit_hit_region(node, rect, mut ops)
+            }
+        }
+    } else {
+        match node.kind {
+            .Rule | .CodeBlock { .. } => {
+                if self_visible && !st.visibility_hidden && node.interactive {
+                    emit_hit_region(node, rect, mut ops)
+                }
+            }
+            .Paragraph { .. } => {
+                if !st.visibility_hidden && (node.interactive || !node.link_boxes.is_empty()) {
+                    let clipped = st.overflow != .Visible
+                        || (radius > 0.0 && (st.background.is_some() || has_any_border(st)))
+                    let child_clip = if clipped { narrow_clip(active_clip, rect) } else { rect }
+                    let skip_sr_box = clipped && is_degenerate_clip(child_clip)
+                    if !skip_sr_box {
+                        if !node.link_boxes.is_empty() {
+                            let scope_mark = ops.len()
+                            if clipped {
+                                ops.push(.PushClip { rect: clamp_clip_to_viewport(rect), radius })
+                            }
+                            let next_clip: Option<layout.Rect> = if clipped { .Some(child_clip) } else { active_clip }
+                            for lb in node.link_boxes {
+                                if is_visible_in_clip(lb.rect, next_clip, vp_w) {
+                                    ops.push(.LinkOverlay { rect: lb.rect, href: lb.href.clone() })
+                                }
+                            }
+                            if clipped {
+                                if ops.len() == scope_mark + 1 {
+                                    ops.truncate(scope_mark)
+                                } else {
+                                    ops.push(.PopClip)
+                                }
+                            }
+                        }
+                        if self_visible && node.interactive {
+                            emit_hit_region(node, rect, mut ops)
+                        }
+                    }
+                }
+            }
+            .Container { children } | .FlexRow { children } => {
+                let child_flex_or_grid = match node.kind {
+                    .FlexRow { .. } => true
+                    .Container { .. } => st.display == .Flex || st.grid_columns > 0
+                    _ => false
+                }
+                let scroll_overflow = st.overflow == .Scroll || st.overflow == .Auto
+                let scroll_content_h = if scroll_overflow && rect.height > 2.0 {
+                    container_content_height(doc, children, rect, st)
+                } else {
+                    0.0
+                }
+                let is_scrollable = scroll_overflow
+                    && rect.height > 2.0
+                    && scroll_content_h > rect.height + 1.0
+                let clipped = radius > 0.0 || st.overflow != .Visible
+                let child_clip = if clipped { narrow_clip(active_clip, rect) } else { rect }
+                let skip_clipped_subtree = clipped && (is_degenerate_clip(child_clip) || is_offscreen_culled(child_clip, vp_w))
+                if !st.visibility_hidden && self_visible && !(clipped && is_degenerate_clip(child_clip)) && node.interactive {
+                    emit_hit_region(node, rect, mut ops)
+                }
+                if !skip_clipped_subtree {
+                    let scope_mark = ops.len()
+                    let pushed_scope = is_scrollable || clipped
+                    if is_scrollable {
+                        ops.push(.PushScroll {
+                            rect: clamp_clip_to_viewport(rect)
+                            content_height: scroll_content_h
+                            dom_id: node.dom_id.raw
+                            radius
+                        })
+                    } else if clipped {
+                        ops.push(.PushClip { rect: clamp_clip_to_viewport(rect), radius })
+                    }
+                    let next_clip: Option<layout.Rect> = if is_scrollable {
+                        let scroll_y = child_clip.y
+                        let scroll_h = f32_max(child_clip.height, nonneg_f32(rect.y + scroll_content_h - scroll_y))
+                        .Some(layout.Rect {
+                            x: child_clip.x
+                            y: scroll_y
+                            width: child_clip.width
+                            height: scroll_h
+                        })
+                    } else if clipped {
+                        .Some(child_clip)
+                    } else {
+                        active_clip
+                    }
+                    let is_local_sc = as_stacking_root
+                        || has_tf
+                        || establishes_local_stacking_context(st, radius)
+                    let eff_has_pos = if is_local_sc { local_sc_has_pos } else { has_any_positioned }
+                    let subtree_has_any_pos = if !eff_has_pos {
+                        false
+                    } else if !flags.is_empty() {
+                        (flags[idx] & FLAG_ANY_POS) != 0
+                    } else {
+                        true
+                    }
+                    let subtree_has_direct_pos = if !subtree_has_any_pos {
+                        false
+                    } else if !flags.is_empty() {
+                        (flags[idx] & FLAG_DIRECT_POS) != 0
+                    } else {
+                        true
+                    }
+                    if is_local_sc && subtree_has_direct_pos {
+                        emit_hit_test_stacking_children(
+                            doc, children, child_flex_or_grid, true, 0, flags, next_clip, decorations, mut ops,
+                        )
+                    } else {
+                        for cid in children {
+                            let cidx = cid.index()
+                            if cidx >= doc.blocks.len() { continue }
+                            if subtree_has_any_pos && is_positioned_block(doc.blocks[cidx].style, child_flex_or_grid) { continue }
+                            emit_hit_test_block(doc, cid, false, subtree_has_any_pos, local_sc_has_pos, flags, next_clip, decorations, mut ops)
+                        }
+                    }
+                    if pushed_scope {
+                        if ops.len() == scope_mark + 1 {
+                            ops.truncate(scope_mark)
+                        } else if is_scrollable {
+                            ops.push(.PopScroll)
+                        } else {
+                            ops.push(.PopClip)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if has_tf {
+        if ops.len() == tf_mark + 1 {
+            ops.truncate(tf_mark)
+        } else {
+            ops.push(.PopTransform)
+        }
+    }
+}
+
+/// Populate an existing `DisplayList` in place using `mode` (`Full`, `HeadlessNoPaint`, or `HitTestOnly`).
+pub fn record_display_list_into_with_mode(
+    doc: layout.DisplayDoc,
+    palette: css.Palette,
+    canvas_cmds: Map<u32, Vec<CanvasDrawCmd>>,
+    decorations: Map<u32, BoxDecorations>,
+    mode: Mode,
+    mut dl: DisplayList,
+) {
+    match mode {
+        .HeadlessNoPaint => {
+            dl.ops.clear()
+            dl.viewport_width = doc.viewport_width
+            dl.content_height = doc.content_height
+            dl.background = doc.canvas_background ?? palette.bg
+            dl.svg_count = 0
+            dl.image_count = 0
+        }
+        .HitTestOnly => {
+            dl.ops.clear()
+            let n_blocks = doc.blocks.len()
+            let total_positioned: u64 = 0
+            let any_hit_target = false
+            for blk in doc.blocks {
+                if blk.style.opacity <= 0.0 || blk.style.clip_zero { continue }
+                if blk.style.position != .Static || blk.style.z_index != 0 {
+                    total_positioned += 1
+                }
+                if !any_hit_target && (blk.interactive || blk.is_canvas || blk.tag == "canvas" || !blk.link_boxes.is_empty()) {
+                    any_hit_target = true
+                }
+            }
+            if any_hit_target {
+                let has_any_positioned = total_positioned > 0
+                let flags: Vec<u8> = if total_positioned > 1 {
+                    let f: Vec<u8> = Vec.with_capacity(n_blocks)
+                    for _ in 0..n_blocks { f.push(0u8) }
+                    for rbid in doc.root_blocks {
+                        let _ = compute_block_flags(doc, rbid, false, mut f)
+                    }
+                    move f
+                } else {
+                    []
+                }
+                emit_hit_test_stacking_children(
+                    doc,
+                    doc.root_blocks,
+                    false,
+                    has_any_positioned,
+                    total_positioned,
+                    flags,
+                    .None,
+                    decorations,
+                    mut dl.ops,
+                )
+            }
+            dl.viewport_width = doc.viewport_width
+            dl.content_height = doc.content_height
+            dl.background = doc.canvas_background ?? palette.bg
+            dl.svg_count = 0
+            dl.image_count = 0
+        }
+        .Full => {
+            build_display_list_into(doc, palette, canvas_cmds, decorations, mut dl)
+        }
+    }
+}
+
+/// Record a `DisplayList` with explicit `Mode` (`Full`, `HeadlessNoPaint`, `HitTestOnly`).
+pub fn record_display_list_with_mode(
+    doc: layout.DisplayDoc,
+    palette: css.Palette,
+    mode: Mode,
+) -> DisplayList {
+    match mode {
+        .HeadlessNoPaint => DisplayList {
+            viewport_width: doc.viewport_width
+            content_height: doc.content_height
+            background: doc.canvas_background ?? palette.bg
+            ops: []
+            svg_count: 0
+            image_count: 0
+        }
+        .HitTestOnly => {
+            let dl = DisplayList {
+                viewport_width: doc.viewport_width
+                content_height: doc.content_height
+                background: doc.canvas_background ?? palette.bg
+                ops: []
+                svg_count: 0
+                image_count: 0
+            }
+            record_display_list_into_with_mode(doc, palette, Map.new(), Map.new(), .HitTestOnly, mut dl)
+            dl
+        }
+        .Full => build_display_list(doc, palette)
+    }
+}
+
+/// Record a rich `DisplayList` with explicit `Mode` (skipping `extract_paint_decorations`
+/// entirely in `HeadlessNoPaint` mode for zero-overhead headless automation).
+pub fn record_display_list_rich_with_mode(
+    dom: html.Arena,
+    styles: css.Tree,
+    doc: layout.DisplayDoc,
+    palette: css.Palette,
+    canvas_cmds: Map<u32, Vec<CanvasDrawCmd>>,
+    dark_mode: bool,
+    mode: Mode,
+) -> DisplayList {
+    match mode {
+        .HeadlessNoPaint => DisplayList {
+            viewport_width: doc.viewport_width
+            content_height: doc.content_height
+            background: doc.canvas_background ?? palette.bg
+            ops: []
+            svg_count: 0
+            image_count: 0
+        }
+        .HitTestOnly => {
+            let decorations = extract_paint_decorations(dom, styles, dark_mode)
+            let dl = DisplayList {
+                viewport_width: doc.viewport_width
+                content_height: doc.content_height
+                background: doc.canvas_background ?? palette.bg
+                ops: []
+                svg_count: 0
+                image_count: 0
+            }
+            record_display_list_into_with_mode(doc, palette, canvas_cmds, decorations, .HitTestOnly, mut dl)
+            dl
+        }
+        .Full => build_display_list_rich(dom, styles, doc, palette, canvas_cmds, dark_mode)
     }
 }
 
