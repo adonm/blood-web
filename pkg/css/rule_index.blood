@@ -1,0 +1,1183 @@
+namespace css
+
+@derive(Copy, Eq)
+priv enum FastBucketKind {
+    None
+    Always
+    HtmlTag
+    SkipRightmost
+    HtmlTagSkipRightmost
+    CheckTagOnly
+    CheckTagSkipRightmost
+}
+
+@derive(Copy)
+priv struct IndexedSelector {
+    sheet_idx: u32
+    rule_idx: u32
+    sel_idx: u32
+    order: u64
+    ancestor_bloom: u64
+    layer_rank: u32
+    pseudo_element: PseudoElement
+    spec_id: u32
+    spec_class: u32
+    spec_tag: u32
+    fast: FastBucketKind
+    is_multi_sel: bool
+    rule_flags: u8
+}
+
+priv fn pack_rule_flags(r: Rule) -> u8 {
+    let f: u8 = 0
+    if r.has_normal { f = f | 1u8 }
+    if r.has_important { f = f | 2u8 }
+    if r.has_custom_props { f = f | 4u8 }
+    if r.has_font_or_scheme { f = f | 8u8 }
+    if r.has_revert_ambiguous { f = f | 16u8 }
+    if r.has_simple_var { f = f | 32u8 }
+    if r.has_container_query { f = f | 64u8 }
+    f
+}
+
+priv struct RuleIndex {
+    entries: Vec<IndexedSelector>
+    id_buckets: Map<str, Vec<u32>>
+    class_buckets: Map<str, Vec<u32>>
+    tag_buckets: Map<str, Vec<u32>>
+    attr_buckets: Map<str, Vec<u32>>
+    root_bucket: Vec<u32>
+    universal_bucket: Vec<u32>
+    host_bucket: Vec<u32>
+    universal_blocks_sharing: bool = false
+    class_attr_blocks_sharing: bool = false
+    has_any_attr_selector: bool = false
+    has_attr_content_func: bool = false
+    has_ancestor_pseudo_or_sibling: bool = false
+    has_ancestor_bloom_rules: bool = false
+    unshareable_tags: Set<str>
+    unshareable_classes: Set<str>
+}
+
+priv fn simple_has_any_attr(s: SimpleSelector) -> bool {
+    if !s.attrs.is_empty() { return true }
+    for p in s.pseudos {
+        match p {
+            .Not(list) | .Is(list) | .Where(list) => {
+                for cs in list {
+                    if selector_has_any_attr(cs) { return true }
+                }
+            }
+            .Has(rels) => {
+                for rel in rels {
+                    if selector_has_any_attr(rel.selector) { return true }
+                }
+            }
+            .NthChild(nc) | .NthLastChild(nc) => {
+                if nc.of_list is .Some(list) {
+                    for cs in list {
+                        if selector_has_any_attr(cs) { return true }
+                    }
+                }
+            }
+            .HostFn(inner) | .HostContext(inner) => {
+                if selector_has_any_attr(inner) { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn selector_has_any_attr(sel: ComplexSelector) -> bool {
+    if !(sel.fast_single is .Complex) { return false }
+    for part in sel.parts {
+        if simple_has_any_attr(part.simple) { return true }
+    }
+    false
+}
+
+priv fn pseudo_blocks_sibling_share(p: PseudoClass) -> bool {
+    match p {
+        .Heading(_) | .Never => false
+        .Not(list) | .Is(list) | .Where(list) => {
+            for cs in list {
+                if selector_rightmost_blocks_sibling_share(cs) { return true }
+            }
+            false
+        }
+        _ => true
+    }
+}
+
+priv fn selector_rightmost_blocks_sibling_share(sel: ComplexSelector) -> bool {
+    if !(sel.fast_single is .Complex) { return false }
+    if sel.parts.is_empty() { return false }
+    let last = sel.parts.len() - 1
+    if sel.parts[last].comb is .Some(c) {
+        match c {
+            .AdjacentSibling | .GeneralSibling => return true
+            .Child | .Descendant => {}
+        }
+    }
+    for p in sel.parts[last].simple.pseudos {
+        if pseudo_blocks_sibling_share(p) { return true }
+    }
+    false
+}
+
+priv fn selector_has_ancestor_pseudo_or_sibling(sel: ComplexSelector) -> bool {
+    if !(sel.fast_single is .Complex) { return false }
+    if sel.parts.is_empty() { return false }
+    let last = sel.parts.len() - 1
+    for k in 0..last {
+        if sel.parts[k].comb is .Some(c) {
+            match c {
+                .AdjacentSibling | .GeneralSibling => return true
+                .Child | .Descendant => {}
+            }
+        }
+        let s = sel.parts[k].simple
+        if !s.pseudos.is_empty() || !s.attrs.is_empty() { return true }
+    }
+    for p in sel.parts[last].simple.pseudos {
+        match p {
+            .Not(list) | .Is(list) | .Where(list) => {
+                for cs in list {
+                    if cs.fast_single is .Complex && cs.parts.len() > 1 { return true }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn rule_has_attr_content(rule: Rule) -> bool {
+    for d in rule.declarations {
+        if d.property == "content" {
+            if contains_ascii_ci(d.value, "attr(") || contains_var_call(d.value) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn compute_element_bloom(el: html.ElementData, cls_idx_opt: Option<u64>) -> u64 {
+    let sb = bloom_bits_str('t', el.tag, true)
+    if cls_idx_opt is .Some(ci) {
+        let cb: [u8] = el.attrs[ci].value
+        let cn = cb.len()
+        let k: u64 = 0
+        while k < cn {
+            while k < cn && is_ws(cb[k]) { k += 1 }
+            if k >= cn { break }
+            let start = k
+            while k < cn && !is_ws(cb[k]) { k += 1 }
+            sb = sb | bloom_bits_bytes('.', cb, start, k, false)
+        }
+    }
+    sb
+}
+
+priv struct SiblingCacheEntry {
+    tag: str
+    class_val: str
+    ns: str
+    node_idx: u64
+    self_bloom: u64 = 0
+    has_bloom: bool = false
+}
+
+priv fn is_inert_non_class_attr(an: str) -> bool {
+    an.starts_with("data-") || an.starts_with("aria-") || an == "role"
+}
+
+priv fn check_element_shareable(
+    dom: html.Arena,
+    id: html.NodeId,
+    el: html.ElementData,
+    own_sr: Option<html.NodeId>,
+    index: RuleIndex,
+) -> Option<Option<u64>> {
+    if own_sr.is_some() || index.universal_blocks_sharing || is_root_element(dom, id) {
+        return .None
+    }
+    if !index.unshareable_tags.is_empty() {
+        if !has_ascii_upper(el.tag) {
+            if index.unshareable_tags.contains_str(el.tag) { return .None }
+        } else {
+            if index.unshareable_tags.contains_str(html.ascii_lower(el.tag)) { return .None }
+        }
+    }
+    let class_attr_idx: Option<u64> = .None
+    let nattrs = el.attrs.len()
+    if nattrs == 1 && el.attrs[0].name == "class" {
+        class_attr_idx = .Some(0)
+    } else if nattrs > 0 {
+        for ai in 0..nattrs {
+            let an = el.attrs[ai].name
+            if an == "class" {
+                if class_attr_idx.is_some() { return .None }
+                class_attr_idx = .Some(ai)
+            } else if an == "id" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "id")) {
+                if !el.attrs[ai].value.is_empty() { return .None }
+                if index.has_any_attr_selector || index.has_attr_content_func { return .None }
+            } else if an == "style" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "style")) {
+                if !el.attrs[ai].value.is_empty() { return .None }
+                if index.has_any_attr_selector || index.has_attr_content_func { return .None }
+            } else if has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "class") {
+                return .None
+            } else {
+                if index.has_any_attr_selector || index.has_attr_content_func { return .None }
+                if !is_inert_non_class_attr(an) { return .None }
+            }
+        }
+    }
+    if class_attr_idx is .Some(ci) {
+        if index.class_attr_blocks_sharing { return .None }
+        if !index.unshareable_classes.is_empty() {
+            let raw_cls = el.attrs[ci].value
+            let cb: [u8] = raw_cls
+            let cn = cb.len()
+            let k: u64 = 0
+            while k < cn {
+                while k < cn && is_ws(cb[k]) { k += 1 }
+                if k >= cn { break }
+                let start = k
+                while k < cn && !is_ws(cb[k]) { k += 1 }
+                let tok: view str = raw_cls[start..k]
+                if index.unshareable_classes.contains_str(tok) { return .None }
+            }
+        }
+    }
+    .Some(class_attr_idx)
+}
+
+priv fn selector_has_top_level_never(sel: ComplexSelector) -> bool {
+    for part in sel.parts {
+        for p in part.simple.pseudos {
+            match p {
+                .Never => return true
+                .Is(list) | .Where(list) => {
+                    if list.is_empty() { return true }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+priv fn rightmost_has_host_pseudo(s: SimpleSelector) -> bool {
+    for p in s.pseudos {
+        match p {
+            .Host | .HostFn(_) | .HostContext(_) => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn rightmost_can_match_host(sel: ComplexSelector) -> bool {
+    if sel.parts.len() != 1 { return false }
+    let s = sel.parts[0].simple
+    if s.tag.is_some()
+        || s.has_universal
+        || !s.ids.is_empty()
+        || !s.classes.is_empty()
+        || !s.attrs.is_empty()
+        || s.pseudos.is_empty()
+    {
+        return false
+    }
+    for p in s.pseudos {
+        match p {
+            .Host | .HostFn(_) | .HostContext(_) | .Is(_) | .Where(_) => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn rightmost_has_root_pseudo(s: SimpleSelector) -> bool {
+    for p in s.pseudos {
+        if p is .Root { return true }
+    }
+    false
+}
+
+priv fn compute_selector_ancestor_bloom(sel: ComplexSelector) -> u64 {
+    if sel.parts.len() <= 1 { return 0 }
+    let mask: u64 = 0
+    for k in 1..sel.parts.len() {
+        let comb = sel.parts[k].comb ?? .Descendant
+        match comb {
+            .Child | .Descendant => {
+                let anc = sel.parts[k - 1].simple
+                if anc.tag is .Some(t) {
+                    mask = mask | bloom_bits_str('t', t, true)
+                }
+                for wid in anc.ids {
+                    mask = mask | bloom_bits_str('#', wid, false)
+                }
+                for wcls in anc.classes {
+                    mask = mask | bloom_bits_str('.', wcls, false)
+                }
+            }
+            .AdjacentSibling | .GeneralSibling => {}
+        }
+    }
+    mask
+}
+
+priv fn index_selector_rightmost(
+    si: u32,
+    ri: u32,
+    sel_idx: u32,
+    cur_order: u64,
+    lr: u32,
+    rflags: u8,
+    is_multi_sel: bool,
+    sel: ComplexSelector,
+    rightmost: SimpleSelector,
+    mut entries: Vec<IndexedSelector>,
+    mut id_buckets: Map<str, Vec<u32>>,
+    mut class_buckets: Map<str, Vec<u32>>,
+    mut tag_buckets: Map<str, Vec<u32>>,
+    mut attr_buckets: Map<str, Vec<u32>>,
+    mut root_bucket: Vec<u32>,
+    mut universal_bucket: Vec<u32>,
+    mut host_bucket: Vec<u32>,
+    mut universal_blocks_sharing: bool,
+    mut class_attr_blocks_sharing: bool,
+    mut has_any_attr_selector: bool,
+    mut has_ancestor_pseudo_or_sibling: bool,
+    mut unshareable_tags: Set<str>,
+    mut unshareable_classes: Set<str>,
+) {
+    let can_host = rightmost_can_match_host(sel)
+    let has_host = rightmost_has_host_pseudo(rightmost)
+
+    if has_host {
+        if can_host {
+            let eidx = entries.len().to_u32()
+            entries.push(IndexedSelector {
+                sheet_idx: si
+                rule_idx: ri
+                sel_idx
+                order: cur_order
+                ancestor_bloom: 0
+                layer_rank: lr
+                pseudo_element: sel.pseudo_element
+                spec_id: sel.spec_id
+                spec_class: sel.spec_class
+                spec_tag: sel.spec_tag
+                fast: .None
+                is_multi_sel
+                rule_flags: rflags
+            })
+            host_bucket.push(eidx)
+        }
+        return
+    }
+
+    let blocks_sib = selector_rightmost_blocks_sibling_share(sel)
+    if !has_any_attr_selector && selector_has_any_attr(sel) {
+        has_any_attr_selector = true
+    }
+    if !has_ancestor_pseudo_or_sibling && selector_has_ancestor_pseudo_or_sibling(sel) {
+        has_ancestor_pseudo_or_sibling = true
+    }
+
+    let is_single_part = sel.parts.len() == 1
+    let fast = FastBucketKind.None
+    let entry_multi_sel = is_multi_sel
+    let eidx = entries.len().to_u32()
+    let anc_bloom = compute_selector_ancestor_bloom(sel)
+
+    if !rightmost.ids.is_empty() {
+        if rightmost.tag.is_none()
+            && rightmost.ids.len() == 1
+            && rightmost.classes.is_empty()
+            && rightmost.attrs.is_empty()
+            && rightmost.pseudos.is_empty()
+        {
+            fast = if is_single_part { .Always } else { .SkipRightmost }
+        }
+        id_buckets.push_entry(rightmost.ids[0].clone(), eidx)
+    } else if !rightmost.classes.is_empty() {
+        if rightmost.classes.len() == 1
+            && rightmost.attrs.is_empty()
+            && rightmost.pseudos.is_empty()
+        {
+            if rightmost.tag.is_none() {
+                fast = if is_single_part { .Always } else { .SkipRightmost }
+            } else {
+                fast = if is_single_part { .CheckTagOnly } else { .CheckTagSkipRightmost }
+            }
+        }
+        let key_cls = rightmost.classes[rightmost.classes.len() - 1].clone()
+        if blocks_sib {
+            unshareable_classes.insert(key_cls.clone())
+        }
+        class_buckets.push_entry(move key_cls, eidx)
+    } else if rightmost.tag is .Some(t) {
+        if rightmost.attrs.is_empty() && rightmost.pseudos.is_empty() {
+            fast = if is_single_part { .HtmlTag } else { .HtmlTagSkipRightmost }
+        }
+        let key_tag = ascii_lower_fast(t)
+        if blocks_sib {
+            unshareable_tags.insert(key_tag.clone())
+        }
+        tag_buckets.push_entry(move key_tag, eidx)
+    } else if !rightmost.attrs.is_empty() {
+        has_any_attr_selector = true
+        let key_attr = ascii_lower_fast(rightmost.attrs[0].name)
+        if blocks_sib && key_attr == "class" {
+            class_attr_blocks_sharing = true
+        }
+        attr_buckets.push_entry(move key_attr, eidx)
+    } else if rightmost_has_root_pseudo(rightmost) {
+        root_bucket.push(eidx)
+    } else {
+        // Bucket `:is(S1, S2, ...)` / `:where(S1, S2, ...)` into concrete id/class/tag buckets
+        // when every inner branch has a concrete rightmost key, avoiding universal-bucket scans.
+        let bucketed_from_list = for p in rightmost.pseudos {
+            match p {
+                .Is(list) | .Where(list) => {
+                    if !list.is_empty() {
+                        let all_concrete = for cs in list {
+                            match cs.fast_single {
+                                .SingleClass(_) | .SingleId(_) | .SingleTag(_) => {}
+                                .Complex => {
+                                    if cs.parts.is_empty() { break false }
+                                    let rs = cs.parts[cs.parts.len() - 1].simple
+                                    if rightmost_has_host_pseudo(rs) { break false }
+                                    if rs.ids.is_empty() && rs.classes.is_empty() && rs.tag.is_none() {
+                                        break false
+                                    }
+                                }
+                            }
+                        } else {
+                            true
+                        }
+                        if all_concrete {
+                            for cs in list {
+                                match cs.fast_single {
+                                    .SingleId(bi) => {
+                                        id_buckets.push_entry(bi.clone(), eidx)
+                                    }
+                                    .SingleClass(bc) => {
+                                        if blocks_sib { unshareable_classes.insert(bc.clone()) }
+                                        class_buckets.push_entry(bc.clone(), eidx)
+                                    }
+                                    .SingleTag(bt) => {
+                                        let kt = ascii_lower_fast(bt)
+                                        if blocks_sib { unshareable_tags.insert(kt.clone()) }
+                                        tag_buckets.push_entry(move kt, eidx)
+                                    }
+                                    .Complex => {
+                                        let rs = cs.parts[cs.parts.len() - 1].simple
+                                        if !rs.ids.is_empty() {
+                                            id_buckets.push_entry(rs.ids[0].clone(), eidx)
+                                        } else if !rs.classes.is_empty() {
+                                            let kc = rs.classes[rs.classes.len() - 1].clone()
+                                            if blocks_sib { unshareable_classes.insert(kc.clone()) }
+                                            class_buckets.push_entry(move kc, eidx)
+                                        } else if rs.tag is .Some(bt) {
+                                            let kt = ascii_lower_fast(bt)
+                                            if blocks_sib { unshareable_tags.insert(kt.clone()) }
+                                            tag_buckets.push_entry(move kt, eidx)
+                                        }
+                                    }
+                                }
+                            }
+                            if list.len() > 1 { entry_multi_sel = true }
+                            break true
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            false
+        }
+        if !bucketed_from_list {
+            if blocks_sib {
+                universal_blocks_sharing = true
+            }
+            universal_bucket.push(eidx)
+        }
+    }
+
+    entries.push(IndexedSelector {
+        sheet_idx: si
+        rule_idx: ri
+        sel_idx
+        order: cur_order
+        ancestor_bloom: anc_bloom
+        layer_rank: lr
+        pseudo_element: sel.pseudo_element
+        spec_id: sel.spec_id
+        spec_class: sel.spec_class
+        spec_tag: sel.spec_tag
+        fast
+        is_multi_sel: entry_multi_sel
+        rule_flags: rflags
+    })
+
+    if can_host {
+        host_bucket.push(eidx)
+    }
+}
+
+priv fn index_rule_selectors(
+    si: u32,
+    ri: u32,
+    lr: u32,
+    rule: Rule,
+    mut order: u64,
+    mut entries: Vec<IndexedSelector>,
+    mut id_buckets: Map<str, Vec<u32>>,
+    mut class_buckets: Map<str, Vec<u32>>,
+    mut tag_buckets: Map<str, Vec<u32>>,
+    mut attr_buckets: Map<str, Vec<u32>>,
+    mut root_bucket: Vec<u32>,
+    mut universal_bucket: Vec<u32>,
+    mut host_bucket: Vec<u32>,
+    mut universal_blocks_sharing: bool,
+    mut class_attr_blocks_sharing: bool,
+    mut has_any_attr_selector: bool,
+    mut has_attr_content_func: bool,
+    mut has_ancestor_pseudo_or_sibling: bool,
+    mut unshareable_tags: Set<str>,
+    mut unshareable_classes: Set<str>,
+) {
+    let rflags = pack_rule_flags(rule)
+    if !has_attr_content_func && rule_has_attr_content(rule) {
+        has_attr_content_func = true
+    }
+    let n_sels = rule.selectors.len()
+    let is_multi_sel = n_sels > 1
+    for sel_idx in 0..n_sels {
+        let cur_order = order
+        order += 1
+        let sel = rule.selectors[sel_idx]
+        match sel.fast_single {
+            .SingleClass(cls) => {
+                let eidx = entries.len().to_u32()
+                class_buckets.push_entry(cls.clone(), eidx)
+                entries.push(IndexedSelector {
+                    sheet_idx: si
+                    rule_idx: ri
+                    sel_idx: sel_idx.to_u32()
+                    order: cur_order
+                    ancestor_bloom: 0
+                    layer_rank: lr
+                    pseudo_element: sel.pseudo_element
+                    spec_id: sel.spec_id
+                    spec_class: sel.spec_class
+                    spec_tag: sel.spec_tag
+                    fast: .Always
+                    is_multi_sel
+                    rule_flags: rflags
+                })
+                continue
+            }
+            .SingleId(wid) => {
+                let eidx = entries.len().to_u32()
+                id_buckets.push_entry(wid.clone(), eidx)
+                entries.push(IndexedSelector {
+                    sheet_idx: si
+                    rule_idx: ri
+                    sel_idx: sel_idx.to_u32()
+                    order: cur_order
+                    ancestor_bloom: 0
+                    layer_rank: lr
+                    pseudo_element: sel.pseudo_element
+                    spec_id: sel.spec_id
+                    spec_class: sel.spec_class
+                    spec_tag: sel.spec_tag
+                    fast: .Always
+                    is_multi_sel
+                    rule_flags: rflags
+                })
+                continue
+            }
+            .SingleTag(t) => {
+                let eidx = entries.len().to_u32()
+                tag_buckets.push_entry(ascii_lower_fast(t), eidx)
+                entries.push(IndexedSelector {
+                    sheet_idx: si
+                    rule_idx: ri
+                    sel_idx: sel_idx.to_u32()
+                    order: cur_order
+                    ancestor_bloom: 0
+                    layer_rank: lr
+                    pseudo_element: sel.pseudo_element
+                    spec_id: sel.spec_id
+                    spec_class: sel.spec_class
+                    spec_tag: sel.spec_tag
+                    fast: .HtmlTag
+                    is_multi_sel
+                    rule_flags: rflags
+                })
+                continue
+            }
+            .Complex => {}
+        }
+        let n_parts = sel.parts.len()
+        if n_parts == 0 { continue }
+        if selector_has_top_level_never(sel) { continue }
+        index_selector_rightmost(
+            si, ri, sel_idx.to_u32(), cur_order, lr, rflags, is_multi_sel,
+            sel, sel.parts[n_parts - 1].simple,
+            mut entries, mut id_buckets, mut class_buckets, mut tag_buckets,
+            mut attr_buckets, mut root_bucket, mut universal_bucket, mut host_bucket,
+            mut universal_blocks_sharing, mut class_attr_blocks_sharing,
+            mut has_any_attr_selector, mut has_ancestor_pseudo_or_sibling,
+            mut unshareable_tags, mut unshareable_classes,
+        )
+    }
+}
+
+priv fn build_rule_index(sheets: Vec<Stylesheet>, layer_table: LayerRankTable) -> RuleIndex {
+    let est_rules: u64 = 0
+    for si in 0..sheets.len() {
+        est_rules += sheets[si].rules.len()
+    }
+    let entries: Vec<IndexedSelector> = Vec.with_capacity(est_rules + est_rules / 2 + 4)
+    let id_buckets: Map<str, Vec<u32>> = Map.new()
+    let class_buckets: Map<str, Vec<u32>> = Map.new()
+    let tag_buckets: Map<str, Vec<u32>> = Map.new()
+    let attr_buckets: Map<str, Vec<u32>> = Map.new()
+    let root_bucket: Vec<u32> = []
+    let universal_bucket: Vec<u32> = []
+    let host_bucket: Vec<u32> = []
+    let universal_blocks_sharing = false
+    let class_attr_blocks_sharing = false
+    let has_any_attr_selector = false
+    let has_attr_content_func = false
+    let has_ancestor_pseudo_or_sibling = false
+    let unshareable_tags: Set<str> = Set.new()
+    let unshareable_classes: Set<str> = Set.new()
+
+    let order: u64 = 0
+    for si in 0..sheets.len() {
+        for ri in 0..sheets[si].rules.len() {
+            let lr = layer_table.rule_ranks[si][ri]
+            index_rule_selectors(
+                si.to_u32(), ri.to_u32(), lr, sheets[si].rules[ri], mut order,
+                mut entries, mut id_buckets, mut class_buckets, mut tag_buckets,
+                mut attr_buckets, mut root_bucket, mut universal_bucket, mut host_bucket,
+                mut universal_blocks_sharing, mut class_attr_blocks_sharing,
+                mut has_any_attr_selector, mut has_attr_content_func,
+                mut has_ancestor_pseudo_or_sibling,
+                mut unshareable_tags, mut unshareable_classes,
+            )
+        }
+    }
+
+    let has_ancestor_bloom_rules = for e in entries {
+        if e.ancestor_bloom != 0u64 {
+            break true
+        }
+    } else {
+        false
+    }
+
+    RuleIndex {
+        entries
+        id_buckets
+        class_buckets
+        tag_buckets
+        attr_buckets
+        root_bucket
+        universal_bucket
+        host_bucket
+        universal_blocks_sharing
+        class_attr_blocks_sharing
+        has_any_attr_selector
+        has_attr_content_func
+        has_ancestor_pseudo_or_sibling
+        has_ancestor_bloom_rules
+        unshareable_tags
+        unshareable_classes
+    }
+}
+
+priv fn push_matched_rule(
+    mut dst: Vec<MatchedRule>,
+    cand: MatchedRule,
+    is_multi_sel: bool,
+) {
+    if is_multi_sel {
+        for i in 0..dst.len() {
+            if dst[i].context_rank == cand.context_rank
+                && dst[i].sheet_idx == cand.sheet_idx
+                && dst[i].rule_idx == cand.rule_idx
+            {
+                if compare_spec_order(cand, dst[i]) == .Greater {
+                    dst[i] = cand
+                }
+                return
+            }
+        }
+    }
+    dst.push(cand)
+}
+
+priv fn eval_index_bucket(
+    dom: html.Arena,
+    id: html.NodeId,
+    is_html_ns: bool,
+    ancestor_bloom: u64,
+    sheets: Vec<Stylesheet>,
+    index: RuleIndex,
+    bucket: Vec<u32>,
+    context_rank: u8,
+    match_ctx: MatchCtx,
+    containers: Vec<ContainerAncestor>,
+    media: MediaContext,
+    allow_fast: bool,
+    mut matched: Vec<MatchedRule>,
+    mut matched_before: Vec<MatchedRule>,
+    mut matched_after: Vec<MatchedRule>,
+    mut matched_first_line: Vec<MatchedRule>,
+) {
+    for bi in 0..bucket.len() {
+        let entry = index.entries[bucket[bi].to_u64()]
+        if entry.ancestor_bloom != 0 && (ancestor_bloom & entry.ancestor_bloom) != entry.ancestor_bloom {
+            continue
+        }
+        let si = entry.sheet_idx.to_u64()
+        let ri = entry.rule_idx.to_u64()
+        if (entry.rule_flags & 64u8) != 0 {
+            if !eval_container_queries(sheets[si].rules[ri].container_queries, containers, media) {
+                continue
+            }
+        }
+        let is_match = if allow_fast {
+            match entry.fast {
+                .Always => true
+                .HtmlTag => if is_html_ns {
+                    true
+                } else {
+                    selector_matches_ctx(dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx)
+                }
+                .SkipRightmost => selector_matches_skip_rightmost_ctx(
+                    dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx,
+                )
+                .HtmlTagSkipRightmost => if is_html_ns {
+                    selector_matches_skip_rightmost_ctx(
+                        dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx,
+                    )
+                } else {
+                    selector_matches_ctx(dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx)
+                }
+                .CheckTagOnly => {
+                    let sel = sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()]
+                    if dom.nodes[id.index()].kind is .Element(el) {
+                        if sel.parts[0].simple.tag is .Some(t) {
+                            tag_matches_element(el, t)
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                }
+                .CheckTagSkipRightmost => {
+                    let sel = sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()]
+                    let last_p = sel.parts.len() - 1
+                    let tag_ok = if dom.nodes[id.index()].kind is .Element(el) {
+                        if sel.parts[last_p].simple.tag is .Some(t) {
+                            tag_matches_element(el, t)
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                    tag_ok && selector_matches_skip_rightmost_ctx(dom, id, sel, match_ctx)
+                }
+                .None => selector_matches_ctx(dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx)
+            }
+        } else {
+            selector_matches_ctx(dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx)
+        }
+        if is_match {
+            let cand = MatchedRule {
+                context_rank
+                rule_flags: entry.rule_flags
+                layer_rank: entry.layer_rank
+                spec_id: entry.spec_id
+                spec_class: entry.spec_class
+                spec_tag: entry.spec_tag
+                order: entry.order
+                sheet_idx: entry.sheet_idx
+                rule_idx: entry.rule_idx
+            }
+            match entry.pseudo_element {
+                .None => push_matched_rule(mut matched, cand, entry.is_multi_sel)
+                .Before => push_matched_rule(mut matched_before, cand, entry.is_multi_sel)
+                .After => push_matched_rule(mut matched_after, cand, entry.is_multi_sel)
+                .FirstLine => push_matched_rule(mut matched_first_line, cand, entry.is_multi_sel)
+            }
+        }
+    }
+}
+
+priv fn match_index_for_host(
+    dom: html.Arena,
+    id: html.NodeId,
+    sheets: Vec<Stylesheet>,
+    index: RuleIndex,
+    context_rank: u8,
+    match_ctx: MatchCtx,
+    containers: Vec<ContainerAncestor>,
+    media: MediaContext,
+    mut matched: Vec<MatchedRule>,
+    mut matched_before: Vec<MatchedRule>,
+    mut matched_after: Vec<MatchedRule>,
+    mut matched_first_line: Vec<MatchedRule>,
+) {
+    if index.host_bucket.is_empty() { return }
+    eval_index_bucket(
+        dom, id, false, std.u64.MAX, sheets, index, index.host_bucket, context_rank, match_ctx,
+        containers, media, false,
+        mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+    )
+}
+
+priv fn match_index_for_element(
+    dom: html.Arena,
+    id: html.NodeId,
+    el: html.ElementData,
+    id_attr_idx: Option<u64>,
+    class_attr_idx: Option<u64>,
+    ancestor_bloom: u64,
+    sheets: Vec<Stylesheet>,
+    index: RuleIndex,
+    context_rank: u8,
+    match_ctx: MatchCtx,
+    containers: Vec<ContainerAncestor>,
+    media: MediaContext,
+    mut seen_spans: Vec<(u64, u64)>,
+    mut matched: Vec<MatchedRule>,
+    mut matched_before: Vec<MatchedRule>,
+    mut matched_after: Vec<MatchedRule>,
+    mut matched_first_line: Vec<MatchedRule>,
+) -> u64 {
+    if index.entries.is_empty() {
+        return 0u64
+    }
+    let need_bloom = index.has_ancestor_bloom_rules && dom.nodes[id.index()].first_child.is_some()
+    let self_bloom: u64 = if need_bloom {
+        let sb = bloom_bits_str('t', el.tag, true)
+        if id_attr_idx is .Some(ii) {
+            sb | bloom_bits_str('#', el.attrs[ii].value, false)
+        } else {
+            sb
+        }
+    } else {
+        0u64
+    }
+    let is_html_ns = is_html_namespace(el.r#namespace)
+
+    // 1. `#id` bucket
+    if !index.id_buckets.is_empty() {
+        if id_attr_idx is .Some(ii) {
+            if index.id_buckets.get_view_str(el.attrs[ii].value) is .Some(bucket) {
+                eval_index_bucket(
+                    dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
+                    containers, media, true,
+                    mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+                )
+            }
+        }
+    }
+
+    // 2. `.class` buckets (zero-alloc whitespace scan + duplicate-token guard + bloom bits)
+    if class_attr_idx is .Some(ci) {
+        let raw_cls = el.attrs[ci].value
+        let cb: [u8] = raw_cls
+        let cn = cb.len()
+        let has_cls_buckets = !index.class_buckets.is_empty()
+        if has_cls_buckets { seen_spans.clear() }
+        let k: u64 = 0
+        while k < cn {
+            while k < cn && is_ws(cb[k]) { k += 1 }
+            if k >= cn { break }
+            let start = k
+            while k < cn && !is_ws(cb[k]) { k += 1 }
+            if need_bloom {
+                self_bloom = self_bloom | bloom_bits_bytes('.', cb, start, k, false)
+            }
+            if has_cls_buckets {
+                let dup = for si in 0..seen_spans.len() {
+                    let sp = seen_spans[si]
+                    if sp.1 - sp.0 == k - start {
+                        let same = for j in 0..(k - start) {
+                            if cb[sp.0 + j] != cb[start + j] { break false }
+                        } else {
+                            true
+                        }
+                        if same { break true }
+                    }
+                } else {
+                    false
+                }
+                if dup { continue }
+                seen_spans.push((start, k))
+                let tok: view str = raw_cls[start..k]
+                if index.class_buckets.get_view_str(tok) is .Some(bucket) {
+                    eval_index_bucket(
+                        dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
+                        containers, media, true,
+                        mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+                    )
+                }
+            }
+        }
+    }
+
+    // 3. `tag` bucket
+    if !index.tag_buckets.is_empty() {
+        if !has_ascii_upper(el.tag) {
+            if index.tag_buckets.get_view_str(el.tag) is .Some(bucket) {
+                eval_index_bucket(
+                    dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
+                    containers, media, true,
+                    mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+                )
+            }
+        } else {
+            let ltag = html.ascii_lower(el.tag)
+            if index.tag_buckets.get_view_str(ltag) is .Some(bucket) {
+                eval_index_bucket(
+                    dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
+                    containers, media, true,
+                    mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+                )
+            }
+        }
+    }
+
+    // 4. `[attr]` buckets (only scanned when stylesheet contains attr-only rules)
+    if !index.attr_buckets.is_empty() && !el.attrs.is_empty() {
+        for ai in 0..el.attrs.len() {
+            let aname = el.attrs[ai].name
+            let dup = for prev in 0..ai {
+                if html.eq_ignore_ascii_case(el.attrs[prev].name, aname) { break true }
+            } else {
+                false
+            }
+            if dup { continue }
+            if !has_ascii_upper(aname) {
+                if index.attr_buckets.get_view_str(aname) is .Some(bucket) {
+                    eval_index_bucket(
+                        dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
+                        containers, media, true,
+                        mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+                    )
+                }
+            } else {
+                let lname = html.ascii_lower(aname)
+                if index.attr_buckets.get_view_str(lname) is .Some(bucket) {
+                    eval_index_bucket(
+                        dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
+                        containers, media, true,
+                        mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+                    )
+                }
+            }
+        }
+    }
+
+    // 5. `:root` bucket
+    if !index.root_bucket.is_empty() && is_root_element(dom, id) {
+        eval_index_bucket(
+            dom, id, is_html_ns, ancestor_bloom, sheets, index, index.root_bucket, context_rank, match_ctx,
+            containers, media, true,
+            mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+        )
+    }
+
+    // 6. Universal / complex pseudo bucket
+    if !index.universal_bucket.is_empty() {
+        eval_index_bucket(
+            dom, id, is_html_ns, ancestor_bloom, sheets, index, index.universal_bucket, context_rank, match_ctx,
+            containers, media, true,
+            mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+        )
+    }
+    self_bloom
+}
+
+@derive(Copy)
+priv struct ScopeStackItem {
+    id: html.NodeId
+    ancestor_bloom: u64
+    from_start: i64
+    from_end: i64
+    container_depth: u32 = 0
+}
+
+priv fn push_children_with_sib_indices(
+    dom: html.Arena,
+    parent_idx: u64,
+    child_bloom: u64,
+    child_container_depth: u32,
+    need_sib_indices: bool,
+    mut stack: Vec<ScopeStackItem>,
+) {
+    if !need_sib_indices {
+        let kcur = dom.nodes[parent_idx].last_child
+        while kcur is .Some(kid) {
+            stack.push(ScopeStackItem {
+                id: kid
+                ancestor_bloom: child_bloom
+                from_start: 0
+                from_end: 0
+                container_depth: child_container_depth
+            })
+            kcur = dom.nodes[kid.index()].prev_sibling
+        }
+        return
+    }
+    let push_start = stack.len()
+    let elem_count: i64 = 0
+    let kcur = dom.nodes[parent_idx].last_child
+    while kcur is .Some(kid) {
+        let fe: i64 = if dom.nodes[kid.index()].kind is .Element(_) {
+            elem_count += 1
+            elem_count
+        } else {
+            0
+        }
+        stack.push(ScopeStackItem {
+            id: kid
+            ancestor_bloom: child_bloom
+            from_start: 0
+            from_end: fe
+            container_depth: child_container_depth
+        })
+        kcur = dom.nodes[kid.index()].prev_sibling
+    }
+    if elem_count > 0 {
+        for si in push_start..stack.len() {
+            let fe = stack[si].from_end
+            if fe > 0 {
+                stack[si].from_start = elem_count + 1 - fe
+            }
+        }
+    }
+}
+
+/// Match a batch of selector strings (e.g. layout-extra CSS rules) against every element in `dom`
+/// in a single indexed DOM traversal instead of running `query_selector_all` per rule.
+/// Returns pairs `(dom_node_index, rule_index)` for each matching `(node, selector)` pair.
+@derive(Copy, Eq)
+pub struct IndexedSelectorHit {
+    pub dom_index: u64
+    pub selector_index: u64
+    pub spec_packed: u64
+}
+
+pub fn match_selector_batch_indexed(
+    dom: html.Arena,
+    selectors: Vec<str>,
+) -> Vec<IndexedSelectorHit> {
+    if selectors.is_empty() || dom.nodes.is_empty() { return [] }
+    let out: Vec<IndexedSelectorHit> = Vec.with_capacity(64)
+    let rules: Vec<Rule> = []
+    let rule_to_input: Vec<u64> = []
+    let rule_ranks_inner: Vec<u32> = []
+    for si in 0..selectors.len() {
+        let raw = selectors[si]
+        if raw.contains("::") { continue }
+        if parse_selector_list_strict(raw) is .Ok(parsed_list) {
+            let kept: Vec<ComplexSelector> = []
+            for cs in move parsed_list {
+                if cs.pseudo_element == .None {
+                    kept.push(move cs)
+                }
+            }
+            if !kept.is_empty() {
+                rules.push(Rule { selectors: move kept, declarations: [] })
+                rule_to_input.push(si)
+                rule_ranks_inner.push(0)
+            }
+        }
+    }
+    if rules.is_empty() { return out }
+    let sheets: Vec<Stylesheet> = [Stylesheet { rules: move rules }]
+    let lt = LayerRankTable { rule_ranks: [move rule_ranks_inner], unlayered_rank: 0 }
+    let index = build_rule_index(sheets, lt)
+    if index.entries.is_empty() { return out }
+
+    let root = html.ROOT_NODE
+    let stack: Vec<ScopeStackItem> = []
+    push_children_with_sib_indices(
+        dom, root.index(), 0u64, 0, index.has_ancestor_pseudo_or_sibling, mut stack,
+    )
+    let seen_spans: Vec<(u64, u64)> = []
+    let matched: Vec<MatchedRule> = []
+    let dummy_b: Vec<MatchedRule> = []
+    let dummy_a: Vec<MatchedRule> = []
+    let dummy_f: Vec<MatchedRule> = []
+    let empty_containers: Vec<ContainerAncestor> = []
+    let default_media = MediaContext {}
+
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let item = stack[last]
+        stack.truncate(last)
+        let cid = item.id
+        let next_bloom = item.ancestor_bloom
+        if dom.nodes[cid.index()].kind is .Element(el) {
+            let id_idx: Option<u64> = .None
+            let cls_idx: Option<u64> = .None
+            for ai in 0..el.attrs.len() {
+                let an = el.attrs[ai].name
+                if id_idx.is_none() && (an == "id" || html.eq_ignore_ascii_case(an, "id")) {
+                    id_idx = .Some(ai)
+                } else if cls_idx.is_none() && (an == "class" || html.eq_ignore_ascii_case(an, "class")) {
+                    cls_idx = .Some(ai)
+                }
+            }
+            let ctx = MatchCtx {
+                cached_sib_node: .Some(cid)
+                cached_from_start: item.from_start
+                cached_from_end: item.from_end
+            }
+            matched.clear()
+            let self_bloom = match_index_for_element(
+                dom, cid, el, id_idx, cls_idx, item.ancestor_bloom, sheets, index, 1, ctx,
+                empty_containers, default_media,
+                mut seen_spans, mut matched, mut dummy_b, mut dummy_a, mut dummy_f,
+            )
+            next_bloom = item.ancestor_bloom | self_bloom
+            for mr in matched {
+                let packed: u64 = (std.num.min(mr.spec_id.to_u64(), 65535) << 32)
+                    | (std.num.min(mr.spec_class.to_u64(), 65535) << 16)
+                    | std.num.min(mr.spec_tag.to_u64(), 65535)
+                out.push(IndexedSelectorHit {
+                    dom_index: cid.index()
+                    selector_index: rule_to_input[mr.rule_idx.to_u64()]
+                    spec_packed: packed
+                })
+            }
+        }
+        if dom.nodes[cid.index()].last_child.is_some() {
+            push_children_with_sib_indices(
+                dom, cid.index(), next_bloom, 0, index.has_ancestor_pseudo_or_sibling, mut stack,
+            )
+        }
+    }
+    out
+}
+
