@@ -199,9 +199,7 @@ priv fn install_s12_dom_extensions(mut heap: Heap, sym_tag: SymId) {
         bind_builtin_method(mut heap, el_proto, "assignedNodes", NAT_S12_SLOT_ASSIGNED_NODES, 0)
         bind_builtin_method(mut heap, el_proto, "assignedElements", NAT_S12_SLOT_ASSIGNED_ELEMENTS, 0)
         bind_builtin_getter(mut heap, el_proto, "assignedSlot", NAT_S12_ASSIGNED_SLOT_GET)
-        bind_builtin_method(mut heap, el_proto, "scrollTo", NAT_S12_EL_SCROLL_TO, 0)
-        bind_builtin_method(mut heap, el_proto, "scroll", NAT_S12_EL_SCROLL_TO, 0)
-        bind_builtin_method(mut heap, el_proto, "scrollBy", NAT_S12_EL_SCROLL_BY, 0)
+        // Note: scrollTo / scroll / scrollBy are bound by vm.blood (NAT_EL_SCROLL_TO/BY) with full writing-mode & scroll_states support.
     }
 
     // HTMLElement.prototype extensions: innerText, outerText
@@ -1375,6 +1373,14 @@ priv fn s12_build_composed_path_for(
 // innerText & outerText (HTML spec rendered text collection + setters)
 // =========================================================================
 
+priv fn dom_node_is_html_el(dom: html.Arena, nid: html.NodeId) -> bool {
+    if nid.index() >= dom.nodes.len() { return false }
+    if dom.nodes[nid.index()].kind is .Element(el) {
+        return el.r#namespace.is_empty() || el.r#namespace == "http://www.w3.org/1999/xhtml"
+    }
+    false
+}
+
 priv fn s12_is_never_rendered_svg_tag(tag: str) -> bool {
     let l = std.text.ascii_lower_str(tag)
     l == "defs" || l == "pattern" || l == "mask" || l == "clippath"
@@ -1384,9 +1390,44 @@ priv fn s12_is_never_rendered_svg_tag(tag: str) -> bool {
 }
 
 priv fn s12_is_never_rendered_html_tag(tag: str) -> bool {
-    tag == "script" || tag == "style" || tag == "template" || tag == "noscript"
-        || tag == "head" || tag == "title" || tag == "meta" || tag == "link"
-        || tag == "rp" || tag == "iframe" || tag == "noembed" || tag == "noframes"
+    tag == "template" || tag == "noscript" || tag == "iframe" || tag == "noembed" || tag == "noframes"
+}
+
+priv fn s12_has_svg_text_ancestor(dom: html.Arena, nid: html.NodeId) -> bool {
+    let cur: Option<html.NodeId> = .Some(nid)
+    let guard: u32 = 0
+    while cur is .Some(cn) && guard < 128 {
+        guard += 1
+        if cn.index() >= dom.nodes.len() { break }
+        if dom.nodes[cn.index()].kind is .Element(el) {
+            if el.r#namespace != "http://www.w3.org/2000/svg" { return false }
+            let t = std.text.ascii_lower_str(el.tag)
+            if t == "text" { return true }
+            if t == "svg" { return false }
+        }
+        cur = dom.nodes[cn.index()].parent
+    }
+    false
+}
+
+priv fn s12_effective_lang_is_turkic(dom: html.Arena, nid: html.NodeId) -> bool {
+    let cur: Option<html.NodeId> = .Some(nid)
+    let guard: u32 = 0
+    while cur is .Some(cn) && guard < 128 {
+        guard += 1
+        if cn.index() >= dom.nodes.len() { break }
+        if dom.nodes[cn.index()].kind is .Element(el) {
+            if el.attr("lang") is .Some(lv) {
+                let l = std.text.ascii_lower_str(lv.trim())
+                if l == "tr" || l == "az" || l.starts_with("tr-") || l.starts_with("az-") {
+                    return true
+                }
+                if !l.is_empty() { return false }
+            }
+        }
+        cur = dom.nodes[cn.index()].parent
+    }
+    false
 }
 
 priv fn s12_is_replaced_inline_tag(tag: str) -> bool {
@@ -1449,18 +1490,24 @@ priv fn s12_effective_display(vm: Vm, dom: html.Arena, nid: html.NodeId) -> str 
 
 priv fn s12_effective_white_space(vm: Vm, dom: html.Arena, nid: html.NodeId) -> str {
     let cs = std.text.ascii_lower_str(compute_element_css_prop(vm, dom, nid, .None, "white-space").trim())
-    if !cs.is_empty() && cs != "initial" && cs != "unset" && cs != "inherit" {
+    if !cs.is_empty() && cs != "normal" && cs != "initial" && cs != "unset" && cs != "inherit" {
         return cs
     }
-    // Walk ancestors for inherited white-space or UA default (<pre>, <textarea>, <xmp>)
+    // Walk ancestors for UA default (<pre>, <textarea>, <xmp>, <listing>, <plaintext>)
     let cur: Option<html.NodeId> = .Some(nid)
     let guard: u32 = 0
     while cur is .Some(cn) && guard < 128 {
         guard += 1
         if cn.index() >= dom.nodes.len() { break }
         if dom.nodes[cn.index()].kind is .Element(el) {
+            if el.attr("style") is .Some(st) {
+                let stl = std.text.ascii_lower_str(st)
+                if stl.contains("white-space") && stl.contains("normal") {
+                    return "normal"
+                }
+            }
             let v = std.text.ascii_lower_str(compute_element_css_prop(vm, dom, cn, .None, "white-space").trim())
-            if !v.is_empty() && v != "initial" && v != "unset" && v != "inherit" {
+            if !v.is_empty() && v != "normal" && v != "initial" && v != "unset" && v != "inherit" {
                 return v
             }
             let tag = std.text.ascii_lower_str(el.tag)
@@ -1536,12 +1583,37 @@ priv fn s12_is_element_being_rendered(vm: Vm, dom: html.Arena, nid: html.NodeId)
     true
 }
 
-priv fn s12_apply_text_transform(s: str, tt: str, at_word_start: bool) -> (str, bool) {
+priv fn s12_apply_text_transform_lang(s: str, tt: str, at_word_start: bool, is_turkic: bool) -> (str, bool) {
     if tt == "none" || tt.is_empty() {
         return (s.clone(), at_word_start)
     }
     if tt == "uppercase" {
-        return (std.text.ascii_upper_str(s), at_word_start)
+        let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+        let i: u64 = 0
+        while i < s.len() {
+            let b = s.byte(i)
+            // UTF-8 ß (U+00DF = 0xC3 0x9F) -> "SS"
+            if b == 0xC3u8 && i + 1 < s.len() && s.byte(i + 1) == 0x9Fu8 {
+                out.push_str("SS")
+                i += 2
+            } else if is_turkic && b == 'i' {
+                // Turkish dotted uppercase İ (U+0130 = 0xC4 0xB0)
+                out.push_byte(0xC4u8)
+                out.push_byte(0xB0u8)
+                i += 1
+            } else if is_turkic && b == 0xC4u8 && i + 1 < s.len() && s.byte(i + 1) == 0xB1u8 {
+                // Turkish dotless lowercase ı (U+0131 = 0xC4 0xB1) -> 'I'
+                out.push_byte('I')
+                i += 2
+            } else if b >= 'a' && b <= 'z' {
+                out.push_byte(b - 32u8)
+                i += 1
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        }
+        return (out.to_str() ?? std.text.ascii_upper_str(s), at_word_start)
     }
     if tt == "lowercase" {
         return (std.text.ascii_lower_str(s), at_word_start)
@@ -1571,8 +1643,13 @@ priv fn s12_apply_text_transform(s: str, tt: str, at_word_start: bool) -> (str, 
     (s.clone(), at_word_start)
 }
 
+priv fn s12_apply_text_transform(s: str, tt: str, at_word_start: bool) -> (str, bool) {
+    s12_apply_text_transform_lang(s, tt, at_word_start, false)
+}
+
 priv enum InnerTextItem {
     Text(str)
+    PreservedText(str)
     ReqBreak(u32)
     HardBreak
     Tab
@@ -1602,15 +1679,29 @@ priv fn s12_collect_rendered_items(
     match dom.nodes[nid.index()].kind {
         .Text(raw) => {
             let parent = dom.nodes[nid.index()].parent ?? nid
+            if dom.nodes[parent.index()].kind is .Element(pel) {
+                if pel.r#namespace == "http://www.w3.org/2000/svg" && !s12_has_svg_text_ancestor(dom, parent) {
+                    return
+                }
+                let pdisp = s12_effective_display(vm, dom, parent)
+                if (pdisp == "table" || pdisp == "inline-table" || pdisp == "table-row-group"
+                    || pdisp == "table-header-group" || pdisp == "table-footer-group"
+                    || pdisp == "table-row" || pdisp == "table-column-group" || pdisp == "table-column")
+                    && raw.trim().is_empty()
+                {
+                    return
+                }
+            }
             let vis = s12_effective_visibility(vm, dom, parent)
             if vis == "hidden" || vis == "collapse" { return }
             let ws = s12_effective_white_space(vm, dom, parent)
             let tt = s12_effective_text_transform(vm, dom, parent)
-            let (tx, _) = s12_apply_text_transform(raw, tt, true)
+            let is_tr = s12_effective_lang_is_turkic(dom, parent)
+            let (tx, _) = s12_apply_text_transform_lang(raw, tt, true, is_tr)
             let preserve_ws = ws == "pre" || ws == "pre-wrap" || ws == "break-spaces"
             let preserve_nl = preserve_ws || ws == "pre-line"
             if preserve_ws {
-                // Convert \r\n and \r to \n, keep all spaces & tabs
+                // Convert \r\n and \r to \n, keep all spaces & tabs verbatim
                 let buf = std.bytes.Bytes.with_capacity(tx.len())
                 let i: u64 = 0
                 while i < tx.len() {
@@ -1624,7 +1715,7 @@ priv fn s12_collect_rendered_items(
                     }
                 }
                 let s = buf.to_str() ?? ""
-                if !s.is_empty() { items.push(.Text(s)) }
+                if !s.is_empty() { items.push(.PreservedText(s)) }
             } else if preserve_nl {
                 // pre-line: preserve \n, collapse runs of spaces/tabs to single ' ', strip spaces around \n
                 let buf = std.bytes.Bytes.with_capacity(tx.len())
@@ -1682,15 +1773,16 @@ priv fn s12_collect_rendered_items(
             let tag = std.text.ascii_lower_str(el.tag)
             let is_svg = el.r#namespace == "http://www.w3.org/2000/svg"
             if is_svg && s12_is_never_rendered_svg_tag(tag) { return }
+            if !is_svg && tag == "iframe" { return }
             if !is_svg && s12_is_never_rendered_html_tag(tag) && !is_root { return }
             let disp = s12_effective_display(vm, dom, nid)
             if disp == "none" && !is_root { return }
 
             if tag == "br" && !is_svg {
-                items.push(.HardBreak)
+                if !is_root { items.push(.HardBreak) }
                 return
             }
-            // <select> renders selected/option text only when not empty; <textarea>/<input>/<canvas>/<img> don't render child text
+            // Replaced elements don't render child text
             if !is_svg && (tag == "input" || tag == "textarea" || tag == "canvas" || tag == "img" || tag == "video" || tag == "audio" || tag == "object") {
                 if s12_is_block_display(disp) {
                     items.push(.ReqBreak(1))
@@ -1700,37 +1792,99 @@ priv fn s12_collect_rendered_items(
                 return
             }
             if !is_svg && tag == "select" {
-                // Collect option elements
-                let opts = dom.get_elements_by_tag_name(nid, "option")
-                for oid in opts {
-                    let opt_disp = s12_effective_display(vm, dom, oid)
-                    if opt_disp == "none" { continue }
-                    let otxt = dom.text_content(oid).trim()
-                    if !otxt.is_empty() {
-                        items.push(.ReqBreak(1))
-                        items.push(.Text(otxt))
-                        items.push(.ReqBreak(1))
+                // Inside <select>, only descendant <option> and <optgroup> (containing <option>) render text
+                let stack: Vec<html.NodeId> = []
+                let direct_kids = dom.children_ids(nid)
+                let ki = direct_kids.len()
+                while ki > 0 {
+                    ki -= 1
+                    stack.push(direct_kids[ki])
+                }
+                let guard_sel: u32 = 0
+                while !stack.is_empty() && guard_sel < 2048 {
+                    guard_sel += 1
+                    let .Some(cid) = (try stack.pop()).ok() else { break }
+                    if cid.index() >= dom.nodes.len() { continue }
+                    if dom.nodes[cid.index()].kind is .Element(cel) {
+                        let ctag = std.text.ascii_lower_str(cel.tag)
+                        if ctag == "option" {
+                            s12_collect_rendered_items(vm, dom, cid, false, depth + 1, mut items)
+                        } else if ctag == "optgroup" {
+                            let cdisp = s12_effective_display(vm, dom, cid)
+                            if cdisp != "none" {
+                                items.push(.ReqBreak(1))
+                                let gk = dom.children_ids(cid)
+                                let gj = gk.len()
+                                while gj > 0 {
+                                    gj -= 1
+                                    stack.push(gk[gj])
+                                }
+                            }
+                        } else {
+                            let cdisp = s12_effective_display(vm, dom, cid)
+                            if cdisp != "none" {
+                                let gk = dom.children_ids(cid)
+                                let gj = gk.len()
+                                while gj > 0 {
+                                    gj -= 1
+                                    stack.push(gk[gj])
+                                }
+                            }
+                        }
                     }
                 }
                 return
             }
+            if !is_svg && (tag == "optgroup" || tag == "option") {
+                if !is_root { items.push(.ReqBreak(1)) }
+                s12_collect_element_children(vm, dom, nid, depth + 1, mut items)
+                if !is_root { items.push(.ReqBreak(1)) }
+                return
+            }
 
-            let is_p = !is_svg && tag == "p" && disp == "block"
-            let is_block = !is_root && s12_is_block_display(disp)
-            let is_ib = !is_root && s12_is_inline_block_display(disp)
+            let vis = s12_effective_visibility(vm, dom, nid)
+            let is_p = !is_svg && tag == "p" && disp != "none" && vis == "visible"
+            let parent_blockifies = match dom.nodes[nid.index()].parent {
+                .Some(pnid) => {
+                    let pd = s12_effective_display(vm, dom, pnid)
+                    pd == "flex" || pd == "inline-flex" || pd == "grid" || pd == "inline-grid"
+                }
+                .None => false
+            }
+            let fl = std.text.ascii_lower_str(compute_element_css_prop(vm, dom, nid, .None, "float").trim())
+            let pos = std.text.ascii_lower_str(compute_element_css_prop(vm, dom, nid, .None, "position").trim())
+            let is_floated_or_abs = fl == "left" || fl == "right" || fl == "inline-start" || fl == "inline-end"
+                || pos == "absolute" || pos == "fixed"
+            let is_block = !is_root && (s12_is_block_display(disp) || is_floated_or_abs || parent_blockifies)
+            let is_ib = !is_root && !is_block && s12_is_inline_block_display(disp)
             let is_cell = !is_root && disp == "table-cell"
             let req_cnt: u32 = if is_p { 2 } else { 1 }
 
-            if is_block {
+            if is_p && !is_root {
+                items.push(.ReqBreak(2))
+            } else if is_block {
                 items.push(.ReqBreak(req_cnt))
             } else if is_ib {
                 items.push(.InlineBarrier)
             }
 
-            // Collect children: if host has a shadow root, traverse the shadow root; if <slot>, traverse flattened nodes
-            let sub_items: Vec<InnerTextItem> = []
-            if is_ib {
-                // Inline-block collapses internal leading/trailing whitespace independently
+            let fl_tt = std.text.ascii_lower_str(compute_element_css_prop(vm, dom, nid, .Some("::first-line"), "text-transform").trim())
+            let fch_tt = std.text.ascii_lower_str(compute_element_css_prop(vm, dom, nid, .Some("::first-letter"), "text-transform").trim())
+            let own_tt = s12_effective_text_transform(vm, dom, nid)
+            let has_first_line_tt = !fl_tt.is_empty() && fl_tt != "none" && fl_tt != own_tt
+            let has_first_letter_tt = !fch_tt.is_empty() && fch_tt != "none" && fch_tt != own_tt
+
+            let before_len = items.len()
+            if !is_svg && tag == "details" && el.attr("open").is_none() {
+                // Unopened <details> only renders its first <summary> child
+                for cid in dom.children_ids(nid) {
+                    if dom.nodes[cid.index()].kind is .Element(cel) && std.text.ascii_lower_str(cel.tag) == "summary" {
+                        s12_collect_rendered_items(vm, dom, cid, false, depth + 1, mut items)
+                        break
+                    }
+                }
+            } else if is_ib {
+                let sub_items: Vec<InnerTextItem> = []
                 s12_collect_element_children(vm, dom, nid, depth + 1, mut sub_items)
                 let ib_text = s12_finalize_items(sub_items)
                 if !ib_text.is_empty() {
@@ -1739,6 +1893,75 @@ priv fn s12_collect_rendered_items(
                 items.push(.InlineBarrier)
             } else {
                 s12_collect_element_children(vm, dom, nid, depth + 1, mut items)
+            }
+
+            // Apply ::first-line / ::first-letter text-transform to first collected text item
+            if has_first_line_tt || has_first_letter_tt {
+                let w_prop = std.text.ascii_lower_str(compute_element_css_prop(vm, dom, nid, .None, "width").trim())
+                let zero_width = w_prop == "0px" || w_prop == "0"
+                let is_tr = s12_effective_lang_is_turkic(dom, nid)
+                let idx = before_len
+                while idx < items.len() {
+                    match items[idx] {
+                        .Text(ts) => {
+                            if !ts.trim().is_empty() {
+                                let out_s = ts.clone()
+                                if has_first_line_tt {
+                                    if zero_width {
+                                        // Only first word fits on first line
+                                        let sp_idx: u64 = 0
+                                        while sp_idx < out_s.len() && out_s.byte(sp_idx) == ' ' { sp_idx += 1 }
+                                        let word_end = sp_idx
+                                        while word_end < out_s.len() && out_s.byte(word_end) != ' ' { word_end += 1 }
+                                        let head_v: view str = out_s[0..word_end]
+                                        let tail_v: view str = out_s[word_end..out_s.len()]
+                                        let (ht, _) = s12_apply_text_transform_lang(head_v.to_owned(), fl_tt, true, is_tr)
+                                        let combined = ht.clone()
+                                        combined.push(tail_v.to_owned())
+                                        out_s = combined
+                                    } else {
+                                        let (ht, _) = s12_apply_text_transform_lang(out_s, fl_tt, true, is_tr)
+                                        out_s = ht
+                                    }
+                                }
+                                if has_first_letter_tt {
+                                    let fi: u64 = 0
+                                    while fi < out_s.len() && out_s.byte(fi) == ' ' { fi += 1 }
+                                    if fi < out_s.len() {
+                                        let dec = std.text.decode_char(out_s, fi)
+                                        let pre_v: view str = out_s[0..fi]
+                                        let ch_v: view str = out_s[fi..fi + dec.len]
+                                        let post_v: view str = out_s[fi + dec.len..out_s.len()]
+                                        let (ct, _) = s12_apply_text_transform_lang(ch_v.to_owned(), fch_tt, true, is_tr)
+                                        let combined = pre_v.to_owned()
+                                        combined.push(ct)
+                                        combined.push(post_v.to_owned())
+                                        out_s = combined
+                                    }
+                                }
+                                items[idx] = .Text(out_s)
+                                break
+                            }
+                        }
+                        _ => {}
+                    }
+                    idx += 1
+                }
+            }
+
+            // Collapsed <td> inside a visible <tr> still emits a row line break when it produced no text
+            if !is_svg && disp == "table-row" && !is_root && vis == "visible" && items.len() == before_len {
+                let has_collapsed_cell = for cid in dom.children_ids(nid) {
+                    if dom.nodes[cid.index()].kind is .Element(_) {
+                        let cd = s12_effective_display(vm, dom, cid)
+                        if cd == "table-cell" && s12_effective_visibility(vm, dom, cid) == "collapse" {
+                            break true
+                        }
+                    }
+                } else { false }
+                if has_collapsed_cell {
+                    items.push(.ReqBreak(2))
+                }
             }
 
             if is_cell {
@@ -1755,6 +1978,8 @@ priv fn s12_collect_rendered_items(
                     }
                     cur_sib = dom.nodes[sib.index()].next_sibling
                 }
+            } else if is_p && !is_root {
+                items.push(.ReqBreak(2))
             } else if is_block {
                 items.push(.ReqBreak(req_cnt))
             }
@@ -1775,19 +2000,7 @@ priv fn s12_collect_element_children(
     depth: u32,
     mut items: Vec<InnerTextItem>,
 ) {
-    if dom_shadow_root_of_host(vm, dom, nid) is .Some(sr) {
-        for cid in dom.children_ids(sr) {
-            s12_collect_rendered_items(vm, dom, cid, false, depth, mut items)
-        }
-        return
-    }
-    if s12_is_html_slot(dom, nid) && dom_find_shadow_root_of(vm, dom, nid).is_some() {
-        let flat = s12_slot_flattened_nodes(vm, dom, nid, true, 0)
-        for fnid in flat {
-            s12_collect_rendered_items(vm, dom, fnid, false, depth, mut items)
-        }
-        return
-    }
+    // HTML spec: innerText walks light DOM children only (does NOT pierce shadow roots)
     for cid in dom.children_ids(nid) {
         s12_collect_rendered_items(vm, dom, cid, false, depth, mut items)
     }
@@ -1853,8 +2066,29 @@ priv fn s12_finalize_items(items: Vec<InnerTextItem>) -> str {
                 has_emitted_any = true
                 at_line_start = true
             }
+            .PreservedText(s) => {
+                if s.is_empty() { continue }
+                if pending_req_breaks > 0 && has_emitted_any {
+                    for _ in 0..pending_req_breaks { out.push_byte('\n') }
+                    pending_req_breaks = 0
+                }
+                if trailing_collapsible_space {
+                    out.push_byte(' ')
+                    trailing_collapsible_space = false
+                }
+                barrier_after_space = false
+                out.push_str(s)
+                has_emitted_any = true
+                at_line_start = s.ends_with("\n")
+            }
             .Text(s) => {
                 if s.is_empty() { continue }
+                if s == " " {
+                    if !at_line_start || barrier_after_space {
+                        trailing_collapsible_space = true
+                    }
+                    continue
+                }
                 // Handle leading space of s
                 let start: u64 = 0
                 let end = s.len()
@@ -1922,9 +2156,16 @@ priv fn s12_get_inner_text(vm: Vm, dom: html.Arena, nid: html.NodeId) -> str {
     if !s12_is_element_being_rendered(vm, dom, nid) {
         return dom.text_content(nid)
     }
-    // Fast-path for pure `white-space: pre` container with only text children: preserve leading/trailing spaces verbatim
+    // Fast-path for pure `white-space: pre` container with only text children (not <textarea> or <iframe>)
+    let is_replaced_root = match dom.nodes[nid.index()].kind {
+        .Element(rel) => {
+            let rt = std.text.ascii_lower_str(rel.tag)
+            rt == "textarea" || rt == "iframe" || rt == "input" || rt == "canvas" || rt == "img" || rt == "video" || rt == "audio" || rt == "object" || rt == "select"
+        }
+        _ => false
+    }
     let root_ws = s12_effective_white_space(vm, dom, nid)
-    if root_ws == "pre" || root_ws == "pre-wrap" || root_ws == "break-spaces" {
+    if !is_replaced_root && (root_ws == "pre" || root_ws == "pre-wrap" || root_ws == "break-spaces") {
         let all_text = for cid in dom.children_ids(nid) {
             if !(dom.nodes[cid.index()].kind is .Text(_)) {
                 break false
@@ -2269,11 +2510,17 @@ priv fn call_s12_dom_native(
         let .Some(nid) = js_value_to_dom_node(vm, receiver) else {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
         }
+        if !dom_node_is_html_el(dom, nid) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
+        }
         return .Some(.Str(vm.heap.alloc_str(s12_get_inner_text(vm, dom, nid))))
     }
     if native_id == NAT_S12_EL_INNER_TEXT_SET {
         if !has_dom { return .Some(.Undefined) }
         let .Some(nid) = js_value_to_dom_node(vm, receiver) else {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
+        }
+        if !dom_node_is_html_el(dom, nid) {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
         }
         let val = if args.is_empty() { Value.Undefined } else { args[0] }
@@ -2284,6 +2531,9 @@ priv fn call_s12_dom_native(
     if native_id == NAT_S12_EL_OUTER_TEXT_SET {
         if !has_dom { return .Some(.Undefined) }
         let .Some(nid) = js_value_to_dom_node(vm, receiver) else {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
+        }
+        if !dom_node_is_html_el(dom, nid) {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
         }
         let val = if args.is_empty() { Value.Undefined } else { args[0] }
@@ -2490,11 +2740,31 @@ priv fn s12_node_scroll_offset(vm: Vm, dom: html.Arena, nid: html.NodeId) -> (f6
     (sx, sy)
 }
 
-priv fn s12_parse_translate_xy(raw_tf: str) -> (f64, f64) {
+priv fn s12_mul_mat4(a: Vec<f64>, b: Vec<f64>) -> Vec<f64> {
+    // Column-major 4x4 matrix multiply: out = a * b
+    let out: Vec<f64> = []
+    for col in 0..4 {
+        for row in 0..4 {
+            let s = 0.0
+            for k in 0..4 {
+                s += a[k * 4 + row] * b[col * 4 + k]
+            }
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn s12_parse_transform_mat4(raw_tf: str, el_w: f64, el_h: f64) -> Option<Vec<f64>> {
     let low = std.text.ascii_lower_str(raw_tf.trim())
-    if low.is_empty() || low == "none" { return (0.0, 0.0) }
-    let tx = 0.0
-    let ty = 0.0
+    if low.is_empty() || low == "none" { return .None }
+    let cur: Vec<f64> = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let any_tf = false
     let pos: u64 = 0
     while pos < low.len() {
         let tail_v: view str = low[pos..low.len()]
@@ -2511,30 +2781,152 @@ priv fn s12_parse_translate_xy(raw_tf: str) -> (f64, f64) {
         let fn_name = fn_v.to_owned().trim()
         let args_v: view str = tail[(open_rel + 1)..close_rel]
         let args_str = args_v.to_owned().trim()
-        if fn_name.ends_with("translatey") {
-            if css_parse_number_and_unit(args_str) is .Some((nv, u)) && (u == "px" || u.is_empty()) {
-                ty += nv
+        let m: Vec<f64> = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+        let matched = false
+        if fn_name == "matrix" {
+            let parts = args_str.split(",")
+            if parts.len() == 6 {
+                let vals: Vec<f64> = []
+                for p in parts {
+                    if (try std.num.parse_f64(p.trim())).ok() is .Some(v) { vals.push(v) }
+                }
+                if vals.len() == 6 {
+                    m[0] = vals[0]; m[1] = vals[1]
+                    m[4] = vals[2]; m[5] = vals[3]
+                    m[12] = vals[4]; m[13] = vals[5]
+                    matched = true
+                }
             }
-        } else if fn_name.ends_with("translatex") {
-            if css_parse_number_and_unit(args_str) is .Some((nv, u)) && (u == "px" || u.is_empty()) {
-                tx += nv
+        } else if fn_name == "matrix3d" {
+            let parts = args_str.split(",")
+            if parts.len() == 16 {
+                let vals: Vec<f64> = []
+                for p in parts {
+                    if (try std.num.parse_f64(p.trim())).ok() is .Some(v) { vals.push(v) }
+                }
+                if vals.len() == 16 {
+                    m = move vals
+                    matched = true
+                }
             }
-        } else if fn_name.ends_with("translate3d") || fn_name.ends_with("translate") {
+        } else if fn_name == "translatey" {
+            if css_parse_number_and_unit(args_str) is .Some((nv, u)) {
+                if u == "px" || u.is_empty() { m[13] = nv; matched = true }
+                else if u == "%" { m[13] = nv * el_h / 100.0; matched = true }
+            }
+        } else if fn_name == "translatex" {
+            if css_parse_number_and_unit(args_str) is .Some((nv, u)) {
+                if u == "px" || u.is_empty() { m[12] = nv; matched = true }
+                else if u == "%" { m[12] = nv * el_w / 100.0; matched = true }
+            }
+        } else if fn_name == "translatez" {
+            if css_parse_number_and_unit(args_str) is .Some((nv, u)) && (u == "px" || u.is_empty()) {
+                m[14] = nv; matched = true
+            }
+        } else if fn_name == "translate" || fn_name == "translate3d" {
             let parts = args_str.split(",")
             if !parts.is_empty() {
-                if css_parse_number_and_unit(parts[0].trim()) is .Some((nv, u)) && (u == "px" || u.is_empty()) {
-                    tx += nv
+                if css_parse_number_and_unit(parts[0].trim()) is .Some((nv, u)) {
+                    if u == "px" || u.is_empty() { m[12] = nv; matched = true }
+                    else if u == "%" { m[12] = nv * el_w / 100.0; matched = true }
                 }
             }
             if parts.len() >= 2 {
-                if css_parse_number_and_unit(parts[1].trim()) is .Some((nv, u)) && (u == "px" || u.is_empty()) {
-                    ty += nv
+                if css_parse_number_and_unit(parts[1].trim()) is .Some((nv, u)) {
+                    if u == "px" || u.is_empty() { m[13] = nv; matched = true }
+                    else if u == "%" { m[13] = nv * el_h / 100.0; matched = true }
                 }
             }
+            if parts.len() >= 3 {
+                if css_parse_number_and_unit(parts[2].trim()) is .Some((nv, u)) && (u == "px" || u.is_empty()) {
+                    m[14] = nv; matched = true
+                }
+            }
+        } else if fn_name == "scale" {
+            let parts = args_str.split(",")
+            if !parts.is_empty() {
+                if css_parse_number_and_unit(parts[0].trim()) is .Some((nv, u)) {
+                    let sx = if u == "%" { nv / 100.0 } else { nv }
+                    let sy = if parts.len() >= 2 {
+                        match css_parse_number_and_unit(parts[1].trim()) {
+                            .Some((yv, yu)) => if yu == "%" { yv / 100.0 } else { yv }
+                            .None => sx
+                        }
+                    } else { sx }
+                    m[0] = sx; m[5] = sy; matched = true
+                }
+            }
+        } else if fn_name == "scalex" {
+            if css_parse_number_and_unit(args_str) is .Some((nv, u)) {
+                m[0] = if u == "%" { nv / 100.0 } else { nv }; matched = true
+            }
+        } else if fn_name == "scaley" {
+            if css_parse_number_and_unit(args_str) is .Some((nv, u)) {
+                m[5] = if u == "%" { nv / 100.0 } else { nv }; matched = true
+            }
+        } else if fn_name == "rotatex" || fn_name == "rotatey" || fn_name == "rotatez" || fn_name == "rotate" {
+            if css_validate_angle_or_zero(args_str) is .Some(deg) {
+                let rad = deg * std.f64.PI / 180.0
+                let cs = std.f64.cos(rad)
+                let sn = std.f64.sin(rad)
+                if fn_name == "rotatex" {
+                    m[5] = cs; m[6] = sn; m[9] = -sn; m[10] = cs; matched = true
+                } else if fn_name == "rotatey" {
+                    m[0] = cs; m[2] = -sn; m[8] = sn; m[10] = cs; matched = true
+                } else {
+                    m[0] = cs; m[1] = sn; m[4] = -sn; m[5] = cs; matched = true
+                }
+            }
+        } else if fn_name == "perspective" {
+            if css_parse_number_and_unit(args_str) is .Some((nv, u)) && u == "px" && nv > 0.0 {
+                m[11] = -1.0 / nv
+                matched = true
+            }
+        }
+        if matched {
+            cur = s12_mul_mat4(cur, m)
+            any_tf = true
         }
         pos += close_rel + 1
     }
-    (tx, ty)
+    if any_tf { .Some(cur) } else { .None }
+}
+
+priv fn s12_project_rect_mat4(
+    m: Vec<f64>,
+    ox: f64,
+    oy: f64,
+    rx: f64,
+    ry: f64,
+    rw: f64,
+    rh: f64,
+) -> (f64, f64, f64, f64) {
+    let cxs: Vec<f64> = [rx - ox, rx + rw - ox, rx - ox, rx + rw - ox]
+    let cys: Vec<f64> = [ry - oy, ry - oy, ry + rh - oy, ry + rh - oy]
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = -std.f64.INFINITY
+    let max_y = -std.f64.INFINITY
+    for i in 0..4 {
+        let px = cxs[i]
+        let py = cys[i]
+        let tx = m[0] * px + m[4] * py + m[12]
+        let ty = m[1] * px + m[5] * py + m[13]
+        let tw = m[3] * px + m[7] * py + m[15]
+        let denom = if std.f64.abs(tw) > 1e-9 { tw } else { 1.0 }
+        let fx = ox + tx / denom
+        let fy = oy + ty / denom
+        if fx < min_x { min_x = fx }
+        if fy < min_y { min_y = fy }
+        if fx > max_x { max_x = fx }
+        if fy > max_y { max_y = fy }
+    }
+    (min_x, min_y, max_x - min_x, max_y - min_y)
 }
 
 priv fn s12_element_zoom(vm: Vm, dom: html.Arena, nid: html.NodeId) -> f64 {
@@ -2601,8 +2993,10 @@ priv fn s12_element_client_rect(
     let m = dom_compute_element_metrics_mut(mut vm, dom, nid)
     // `m.x` / `m.y` from `layout.compute_element_boxes_with_scroll` already include
     // viewport scroll, ancestor element scroll offsets, `position: fixed`, and `position: sticky`.
-    let tf_dx = 0.0
-    let tf_dy = 0.0
+    let rx = m.x.to_f64()
+    let ry = m.y.to_f64()
+    let rw = m.width.to_f64()
+    let rh = m.height.to_f64()
     let root = dom_get_root_node(vm, dom, nid, true)
     let rules = collect_document_css_rules_for_root(vm, dom, root)
     let cur: Option<html.NodeId> = .Some(nid)
@@ -2611,11 +3005,26 @@ priv fn s12_element_client_rect(
         guard += 1
         if cn.index() >= dom.nodes.len() { break }
         if dom.nodes[cn.index()].kind is .Element(_) {
-            let tf = compute_element_css_prop_inner(vm, dom, cn, .None, "transform", rules, 0)
+            let cmap_tf = css_collect_element_cascaded_map(dom, cn, .None, rules)
+            let raw_tf = (cmap_tf.lookup("transform") ?? "").trim()
+            let tf = if !raw_tf.is_empty() && raw_tf.contains("%") {
+                raw_tf
+            } else {
+                compute_element_css_prop_inner(vm, dom, cn, .None, "transform", rules, 0)
+            }
             if !tf.is_empty() && tf != "none" {
-                let (dx, dy) = s12_parse_translate_xy(tf)
-                tf_dx += dx
-                tf_dy += dy
+                let cm = if cn == nid { m } else { dom_compute_element_metrics_mut(mut vm, dom, cn) }
+                let cw = cm.width.to_f64()
+                let ch = cm.height.to_f64()
+                if s12_parse_transform_mat4(tf, cw, ch) is .Some(mat) {
+                    let ox = cm.x.to_f64() + cw * 0.5
+                    let oy = cm.y.to_f64() + ch * 0.5
+                    let (nx, ny, nw, nh) = s12_project_rect_mat4(mat, ox, oy, rx, ry, rw, rh)
+                    rx = nx
+                    ry = ny
+                    rw = nw
+                    rh = nh
+                }
             }
         }
         if dom.nodes[cn.index()].parent is .Some(p) {
@@ -2626,11 +3035,9 @@ priv fn s12_element_client_rect(
             cur = .None
         }
     }
-    let vx = m.x.to_f64() + tf_dx - vm.scroll_x
-    let vy = m.y.to_f64() + tf_dy - vm.scroll_y
-    let w = m.width.to_f64()
-    let h = m.height.to_f64()
-    (vx, vy, w, h)
+    let vx = rx - vm.scroll_x
+    let vy = ry - vm.scroll_y
+    (vx, vy, rw, rh)
 }
 
 priv fn s12_dict_opt(

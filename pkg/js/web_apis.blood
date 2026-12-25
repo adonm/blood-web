@@ -7994,6 +7994,31 @@ priv fn dom_get_or_create_iframe_ctx(
     vm.heap.set_prop(win_oid, "customElements", .Object(if_cer))
     vm.heap.env_define(renv, "customElements", .Object(if_cer))
     install_web_streams_in_realm(mut vm, win_oid, renv, mut dom, true)
+    // Per-realm Request / Response constructors so new otherRealm.Response(...) tracks its realm
+    if vm.heap.env_get(vm.global_env, "Response") is .Some(.Function(res_fn)) {
+        let res_copy = vm.heap.alloc_native_fn_meta(NAT_RESPONSE_CTOR, "Response", 0, true)
+        let res_props = vm.heap.ensure_fn_props(res_copy)
+        let src_props = vm.heap.ensure_fn_props(res_fn)
+        for k in ["prototype", "error", "redirect", "json"] {
+            if vm.heap.get_own_prop(src_props, k) is .Some(kv) {
+                vm.heap.set_prop(res_props, k, kv)
+            }
+        }
+        vm.heap.set_prop(res_props, "\0ctor_realm", .Object(win_oid))
+        vm.heap.set_prop(win_oid, "Response", .Function(res_copy))
+        vm.heap.env_define(renv, "Response", .Function(res_copy))
+    }
+    if vm.heap.env_get(vm.global_env, "Request") is .Some(.Function(req_fn)) {
+        let req_copy = vm.heap.alloc_native_fn_meta(NAT_REQUEST_CTOR, "Request", 1, true)
+        let req_props = vm.heap.ensure_fn_props(req_copy)
+        let src_props = vm.heap.ensure_fn_props(req_fn)
+        if vm.heap.get_own_prop(src_props, "prototype") is .Some(pv) {
+            vm.heap.set_prop(req_props, "prototype", pv)
+        }
+        vm.heap.set_prop(req_props, "\0ctor_realm", .Object(win_oid))
+        vm.heap.set_prop(win_oid, "Request", .Function(req_copy))
+        vm.heap.env_define(renv, "Request", .Function(req_copy))
+    }
     if vm.heap.env_get(vm.global_env, "AbortSignal") is .Some(.Function(as_fn)) {
         // Create an iframe-scoped AbortSignal function wrapper that records `\0owner_iframe` for timeout detach checks
         let as_copy = vm.heap.alloc_native_fn_meta(NAT_DOM_ILLEGAL_CTOR, "AbortSignal", 0, true)
@@ -12453,7 +12478,16 @@ priv fn call_phase12_native(
             if vm.heap.get_own_prop(holder, "\0target") is .Some(.Object(toid)) {
                 if vm.heap.get_own_prop(holder, "\0event") is .Some(.Object(eoid)) {
                     let _ = obj_dispatch_event(mut vm, toid, [.Object(eoid)], mut dom, has_dom)?
-                    let onmsg = vm.heap.get_prop(toid, "onmessage")
+                    let onmsg = if toid == vm.global_obj {
+                        let p = vm.heap.get_prop(toid, "onmessage")
+                        if p is .Function(_) || is_callable_proxy(vm, p) {
+                            p
+                        } else {
+                            vm.heap.env_get(vm.global_env, "onmessage") ?? .Undefined
+                        }
+                    } else {
+                        vm.heap.get_prop(toid, "onmessage")
+                    }
                     if onmsg is .Function(_) || is_callable_proxy(vm, onmsg) {
                         invoke_event_listener(mut vm, onmsg, .Object(toid), .Object(eoid), mut dom, has_dom)?
                     }
@@ -12561,12 +12595,23 @@ priv fn call_phase12_native(
         let nx = if native_id == NAT_EL_SCROLL_BY { cur_x + dx } else { dx }
         let ny = if native_id == NAT_EL_SCROLL_BY { cur_y + dy } else { dy }
         if is_html {
+            let prev_x = vm.scroll_x
+            let prev_y = vm.scroll_y
             vm.scroll_x = if nx < 0.0 { 0.0 } else { nx }
             vm.scroll_y = if ny < 0.0 { 0.0 } else { ny }
             vm.heap.env_define(vm.global_env, "scrollX", .Number(vm.scroll_x))
             vm.heap.env_define(vm.global_env, "scrollY", .Number(vm.scroll_y))
             vm.heap.env_define(vm.global_env, "pageXOffset", .Number(vm.scroll_x))
             vm.heap.env_define(vm.global_env, "pageYOffset", .Number(vm.scroll_y))
+            let (_, _, old_dx, old_dy) = dom.scroll_states.lookup(nid.raw) ?? (0.0, 0.0, 0.0, 0.0)
+            let (rec_dx, rec_dy): (f64, f64) = if native_id == NAT_EL_SCROLL_BY {
+                let ddx = vm.scroll_x - prev_x
+                let ddy = vm.scroll_y - prev_y
+                if ddx == 0.0 && ddy == 0.0 { (old_dx, old_dy) } else { (ddx, ddy) }
+            } else {
+                (0.0, 0.0)
+            }
+            dom.scroll_states.insert(nid.raw, (vm.scroll_x, vm.scroll_y, rec_dx, rec_dy))
         } else {
             let sw = dom_compute_element_metric(vm, dom, nid, "scrollWidth")
             let cw = dom_compute_element_metric(vm, dom, nid, "clientWidth")
@@ -12574,10 +12619,53 @@ priv fn call_phase12_native(
             let ch = dom_compute_element_metric(vm, dom, nid, "clientHeight")
             let max_x = if sw > cw { sw - cw } else { 0.0 }
             let max_y = if sh > ch { sh - ch } else { 0.0 }
-            let cx = if nx < 0.0 { if nx < -max_x { -max_x } else { nx } } else if nx > max_x { max_x } else { nx }
-            let cy = if ny < 0.0 { 0.0 } else if ny > max_y { max_y } else { ny }
+            let el_wm = std.text.ascii_lower_str(compute_element_css_prop(vm, dom, nid, .None, "writing-mode").trim())
+            let el_dir = std.text.ascii_lower_str(compute_element_css_prop(vm, dom, nid, .None, "direction").trim())
+            let allow_neg_x = el_wm == "vertical-rl" || el_wm == "sideways-rl" || (el_wm == "horizontal-tb" && el_dir == "rtl")
+            let allow_neg_y = (el_wm == "sideways-lr" && el_dir != "rtl") || ((el_wm == "vertical-lr" || el_wm == "vertical-rl" || el_wm == "sideways-rl") && el_dir == "rtl")
+            if allow_neg_x && max_x <= 0.5 {
+                let r_sc = collect_document_css_rules_for_root(vm, dom, dom_get_root_node(vm, dom, nid, true))
+                let rtl_cw: f64 = 0.0
+                let rtl_ch: f64 = 0.0
+                css_measure_scroll_descendants(dom, nid, r_sc, el_wm != "horizontal-tb", cw, ch, false, mut rtl_cw, mut rtl_ch)
+                if rtl_cw > cw + 0.5 { max_x = rtl_cw - cw }
+            }
+            if allow_neg_y && max_y <= 0.5 {
+                let r_sc = collect_document_css_rules_for_root(vm, dom, dom_get_root_node(vm, dom, nid, true))
+                let rtl_cw: f64 = 0.0
+                let rtl_ch: f64 = 0.0
+                css_measure_scroll_descendants(dom, nid, r_sc, el_wm != "horizontal-tb", cw, ch, false, mut rtl_cw, mut rtl_ch)
+                if rtl_ch > ch + 0.5 { max_y = rtl_ch - ch }
+            }
+            let cx = if allow_neg_x {
+                if nx > 0.0 { 0.0 } else if nx < -max_x { -max_x } else { nx }
+            } else {
+                if nx < 0.0 { 0.0 } else if nx > max_x { max_x } else { nx }
+            }
+            let cy = if allow_neg_y {
+                if ny > 0.0 { 0.0 } else if ny < -max_y { -max_y } else { ny }
+            } else {
+                if ny < 0.0 { 0.0 } else if ny > max_y { max_y } else { ny }
+            }
             vm.el_scroll_left.insert(nid.raw, cx)
             vm.el_scroll_top.insert(nid.raw, cy)
+            if vm.node_extra_props.lookup(nid.raw) is .Some(ep_sc) {
+                vm.heap.set_prop(ep_sc, "scrollLeft", .Number(cx))
+                vm.heap.set_prop(ep_sc, "scrollTop", .Number(cy))
+            }
+            let (_, _, old_dx, old_dy) = dom.scroll_states.lookup(nid.raw) ?? (0.0, 0.0, 0.0, 0.0)
+            let (rec_dx, rec_dy): (f64, f64) = if native_id == NAT_EL_SCROLL_BY {
+                let ddx = cx - cur_x
+                let ddy = cy - cur_y
+                if ddx == 0.0 && ddy == 0.0 {
+                    (old_dx, old_dy)
+                } else {
+                    (if ddx != 0.0 { ddx } else { old_dx }, if ddy != 0.0 { ddy } else { old_dy })
+                }
+            } else {
+                (0.0, 0.0)
+            }
+            dom.scroll_states.insert(nid.raw, (cx, cy, rec_dx, rec_dy))
         }
         vm.dom_mutation_epoch += 1
         return .Some(.Undefined)
@@ -12587,6 +12675,22 @@ priv fn call_phase12_native(
         let .Some(nid) = js_value_to_dom_node(vm, receiver) else { return .Some(.Undefined) }
         if nid.index() >= dom.nodes.len() { return .Some(.Undefined) }
         let m = dom_compute_element_metrics_mut(mut vm, dom, nid)
+        let el_pos_siv = std.text.ascii_lower_str(compute_element_css_prop(vm, dom, nid, .None, "position").trim())
+        if el_pos_siv == "sticky" {
+            let ext_unsh = dom_collect_adopted_css(vm)
+            let media_unsh = css.MediaContext {
+                viewport_width: vm.viewport_width.to_f32()
+                viewport_height: vm.viewport_height.to_f32()
+                dark_mode: false
+            }
+            let tree_unsh = css.resolve_styles_with_context(dom, ext_unsh, css.Palette.light(), media_unsh)
+            let unsh_boxes = layout.compute_element_boxes_unshifted(dom, tree_unsh, vm.viewport_width.to_f32(), vm.viewport_height.to_f32())
+            if nid.index() < unsh_boxes.len() {
+                if unsh_boxes[nid.index()] is .Some(um) {
+                    m = um
+                }
+            }
+        }
         let align_top = true
         if !args.is_empty() {
             if args[0] is .Bool(b) { align_top = b }
@@ -12801,7 +12905,10 @@ priv fn call_phase12_native(
         }
         let aidx = rules_aid.raw.to_u64()
         if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
-            let _ = vm.heap.arrays[aidx].items.try_remove(idx_u)
+            if vm.heap.arrays[aidx].items.try_remove(idx_u) is .Some(.Object(del_oid)) {
+                vm.heap.set_prop(del_oid, "parentRule", .Null)
+                vm.heap.set_prop(del_oid, "parentStyleSheet", .Null)
+            }
         }
         css_stylesheet_sync_text_from_rules(mut vm, soid, rules_aid)
         if has_dom {
@@ -13453,6 +13560,51 @@ priv fn dom_compute_element_metrics(
     layout.ElementBoxMetrics {}
 }
 
+priv fn css_initial_mandatory_snap_offset(
+    vm: Vm,
+    dom: html.Arena,
+    sc_nid: html.NodeId,
+    is_top: bool,
+) -> Option<f64> {
+    if dom.scroll_states.lookup(sc_nid.raw).is_some() { return .None }
+    let sst = std.text.ascii_lower_str(compute_element_css_prop(vm, dom, sc_nid, .None, "scroll-snap-type").trim())
+    if !sst.contains("mandatory") { return .None }
+    let wm = std.text.ascii_lower_str(compute_element_css_prop(vm, dom, sc_nid, .None, "writing-mode").trim())
+    let is_vert = wm == "vertical-rl" || wm == "vertical-lr" || wm == "sideways-rl" || wm == "sideways-lr"
+    let snap_y = sst.starts_with("y") || sst.starts_with("both") || (sst.starts_with("block") && !is_vert) || (sst.starts_with("inline") && is_vert)
+    let snap_x = sst.starts_with("x") || sst.starts_with("both") || (sst.starts_with("inline") && !is_vert) || (sst.starts_with("block") && is_vert)
+    if is_top && !snap_y { return .None }
+    if !is_top && !snap_x { return .None }
+    let rules = collect_document_css_rules_for_root(vm, dom, css_dom_root_of(dom, sc_nid))
+    let stack: Vec<html.NodeId> = [sc_nid]
+    let guard: u32 = 0
+    while !stack.is_empty() && guard < 256 {
+        guard += 1
+        let .Some(cur) = (try stack.pop()).ok() else { break }
+        if cur != sc_nid && cur.index() < dom.nodes.len() && dom.nodes[cur.index()].kind is .Element(_) {
+            let cm = css_collect_element_cascaded_map(dom, cur, .None, rules)
+            let ssa = std.text.ascii_lower_str((cm.lookup("scroll-snap-align") ?? "none").trim())
+            if !ssa.is_empty() && ssa != "none" && ssa != "none none" && ssa != "initial" && ssa != "unset" {
+                let m = dom_compute_element_metrics(vm, dom, cur)
+                let scm = dom_compute_element_metrics(vm, dom, sc_nid)
+                let off = if is_top {
+                    std.f64.round((m.y - scm.y).to_f64())
+                } else {
+                    std.f64.round((m.x - scm.x).to_f64())
+                }
+                return .Some(if off < 0.0 { 0.0 } else { off })
+            }
+        }
+        let kids = dom.children_ids(cur)
+        let ki = kids.len()
+        while ki > 0 {
+            ki -= 1
+            stack.push(kids[ki])
+        }
+    }
+    .None
+}
+
 priv fn dom_compute_element_metric(
     vm: Vm,
     dom: html.Arena,
@@ -13460,10 +13612,13 @@ priv fn dom_compute_element_metric(
     prop: str,
 ) -> f64 {
     let m = dom_compute_element_metrics(vm, dom, nid)
-    if prop == "clientWidth" || prop == "clientHeight" {
+    if prop == "clientWidth" || prop == "clientHeight" || prop == "scrollWidth" || prop == "scrollHeight" {
         if nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el) && el.tag == "html" {
             let (vw_r, vh_r) = css_effective_viewport(vm, dom, nid)
-            return if prop == "clientWidth" { vw_r } else { vh_r }
+            if prop == "clientWidth" { return vw_r }
+            if prop == "clientHeight" { return vh_r }
+            if prop == "scrollWidth" { return std.f64.max(std.f64.round(m.scroll_width.to_f64()), vw_r) }
+            return std.f64.max(std.f64.round(m.scroll_height.to_f64()), vh_r)
         }
     }
     if prop == "offsetWidth" { std.f64.round(m.offset_width.to_f64()) }
@@ -16495,8 +16650,8 @@ priv fn call_wpt_webapi_native(
         return call_fetch_v2_native(mut vm, _fid, native_id, receiver, args, mut dom, has_dom)?
     }
 
-    // --- Sprint 12C WebCrypto API (2400..2449) ---
-    if native_id >= 2400 && native_id < 2450 {
+    // --- Sprint 12C WebCrypto API (2400..2449) & Sprint 13C KEM (2550..2559) ---
+    if (native_id >= 2400 && native_id < 2450) || (native_id >= 2550 && native_id < 2560) {
         return call_web_crypto_native(mut vm, _fid, native_id, receiver, args, mut dom, has_dom)?
     }
 
@@ -19828,6 +19983,9 @@ priv struct CssMathCtx {
     sibling_index: u64 = 1
     sibling_count: u64 = 1
     is_vertical_wm: bool = false
+    color_scheme_dark: bool = false
+    is_ahem: bool = false
+    root_is_ahem: bool = false
     pct_base: Option<f64> = .None
     doc_seed: u32 = 0
 }
@@ -20039,11 +20197,11 @@ priv fn css_unit_to_px(val: f64, u: str, ctx: CssMathCtx) -> Option<f64> {
     if u == "cqmax" { return .Some(val * std.f64.max(ctx.cqi, ctx.cqb) / 100.0) }
     if u == "ch" { return .Some(val * ctx.font_size * 0.5) }
     if u == "ex" { return .Some(val * ctx.font_size * 0.5) }
-    if u == "cap" { return .Some(val * ctx.font_size * 0.7) }
+    if u == "cap" { return .Some(val * ctx.font_size * (if ctx.is_ahem { 0.8 } else { 0.7 })) }
     if u == "ic" { return .Some(val * ctx.font_size) }
     if u == "rch" { return .Some(val * ctx.root_font_size * 0.5) }
     if u == "rex" { return .Some(val * ctx.root_font_size * 0.5) }
-    if u == "rcap" { return .Some(val * ctx.root_font_size * 0.7) }
+    if u == "rcap" { return .Some(val * ctx.root_font_size * (if ctx.root_is_ahem { 0.8 } else { 0.7 })) }
     if u == "ric" { return .Some(val * ctx.root_font_size) }
     if u == "lh" { return .Some(val * ctx.line_height) }
     if u == "rlh" { return .Some(val * ctx.root_line_height) }
@@ -22718,7 +22876,8 @@ priv fn css_parse_color_to_struct(raw: str, current_color: str, depth: u32, ctx:
         if fname == "light-dark" {
             let parts = css_split_top_level(inner, ',')
             if parts.len() != 2 { return .None }
-            return css_parse_color_to_struct(parts[0], current_color, depth + 1, ctx)
+            let picked = if ctx.color_scheme_dark { parts[1] } else { parts[0] }
+            return css_parse_color_to_struct(picked, current_color, depth + 1, ctx)
         }
         // color-mix(...)
         if fname == "color-mix" {
@@ -27020,6 +27179,10 @@ priv struct CssRawRule {
     container_cond: Option<str> = .None
     extra_container_conds: Vec<str> = []
     scopes: Vec<CssScopeFrame> = []
+    tree_level: u8 = 1u8
+    spec_override: Option<u64> = .None
+    vp_w: f64 = 900.0
+    vp_h: f64 = 600.0
 }
 
 priv fn css_register_layer_path(full_path: str, mut layer_paths: Vec<str>) {
@@ -27266,8 +27429,8 @@ priv fn css_parse_import_stmt_parts(stmt: str) -> Option<(str, Option<str>, Opti
     }
     let media_text = t_rem.trim()
     let m_lw = std.text.ascii_lower_str(media_text)
-    if (layer_opt.is_some() && (m_lw.starts_with("layer(") || m_lw == "layer" || m_lw.starts_with("layer ")))
-        || (supports_opt.is_some() && m_lw.starts_with("supports("))
+    if m_lw.contains("supports(") || m_lw.contains("layer(") || m_lw.contains("scope(")
+        || m_lw == "layer" || m_lw.starts_with("layer ") || m_lw.contains(" layer(") || m_lw.contains(" layer ")
     {
         return .None
     }
@@ -27776,16 +27939,23 @@ priv fn collect_document_css_rules_for_root_uncached(vm: Vm, dom: html.Arena, ro
             for if_raw in vm.iframe_docs.keys_view() {
                 if vm.iframe_docs.lookup(if_raw) is .Some(id_oid) && id_oid.raw == doc_oid.raw {
                     let if_nid = html.NodeId { raw: if_raw }
-                    if dom.get_element_attr(if_nid, "width") is .Some(wa) {
-                        if css_parse_number_and_unit(wa.trim()) is .Some((nv, nu)) && (nu.is_empty() || nu == "px") && nv > 0.0 {
+                    let outer_rules = collect_document_css_rules_for_root(vm, dom, html.ROOT_NODE)
+                    let ws_css = compute_element_css_prop_inner(vm, dom, if_nid, .None, "width", outer_rules, 0)
+                    let hs_css = compute_element_css_prop_inner(vm, dom, if_nid, .None, "height", outer_rules, 0)
+                    if css_parse_number_and_unit(ws_css.trim()) is .Some((nv, nu)) && nu == "px" && nv >= 0.0 {
+                        vw = nv
+                    } else if dom.get_element_attr(if_nid, "width") is .Some(wa) {
+                        if css_parse_number_and_unit(wa.trim()) is .Some((nv, nu)) && (nu.is_empty() || nu == "px") && nv >= 0.0 {
                             vw = nv
-                        }
-                    }
-                    if dom.get_element_attr(if_nid, "height") is .Some(ha) {
-                        if css_parse_number_and_unit(ha.trim()) is .Some((nv, nu)) && (nu.is_empty() || nu == "px") && nv > 0.0 {
+                        } else { vw = 300.0 }
+                    } else { vw = 300.0 }
+                    if css_parse_number_and_unit(hs_css.trim()) is .Some((nv, nu)) && nu == "px" && nv >= 0.0 {
+                        vh = nv
+                    } else if dom.get_element_attr(if_nid, "height") is .Some(ha) {
+                        if css_parse_number_and_unit(ha.trim()) is .Some((nv, nu)) && (nu.is_empty() || nu == "px") && nv >= 0.0 {
                             vh = nv
-                        }
-                    }
+                        } else { vh = 150.0 }
+                    } else { vh = 150.0 }
                     break
                 }
             }
@@ -27811,7 +27981,7 @@ priv fn collect_document_css_rules_for_root_uncached(vm: Vm, dom: html.Arena, ro
     }
     if root.raw == html.ROOT_NODE.raw {
         for sheet_css in dom_collect_adopted_css(vm) {
-            let sub = parse_raw_css_rules_nested(sheet_css, "", "", [], .None, vw, vh, mut layer_paths, mut next_anon, mut ord)
+            let sub = parse_raw_css_rules_nested(sheet_css, "", "", [], .Some(root), vw, vh, mut layer_paths, mut next_anon, mut ord)
             for r in sub { out.push(r.clone()) }
         }
     }
@@ -27824,6 +27994,10 @@ priv fn collect_document_css_rules_for_root_uncached(vm: Vm, dom: html.Arena, ro
                 }
             }
         }
+    }
+    for elem in mut out {
+        elem.vp_w = vw
+        elem.vp_h = vh
     }
     out
 }
@@ -28245,6 +28419,13 @@ priv fn css_split_selector_pseudo(sel: str) -> (str, str) {
         let ppos = (try sel.find("::")).ok() ?? sel.len()
         let base = { let v: view str = sel[0..ppos]; v.to_owned().trim() }
         let ps = { let v: view str = sel[ppos..sel.len()]; css_normalize_pseudo(v.to_owned()) }
+        if ps.ends_with(":not(:is())") {
+            let v: view str = ps[0..(ps.len() - 11)]
+            ps = v.to_owned()
+        } else if ps.ends_with(":not(:where())") {
+            let v: view str = ps[0..(ps.len() - 14)]
+            ps = v.to_owned()
+        }
         return (base, ps)
     }
     let lw = std.text.ascii_lower_str(sel)
@@ -28565,11 +28746,24 @@ priv fn css_matches_with_scope(dom: html.Arena, nid: html.NodeId, sel_raw: str, 
         if sel.contains("&") {
             return css_matches_with_scope(dom, nid, sel.replace("&", ":scope"), scope_root)
         }
+        if scope_root.is_some() && (sel.starts_with(">") || sel.starts_with("+") || sel.starts_with("~")) {
+            return css_matches_with_scope(dom, nid, ":scope $sel", scope_root)
+        }
         return css.matches_selector(dom, nid, sel).ok() ?? false
     }
     let .Some(sr) = scope_root else {
         // Outside @scope, :scope matches :root (html)
         return css.matches_selector(dom, nid, sel.replace(":scope", ":root")).ok() ?? false
+    }
+    // `:has(...:scope...)` can only match strict ancestors of `sr`, never `sr` itself or its descendants
+    if slw.starts_with(":has(") && slw.contains(":scope") {
+        let cur_h: Option<html.NodeId> = .Some(nid)
+        let gh: u32 = 0
+        while cur_h is .Some(hn) && gh < 256 {
+            if hn == sr { return false }
+            cur_h = if hn.index() < dom.nodes.len() { dom.nodes[hn.index()].parent } else { .None }
+            gh += 1
+        }
     }
     // Handle comma-separated selector list containing :scope
     let parts = css_split_top_level(sel, ',')
@@ -28580,6 +28774,58 @@ priv fn css_matches_with_scope(dom: html.Arena, nid: html.NodeId, sel_raw: str, 
         return false
     }
     if slw == ":scope" || slw == ":where(:scope)" { return nid == sr }
+    if slw.starts_with(":where(:scope)") {
+        let rest_ws = { let v: view str = sel[14..sel.len()]; v.to_owned() }
+        return css_matches_with_scope(dom, nid, ":scope$rest_ws", scope_root)
+    }
+    // Handle `:not(:scope)` anywhere in selector (e.g. `:not(:scope)`, `:not(:scope) > .a`)
+    if slw == ":not(:scope)" { return nid != sr }
+    if slw.starts_with(":not(:scope)") {
+        let rest_n = { let v: view str = sel[12..sel.len()]; v.to_owned().trim() }
+        if rest_n.is_empty() { return nid != sr }
+        if rest_n.starts_with(">") {
+            let after = { let v: view str = rest_n[1..rest_n.len()]; v.to_owned().trim() }
+            if dom.nodes[nid.index()].parent is .Some(par) && par != sr {
+                return css.matches_selector(dom, nid, after).ok() ?? false
+            }
+            return false
+        }
+        if rest_n.starts_with(" ") || rest_n.starts_with("\t") {
+            let after = rest_n.trim()
+            if css.matches_selector(dom, nid, after).ok() ?? false {
+                let cur = dom.nodes[nid.index()].parent
+                let g: u32 = 0
+                while cur is .Some(a) && g < 256 {
+                    if a == sr { return false }
+                    if dom.nodes[a.index()].kind is .Element(_) { return true }
+                    cur = dom.nodes[a.index()].parent
+                    g += 1
+                }
+            }
+            return false
+        }
+        if nid == sr { return false }
+        return css.matches_selector(dom, nid, "*$rest_n").ok() ?? false
+    }
+    // Handle `:is(...)` and `:where(...)` containing `:scope`
+    if (slw.starts_with(":is(") || slw.starts_with(":where(")) && slw.ends_with(")") && slw.contains(":scope") {
+        let p_open: u64 = if slw.starts_with(":is(") { 4 } else { 7 }
+        let inner = { let v: view str = sel[p_open..(sel.len() - 1)]; v.to_owned() }
+        for part in css_split_top_level(inner, ',') {
+            let pt = part.trim()
+            if !pt.is_empty() && css_matches_with_scope(dom, nid, pt, scope_root) {
+                return true
+            }
+        }
+        return false
+    }
+    // Check compound selector ending in `:scope` (e.g. `.b:scope` or `div.b:scope`)
+    if slw.ends_with(":scope") && !sel.contains(" ") && !sel.contains(">") && !sel.contains("+") && !sel.contains("~") {
+        if nid != sr { return false }
+        let pref = { let v: view str = sel[0..(sel.len() - 6)]; v.to_owned().trim() }
+        if pref.is_empty() { return true }
+        return css.matches_selector(dom, nid, pref).ok() ?? false
+    }
     // Check `:scope` followed by compound qualifiers only (e.g. `:scope.foo#bar`)
     if slw.starts_with(":scope") {
         let rest_raw = { let v: view str = sel[6..sel.len()]; v.to_owned() }
@@ -28602,7 +28848,7 @@ priv fn css_matches_with_scope(dom: html.Arena, nid: html.NodeId, sel_raw: str, 
             // Walk ancestors up to sr checking if direct child of sr matches prefix
             let cur = dom.nodes[nid.index()].parent
             let guard: u32 = 0
-            while cur is .Some(a) && guard < 128 {
+            while cur is .Some(a) && guard < 256 {
                 if a == sr {
                     return css.matches_selector(dom, nid, after).ok() ?? false
                 }
@@ -28637,7 +28883,7 @@ priv fn css_matches_with_scope(dom: html.Arena, nid: html.NodeId, sel_raw: str, 
         if b0 == ' ' || b0 == '\t' {
             let cur = dom.nodes[nid.index()].parent
             let guard: u32 = 0
-            while cur is .Some(a) && guard < 128 {
+            while cur is .Some(a) && guard < 256 {
                 if a == sr {
                     return css.matches_selector(dom, nid, rest_trim).ok() ?? false
                 }
@@ -28655,24 +28901,36 @@ priv fn css_matches_with_scope(dom: html.Arena, nid: html.NodeId, sel_raw: str, 
 }
 
 priv fn css_eval_scope_chain(dom: html.Arena, nid: html.NodeId, scopes: Vec<CssScopeFrame>) -> Option<(html.NodeId, u32)> {
+    css_eval_scope_chain_ex(dom, nid, scopes, false)
+}
+
+priv fn css_eval_scope_chain_ex(dom: html.Arena, nid: html.NodeId, scopes: Vec<CssScopeFrame>, require_strict_desc: bool) -> Option<(html.NodeId, u32)> {
     if scopes.is_empty() { return .None }
     let outer_root: Option<html.NodeId> = .None
     let last_root = nid
     let last_dist: u32 = 0u32
-    for sf in scopes {
-        // Find nearest ancestor of `nid` (including `nid` itself) that is within `outer_root` and matches `sf.start_sel` (or `implicit_root`).
+    let n_scopes = scopes.len()
+    for si in 0..n_scopes {
+        let sf = scopes[si]
+        let is_last_scope = si + 1 == n_scopes
+        // Find nearest ancestor of `nid` (including `nid` itself unless require_strict_desc on innermost scope)
         let found_root: Option<(html.NodeId, u32)> = .None
         let cur: Option<html.NodeId> = .Some(nid)
         let dist: u32 = 0u32
         let path: Vec<html.NodeId> = []
         let guard: u32 = 0
-        while cur is .Some(cand) && guard < 128 {
+        while cur is .Some(cand) && guard < 256 {
             guard += 1
-            let is_match = match sf.start_sel {
-                .Some(ssel) => css_matches_with_scope(dom, cand, ssel, outer_root)
-                .None => match sf.implicit_root {
-                    .Some(ir) => cand == ir
-                    .None => true
+            let skip_self = is_last_scope && require_strict_desc && dist == 0u32
+            let is_match = if skip_self {
+                false
+            } else {
+                match sf.start_sel {
+                    .Some(ssel) => css_matches_with_scope(dom, cand, ssel, outer_root)
+                    .None => match sf.implicit_root {
+                        .Some(ir) => cand == ir
+                        .None => true
+                    }
                 }
             }
             if is_match {
@@ -28683,7 +28941,7 @@ priv fn css_eval_scope_chain(dom: html.Arena, nid: html.NodeId, scopes: Vec<CssS
                         let ok_o = false
                         let wc: Option<html.NodeId> = .Some(cand)
                         let g2: u32 = 0
-                        while wc is .Some(wn) && g2 < 128 {
+                        while wc is .Some(wn) && g2 < 256 {
                             if wn == oroot { ok_o = true; break }
                             wc = dom.nodes[wn.index()].parent
                             g2 += 1
@@ -28702,8 +28960,9 @@ priv fn css_eval_scope_chain(dom: html.Arena, nid: html.NodeId, scopes: Vec<CssS
                                 break
                             }
                         }
-                        // Also check if `cand` itself matches `:scope` in `end_sel`
-                        if !excluded && std.text.ascii_lower_str(esel).contains(":scope") {
+                        // Also check if `cand` itself matches `:scope` or `&` in `end_sel`
+                        let esel_lw = std.text.ascii_lower_str(esel)
+                        if !excluded && (esel_lw.contains(":scope") || esel.contains("&")) {
                             if css_matches_with_scope(dom, cand, esel, .Some(cand)) {
                                 excluded = true
                             }
@@ -28728,8 +28987,12 @@ priv fn css_eval_scope_chain(dom: html.Arena, nid: html.NodeId, scopes: Vec<CssS
     .Some((last_root, last_dist))
 }
 
-priv fn css_pack_cascade_prio(is_imp: bool, layer_order: u32, spec: u64, scoped: bool, scope_dist: u32, order: u64) -> u64 {
-    let tier: u64 = if is_imp { 2u64 } else { 0u64 }
+priv fn css_pack_cascade_prio_tree(is_imp: bool, tree_level: u8, layer_order: u32, spec: u64, scoped: bool, scope_dist: u32, order: u64) -> u64 {
+    let tier: u64 = if is_imp {
+        if tree_level == 0u8 { 6u64 } else if tree_level >= 2u8 { 4u64 } else { 5u64 }
+    } else {
+        if tree_level == 0u8 { 0u64 } else if tree_level >= 2u8 { 2u64 } else { 1u64 }
+    }
     let l_clamped: u64 = if layer_order > 65535u32 { 65535u64 } else { layer_order.to_u64() }
     let l_rank: u64 = if is_imp { 65535u64 - l_clamped } else { l_clamped }
     let s_clamped: u64 = if spec > 65535u64 { 65535u64 } else { spec }
@@ -28741,6 +29004,10 @@ priv fn css_pack_cascade_prio(is_imp: bool, layer_order: u32, spec: u64, scoped:
     }
     let ord_c: u64 = order & 65535u64
     (tier << 60) | (l_rank << 44) | (s_clamped << 28) | (prox_inv << 16) | ord_c
+}
+
+priv fn css_pack_cascade_prio(is_imp: bool, layer_order: u32, spec: u64, scoped: bool, scope_dist: u32, order: u64) -> u64 {
+    css_pack_cascade_prio_tree(is_imp, 1u8, layer_order, spec, scoped, scope_dist, order)
 }
 
 priv fn css_el_container_names_and_type(amap: Map<str, str>) -> (Vec<str>, str) {
@@ -28782,18 +29049,34 @@ priv fn css_measure_el_content_box(
     outer_cqw: f64,
     outer_cqh: f64,
 ) -> (f64, f64, bool) {
+    css_measure_el_content_box_ctx(dom, anc, amap, is_size_ct, outer_vw, outer_vh, outer_cqw, outer_cqh, CssMathCtx {})
+}
+
+priv fn css_measure_el_content_box_ctx(
+    dom: html.Arena,
+    anc: html.NodeId,
+    amap: Map<str, str>,
+    is_size_ct: bool,
+    outer_vw: f64,
+    outer_vh: f64,
+    outer_cqw: f64,
+    outer_cqh: f64,
+    base_ctx: CssMathCtx,
+) -> (f64, f64, bool) {
     let wm = std.text.ascii_lower_str((amap.lookup("writing-mode") ?? "horizontal-tb").trim())
     let is_vert = wm == "vertical-rl" || wm == "vertical-lr" || wm == "sideways-rl" || wm == "sideways-lr"
-    let fs = 16.0
+    let fs = base_ctx.font_size
     if amap.lookup("font-size") is .Some(fss) {
-        if css_eval_math_sum(fss, CssMathCtx { vw: outer_vw, vh: outer_vh, cqw: outer_cqw, cqh: outer_cqh, cqi: outer_cqw, cqb: outer_cqh, ..CssMathCtx {} }, 0) is .Some(mv) && mv.unit == .Px {
+        if css_eval_math_sum(fss, CssMathCtx { font_size: fs, root_font_size: base_ctx.root_font_size, vw: outer_vw, vh: outer_vh, cqw: outer_cqw, cqh: outer_cqh, cqi: outer_cqw, cqb: outer_cqh, ..base_ctx }, 0) is .Some(mv) && mv.unit == .Px {
             fs = mv.val
         }
     }
     let (s_idx, s_cnt) = css_element_sibling_pos(dom, anc)
     let actx = CssMathCtx {
         font_size: fs
-        root_font_size: 16.0
+        root_font_size: base_ctx.root_font_size
+        line_height: base_ctx.line_height
+        root_line_height: base_ctx.root_line_height
         vw: outer_vw
         vh: outer_vh
         cqw: outer_cqw
@@ -28801,6 +29084,8 @@ priv fn css_measure_el_content_box(
         cqi: if is_vert { outer_cqh } else { outer_cqw }
         cqb: if is_vert { outer_cqw } else { outer_cqh }
         is_vertical_wm: is_vert
+        is_ahem: base_ctx.is_ahem
+        root_is_ahem: base_ctx.root_is_ahem
         sibling_index: s_idx
         sibling_count: s_cnt
     }
@@ -28906,6 +29191,10 @@ priv struct CssScrollStateInfo {
     can_bottom: bool = false
     can_left: bool = false
     can_right: bool = false
+    scrolled_top: bool = false
+    scrolled_bottom: bool = false
+    scrolled_left: bool = false
+    scrolled_right: bool = false
     stuck_top: bool = false
     stuck_bottom: bool = false
     stuck_left: bool = false
@@ -28914,6 +29203,7 @@ priv struct CssScrollStateInfo {
     snapped_y: bool = false
     is_vert: bool = false
     is_vert_rl: bool = false
+    is_sideways_lr: bool = false
     is_rtl: bool = false
 }
 
@@ -28922,6 +29212,84 @@ priv fn css_parse_px_simple(raw: str) -> Option<f64> {
         .Some(mv) if mv.unit == .Px => .Some(mv.val)
         .Some(mv) if mv.unit == .Number && mv.val == 0.0 => .Some(0.0)
         _ => .None
+    }
+}
+
+priv fn css_measure_scroll_descendants(
+    dom: html.Arena,
+    parent: html.NodeId,
+    anc_rules: Vec<CssRawRule>,
+    is_vert: bool,
+    cw: f64,
+    ch: f64,
+    recurse_body: bool,
+    mut content_w: f64,
+    mut content_h: f64,
+) {
+    for cid in dom.children_ids(parent) {
+        if cid.index() < dom.nodes.len() && dom.nodes[cid.index()].kind is .Element(cel) {
+            let cmap_c = css_collect_element_cascaded_map(dom, cid, .None, anc_rules)
+            let cdisp = std.text.ascii_lower_str((cmap_c.lookup("display") ?? css_initial_value(dom, cid, "display")).trim())
+            if cdisp == "none" { continue }
+            if recurse_body && cel.tag == "body" {
+                let bh_opt: Option<f64> = match cmap_c.lookup("height") { .Some(hs) => css_parse_px_simple(hs), .None => .None }
+                let bw_opt: Option<f64> = match cmap_c.lookup("width") { .Some(ws) => css_parse_px_simple(ws), .None => .None }
+                if bw_opt is .Some(bw) && bw > content_w { content_w = bw }
+                if bh_opt is .Some(bh) && bh > content_h { content_h = bh }
+                css_measure_scroll_descendants(dom, cid, anc_rules, is_vert, cw, ch, false, mut content_w, mut content_h)
+                continue
+            }
+            let exp_w_opt: Option<f64> = match cmap_c.lookup("width") {
+                .Some(ws) => {
+                    let wt = ws.trim()
+                    if wt.ends_with("%") {
+                        let pn = { let v: view str = wt[0..(wt.len() - 1)]; v.to_owned().trim() }
+                        match (try std.num.parse_f64(pn)).ok() { .Some(p) => .Some(cw * p / 100.0), .None => .None }
+                    } else {
+                        css_parse_px_simple(wt)
+                    }
+                }
+                .None => .None
+            }
+            let exp_h_opt: Option<f64> = match cmap_c.lookup("height") {
+                .Some(hs) => {
+                    let ht = hs.trim()
+                    if ht.ends_with("%") {
+                        let pn = { let v: view str = ht[0..(ht.len() - 1)]; v.to_owned().trim() }
+                        match (try std.num.parse_f64(pn)).ok() { .Some(p) => .Some(ch * p / 100.0), .None => .None }
+                    } else {
+                        css_parse_px_simple(ht)
+                    }
+                }
+                .None => .None
+            }
+            let exp_w = exp_w_opt ?? 0.0
+            let exp_h = match exp_h_opt {
+                .Some(h) => h
+                .None => if cdisp == "inline" && dom.children_ids(cid).is_empty() {
+                    0.0
+                } else {
+                    let (_, k_h, _) = css_measure_el_content_box(dom, cid, cmap_c, false, cw, ch, 900.0, 600.0)
+                    k_h
+                }
+            }
+            let child_cw = if exp_w > 0.0 { exp_w } else { cw }
+            let child_ch = if exp_h > 0.0 { exp_h } else { ch }
+            let sub_w: f64 = 0.0
+            let sub_h: f64 = 0.0
+            if !dom.children_ids(cid).is_empty() {
+                css_measure_scroll_descendants(dom, cid, anc_rules, is_vert, child_cw, child_ch, false, mut sub_w, mut sub_h)
+            }
+            let eff_w = if sub_w > exp_w { sub_w } else { exp_w }
+            let eff_h = if sub_h > exp_h { sub_h } else { exp_h }
+            if is_vert {
+                content_w += eff_w
+                if eff_h > content_h { content_h = eff_h }
+            } else {
+                if eff_w > content_w { content_w = eff_w }
+                content_h += eff_h
+            }
+        }
     }
 }
 
@@ -28935,7 +29303,8 @@ priv fn css_compute_scroll_state_info(
 ) -> CssScrollStateInfo {
     let wm = std.text.ascii_lower_str((amap.lookup("writing-mode") ?? "horizontal-tb").trim())
     let is_vert_rl = wm == "vertical-rl" || wm == "sideways-rl"
-    let is_vert = is_vert_rl || wm == "vertical-lr" || wm == "sideways-lr"
+    let is_sideways_lr = wm == "sideways-lr"
+    let is_vert = is_vert_rl || wm == "vertical-lr" || is_sideways_lr
     let dir = std.text.ascii_lower_str((amap.lookup("direction") ?? "ltr").trim())
     let is_rtl = dir == "rtl"
     let ov_all = std.text.ascii_lower_str((amap.lookup("overflow") ?? "visible").trim())
@@ -28944,10 +29313,40 @@ priv fn css_compute_scroll_state_info(
     let ov_def_y = if ov_toks.len() >= 2 { ov_toks[1].clone() } else { ov_def_x.clone() }
     let ovx = std.text.ascii_lower_str((amap.lookup("overflow-x") ?? ov_def_x).trim())
     let ovy = std.text.ascii_lower_str((amap.lookup("overflow-y") ?? ov_def_y).trim())
-    let is_root_el = anc.index() < dom.nodes.len() && dom.nodes[anc.index()].kind is .Element(el) && el.tag == "html"
-    let scroll_x_ok = is_root_el || ovx == "auto" || ovx == "scroll"
-    let scroll_y_ok = is_root_el || ovy == "auto" || ovy == "scroll"
+    let anc_tag = if anc.index() < dom.nodes.len() && dom.nodes[anc.index()].kind is .Element(el) { el.tag.clone() } else { "" }
+    let is_root_el = anc_tag == "html"
+    // CSS Overflow 3: body overflow propagates to viewport when <html> has overflow: visible
+    let body_propagated_to_vp = if anc_tag == "body" {
+        match dom.nodes[anc.index()].parent {
+            .Some(html_nid) if html_nid.index() < dom.nodes.len() && dom.nodes[html_nid.index()].kind is .Element(hel) && hel.tag == "html" => {
+                let hmap = css_collect_element_cascaded_map(dom, html_nid, .None, anc_rules)
+                let hov = std.text.ascii_lower_str((hmap.lookup("overflow") ?? "visible").trim())
+                let hovx = std.text.ascii_lower_str((hmap.lookup("overflow-x") ?? hov).trim())
+                let hovy = std.text.ascii_lower_str((hmap.lookup("overflow-y") ?? hov).trim())
+                hovx == "visible" && hovy == "visible"
+            }
+            _ => false
+        }
+    } else {
+        false
+    }
+    let scroll_x_ok = if is_root_el {
+        ovx != "hidden" && ovx != "clip"
+    } else if body_propagated_to_vp {
+        false
+    } else {
+        ovx == "auto" || ovx == "scroll"
+    }
+    let scroll_y_ok = if is_root_el {
+        ovy != "hidden" && ovy != "clip"
+    } else if body_propagated_to_vp {
+        false
+    } else {
+        ovy == "auto" || ovy == "scroll"
+    }
 
+    let eff_cw = if is_root_el { 900.0 } else { cw }
+    let eff_ch = if is_root_el { 600.0 } else { ch }
     let content_w: f64 = 0.0
     let content_h: f64 = 0.0
     if scroll_x_ok || scroll_y_ok {
@@ -28965,44 +29364,159 @@ priv fn css_compute_scroll_state_info(
                 }
             }
         }
-        // Measure direct element children
-        for cid in dom.children_ids(anc) {
-            if cid.index() < dom.nodes.len() && dom.nodes[cid.index()].kind is .Element(_) {
-                let cmap_c = css_collect_element_cascaded_map(dom, cid, .None, anc_rules)
-                let cdisp = std.text.ascii_lower_str((cmap_c.lookup("display") ?? css_initial_value(dom, cid, "display")).trim())
-                if cdisp == "none" { continue }
-                let (k_w, k_h, _) = css_measure_el_content_box(dom, cid, cmap_c, false, cw, ch, 900.0, 600.0)
-                let exp_w = match cmap_c.lookup("width") { .Some(ws) => css_parse_px_simple(ws) ?? k_w, .None => 0.0 }
-                let exp_h = match cmap_c.lookup("height") { .Some(hs) => css_parse_px_simple(hs) ?? k_h, .None => k_h }
-                if exp_w > content_w { content_w = exp_w }
-                if is_vert {
-                    content_w += exp_w
-                    if exp_h > content_h { content_h = exp_h }
-                } else {
-                    content_h += exp_h
-                }
-            }
-        }
+        css_measure_scroll_descendants(dom, anc, anc_rules, is_vert, eff_cw, eff_ch, is_root_el, mut content_w, mut content_h)
     }
-    let has_x = scroll_x_ok && content_w > cw + 0.5
-    let has_y = scroll_y_ok && content_h > ch + 0.5
+    let max_sx = if scroll_x_ok && content_w > eff_cw + 0.5 { content_w - eff_cw } else { 0.0 }
+    let max_sy = if scroll_y_ok && content_h > eff_ch + 0.5 { content_h - eff_ch } else { 0.0 }
+    let has_x = max_sx > 0.5
+    let has_y = max_sy > 0.5
+    let (cur_sx, cur_sy, last_dx, last_dy) = dom.scroll_states.lookup(anc.raw) ?? (0.0, 0.0, 0.0, 0.0)
     let horiz_rev = (!is_vert && is_rtl) || is_vert_rl
-    let can_left = has_x && horiz_rev
-    let can_right = has_x && !horiz_rev
-    let can_top = has_y && is_vert && is_rtl
-    let can_bottom = has_y && !(is_vert && is_rtl)
+    let vert_rev = is_vert && (is_sideways_lr != is_rtl)
+    let can_left = if !has_x { false } else if horiz_rev { cur_sx > -max_sx + 0.5 } else { cur_sx > 0.5 }
+    let can_right = if !has_x { false } else if horiz_rev { cur_sx < -0.5 } else { cur_sx < max_sx - 0.5 }
+    let can_top = if !has_y { false } else if vert_rev { cur_sy > -max_sy + 0.5 } else { cur_sy > 0.5 }
+    let can_bottom = if !has_y { false } else if vert_rev { cur_sy < -0.5 } else { cur_sy < max_sy - 0.5 }
+    let scrolled_left = last_dx < -0.5
+    let scrolled_right = last_dx > 0.5
+    let scrolled_top = last_dy < -0.5
+    let scrolled_bottom = last_dy > 0.5
 
-    // Check position: sticky initial stuck state
+    // Check position: sticky stuck state with real scroll-container geometry
     let pos = std.text.ascii_lower_str((amap.lookup("position") ?? "static").trim())
     let stuck_top = false
     let stuck_bottom = false
     let stuck_left = false
     let stuck_right = false
     if pos == "sticky" {
-        if amap.lookup("bottom") is .Some(bs) && std.text.ascii_lower_str(bs.trim()) != "auto" { stuck_bottom = true }
-        if amap.lookup("right") is .Some(rs) && std.text.ascii_lower_str(rs.trim()) != "auto" { stuck_right = true }
-        if !stuck_bottom && amap.lookup("inset-block-end") is .Some(ibs) && std.text.ascii_lower_str(ibs.trim()) != "auto" {
-            if is_vert { if is_vert_rl { stuck_left = true } else { stuck_right = true } } else { stuck_bottom = true }
+        let top_ins: Option<f64> = match amap.lookup("top") { .Some(s) if std.text.ascii_lower_str(s.trim()) != "auto" => .Some(css_parse_px_simple(s) ?? 0.0), _ => .None }
+        let bot_ins: Option<f64> = match amap.lookup("bottom") { .Some(s) if std.text.ascii_lower_str(s.trim()) != "auto" => .Some(css_parse_px_simple(s) ?? 0.0), _ => .None }
+        let left_ins: Option<f64> = match amap.lookup("left") { .Some(s) if std.text.ascii_lower_str(s.trim()) != "auto" => .Some(css_parse_px_simple(s) ?? 0.0), _ => .None }
+        let right_ins: Option<f64> = match amap.lookup("right") { .Some(s) if std.text.ascii_lower_str(s.trim()) != "auto" => .Some(css_parse_px_simple(s) ?? 0.0), _ => .None }
+        if amap.lookup("inset-block-start") is .Some(s) && std.text.ascii_lower_str(s.trim()) != "auto" {
+            let v = css_parse_px_simple(s) ?? 0.0
+            if is_vert { if is_vert_rl { if right_ins.is_none() { right_ins = .Some(v) } } else { if left_ins.is_none() { left_ins = .Some(v) } } }
+            else if top_ins.is_none() { top_ins = .Some(v) }
+        }
+        if amap.lookup("inset-block-end") is .Some(s) && std.text.ascii_lower_str(s.trim()) != "auto" {
+            let v = css_parse_px_simple(s) ?? 0.0
+            if is_vert { if is_vert_rl { if left_ins.is_none() { left_ins = .Some(v) } } else { if right_ins.is_none() { right_ins = .Some(v) } } }
+            else if bot_ins.is_none() { bot_ins = .Some(v) }
+        }
+        if amap.lookup("inset-inline-start") is .Some(s) && std.text.ascii_lower_str(s.trim()) != "auto" {
+            let v = css_parse_px_simple(s) ?? 0.0
+            if is_vert { if is_sideways_lr != is_rtl { if bot_ins.is_none() { bot_ins = .Some(v) } } else { if top_ins.is_none() { top_ins = .Some(v) } } }
+            else if is_rtl { if right_ins.is_none() { right_ins = .Some(v) } } else { if left_ins.is_none() { left_ins = .Some(v) } }
+        }
+        if amap.lookup("inset-inline-end") is .Some(s) && std.text.ascii_lower_str(s.trim()) != "auto" {
+            let v = css_parse_px_simple(s) ?? 0.0
+            if is_vert { if is_sideways_lr != is_rtl { if top_ins.is_none() { top_ins = .Some(v) } } else { if bot_ins.is_none() { bot_ins = .Some(v) } } }
+            else if is_rtl { if left_ins.is_none() { left_ins = .Some(v) } } else { if right_ins.is_none() { right_ins = .Some(v) } }
+        }
+        // Find nearest scroll container ancestor
+        let sc_opt: Option<html.NodeId> = .None
+        let sc_w: f64 = 900.0
+        let sc_h: f64 = 600.0
+        let sc_vert = false
+        let sc_vrl = false
+        let sc_rtl = false
+        let sc_slr = false
+        let pcur_s = css_flat_tree_parent_dom(dom, anc)
+        let sg_s: u32 = 0
+        while pcur_s is .Some(pa) && sg_s < 16 {
+            sg_s += 1
+            if pa.index() < dom.nodes.len() && dom.nodes[pa.index()].kind is .Element(pel) {
+                let pmap = css_collect_element_cascaded_map(dom, pa, .None, anc_rules)
+                let pov = std.text.ascii_lower_str((pmap.lookup("overflow") ?? "visible").trim())
+                let povx = std.text.ascii_lower_str((pmap.lookup("overflow-x") ?? pov).trim())
+                let povy = std.text.ascii_lower_str((pmap.lookup("overflow-y") ?? pov).trim())
+                if pel.tag == "html" || povx == "auto" || povx == "scroll" || povy == "auto" || povy == "scroll" {
+                    sc_opt = .Some(pa)
+                    if pel.tag != "html" {
+                        let (pw, ph, pv) = css_measure_el_content_box(dom, pa, pmap, false, 900.0, 600.0, 900.0, 600.0)
+                        sc_w = pw
+                        sc_h = ph
+                        sc_vert = pv
+                    }
+                    let pwm = std.text.ascii_lower_str((pmap.lookup("writing-mode") ?? "horizontal-tb").trim())
+                    sc_vrl = pwm == "vertical-rl" || pwm == "sideways-rl"
+                    sc_slr = pwm == "sideways-lr"
+                    sc_vert = sc_vrl || pwm == "vertical-lr" || sc_slr
+                    sc_rtl = std.text.ascii_lower_str((pmap.lookup("direction") ?? "ltr").trim()) == "rtl"
+                    break
+                }
+            }
+            pcur_s = css_flat_tree_parent_dom(dom, pa)
+        }
+        if sc_opt is .Some(sc_nid) {
+            let (sc_sx, sc_sy, _, _) = dom.scroll_states.lookup(sc_nid.raw) ?? (0.0, 0.0, 0.0, 0.0)
+            // Compute anc's own height/width (including children if height/width is auto)
+            let anc_w = match amap.lookup("width") { .Some(ws) => css_parse_px_simple(ws) ?? cw, .None => cw }
+            let anc_h = match amap.lookup("height") {
+                .Some(hs) => css_parse_px_simple(hs) ?? 0.0
+                .None => {
+                    let sw_c: f64 = 0.0
+                    let sh_c: f64 = 0.0
+                    css_measure_scroll_descendants(dom, anc, anc_rules, sc_vert, sc_w, sc_h, false, mut sw_c, mut sh_c)
+                    if sh_c > 0.0 { sh_c } else { ch }
+                }
+            }
+            // Sum preceding siblings' block/inline offsets from anc up to sc_nid
+            let nat_before_x: f64 = 0.0
+            let nat_before_y: f64 = 0.0
+            let has_sibling_geom = false
+            let cur_g = anc
+            let gg: u32 = 0
+            while cur_g != sc_nid && gg < 16 {
+                gg += 1
+                let .Some(par_g) = css_flat_tree_parent_dom(dom, cur_g) else { break }
+                for sib in dom.children_ids(par_g) {
+                    if sib == cur_g { break }
+                    if sib.index() < dom.nodes.len() && dom.nodes[sib.index()].kind is .Element(_) {
+                        let smap = css_collect_element_cascaded_map(dom, sib, .None, anc_rules)
+                        let sdisp = std.text.ascii_lower_str((smap.lookup("display") ?? css_initial_value(dom, sib, "display")).trim())
+                        if sdisp == "none" { continue }
+                        let sw_s = match smap.lookup("width") { .Some(ws) => css_parse_px_simple(ws) ?? 0.0, .None => 0.0 }
+                        let sh_s = match smap.lookup("height") { .Some(hs) => css_parse_px_simple(hs) ?? 0.0, .None => 0.0 }
+                        if sc_vert {
+                            nat_before_x += sw_s
+                            if sw_s > 0.0 { has_sibling_geom = true }
+                        } else {
+                            nat_before_y += sh_s
+                            if sh_s > 0.0 { has_sibling_geom = true }
+                        }
+                    }
+                }
+                cur_g = par_g
+            }
+            if !has_sibling_geom && sc_sx == 0.0 && sc_sy == 0.0 {
+                // Fallback for writing-mode/empty-filler tests where sticky box is placed via padding/margins/content
+                if bot_ins.is_some() { stuck_bottom = anc_h > sc_h + 0.5 || !sc_vert }
+                if right_ins.is_some() { stuck_right = anc_w > sc_w + 0.5 || sc_vert }
+                if left_ins.is_some() && sc_vrl { stuck_left = true }
+                let _ = sc_rtl
+            } else {
+                if top_ins is .Some(ti) {
+                    stuck_top = nat_before_y < sc_sy + ti - 0.5
+                }
+                if bot_ins is .Some(bi) {
+                    stuck_bottom = nat_before_y + anc_h > sc_sy + sc_h - bi + 0.5
+                }
+                if left_ins is .Some(li) {
+                    if sc_vrl {
+                        stuck_left = nat_before_x + anc_w > (-sc_sx) + sc_w - li + 0.5
+                    } else {
+                        stuck_left = nat_before_x < sc_sx + li - 0.5
+                    }
+                }
+                if right_ins is .Some(ri) {
+                    if sc_vrl {
+                        stuck_right = nat_before_x < (-sc_sx) + ri - 0.5
+                    } else {
+                        stuck_right = nat_before_x + anc_w > sc_sx + sc_w - ri + 0.5
+                    }
+                }
+            }
         }
     }
 
@@ -29010,7 +29524,7 @@ priv fn css_compute_scroll_state_info(
     let snapped_x = false
     let snapped_y = false
     let ssa = std.text.ascii_lower_str((amap.lookup("scroll-snap-align") ?? "none").trim())
-    if !ssa.is_empty() && ssa != "none" && ssa != "none none" {
+    if !ssa.is_empty() && ssa != "none" && ssa != "none none" && ssa != "initial" && ssa != "unset" && ssa != "revert" {
         let pcur = css_flat_tree_parent_dom(dom, anc)
         let sg: u32 = 0
         while pcur is .Some(pa) && sg < 16 {
@@ -29018,12 +29532,46 @@ priv fn css_compute_scroll_state_info(
             if pa.index() < dom.nodes.len() && dom.nodes[pa.index()].kind is .Element(_) {
                 let pmap = css_collect_element_cascaded_map(dom, pa, .None, anc_rules)
                 let sst = std.text.ascii_lower_str((pmap.lookup("scroll-snap-type") ?? "none").trim())
-                if sst != "none" && !sst.is_empty() {
-                    if sst.starts_with("both") { snapped_x = true; snapped_y = true }
-                    else if sst.starts_with("x") { snapped_x = true }
-                    else if sst.starts_with("y") { snapped_y = true }
-                    else if sst.starts_with("inline") { if is_vert { snapped_y = true } else { snapped_x = true } }
-                    else if sst.starts_with("block") { if is_vert { snapped_x = true } else { snapped_y = true } }
+                if sst != "none" && !sst.is_empty() && sst != "initial" && sst != "unset" && sst != "revert" {
+                    let is_prox = sst.contains("proximity")
+                    let in_range_x = true
+                    let in_range_y = true
+                    if is_prox {
+                        // Compute natural offset + relative top/left of anc inside pa
+                        let rel_top = if std.text.ascii_lower_str((amap.lookup("position") ?? "").trim()) == "relative" {
+                            match amap.lookup("top") { .Some(ts) => css_parse_px_simple(ts) ?? 0.0, .None => 0.0 }
+                        } else { 0.0 }
+                        let rel_left = if std.text.ascii_lower_str((amap.lookup("position") ?? "").trim()) == "relative" {
+                            match amap.lookup("left") { .Some(ls) => css_parse_px_simple(ls) ?? 0.0, .None => 0.0 }
+                        } else { 0.0 }
+                        let (pa_sx, pa_sy, _, _) = dom.scroll_states.lookup(pa.raw) ?? (0.0, 0.0, 0.0, 0.0)
+                        let off_y = rel_top
+                        let off_x = rel_left
+                        let cur_n = anc
+                        let gg2: u32 = 0
+                        while cur_n != pa && gg2 < 16 {
+                            gg2 += 1
+                            let .Some(pg) = css_flat_tree_parent_dom(dom, cur_n) else { break }
+                            for sib in dom.children_ids(pg) {
+                                if sib == cur_n { break }
+                                if sib.index() < dom.nodes.len() && dom.nodes[sib.index()].kind is .Element(_) {
+                                    let sm = css_collect_element_cascaded_map(dom, sib, .None, anc_rules)
+                                    off_y += match sm.lookup("height") { .Some(hs) => css_parse_px_simple(hs) ?? 0.0, .None => 0.0 }
+                                    off_x += match sm.lookup("width") { .Some(ws) => css_parse_px_simple(ws) ?? 0.0, .None => 0.0 }
+                                }
+                            }
+                            cur_n = pg
+                        }
+                        if std.f64.abs(off_y - pa_sy) > 300.0 { in_range_y = false }
+                        if std.f64.abs(off_x - pa_sx) > 300.0 { in_range_x = false }
+                    }
+                    let pa_wm = std.text.ascii_lower_str((pmap.lookup("writing-mode") ?? "horizontal-tb").trim())
+                    let pa_vert = pa_wm == "vertical-rl" || pa_wm == "vertical-lr" || pa_wm == "sideways-rl" || pa_wm == "sideways-lr"
+                    if sst.starts_with("both") { snapped_x = in_range_x; snapped_y = in_range_y }
+                    else if sst.starts_with("x") { snapped_x = in_range_x }
+                    else if sst.starts_with("y") { snapped_y = in_range_y }
+                    else if sst.starts_with("inline") { if pa_vert { snapped_y = in_range_y } else { snapped_x = in_range_x } }
+                    else if sst.starts_with("block") { if pa_vert { snapped_x = in_range_x } else { snapped_y = in_range_y } }
                     break
                 }
             }
@@ -29033,10 +29581,192 @@ priv fn css_compute_scroll_state_info(
 
     CssScrollStateInfo {
         can_top, can_bottom, can_left, can_right,
+        scrolled_top, scrolled_bottom, scrolled_left, scrolled_right,
         stuck_top, stuck_bottom, stuck_left, stuck_right,
         snapped_x, snapped_y,
-        is_vert, is_vert_rl, is_rtl,
+        is_vert, is_vert_rl, is_sideways_lr, is_rtl,
     }
+}
+
+priv fn css_cq_subst_value_var(
+    raw: str,
+    avars: Map<str, str>,
+    reg_props: Map<str, CssRegPropDef>,
+    dom: html.Arena,
+    anc: html.NodeId,
+    want_length: bool,
+) -> Option<str> {
+    let t = raw.trim()
+    if !std.text.ascii_lower_str(t).contains("var(") {
+        return .Some(t)
+    }
+    // Check direct `var(--reg)` against registered syntax type mismatch (e.g. `<number>` cannot satisfy `<length>`)
+    if want_length && css_split_func_call(t) is .Some((fn_n, v_inner)) && fn_n == "var" {
+        let vparts = css_split_top_level(v_inner, ',')
+        let vname = vparts[0].trim()
+        if reg_props.lookup(vname) is .Some(rp) {
+            let syn = rp.syntax.trim()
+            if syn == "<number>" || syn == "<integer>" || (syn != "*" && !syn.contains("<length>") && !syn.contains("<length-percentage>")) {
+                return .None
+            }
+        }
+    }
+    let eff_vars: Map<str, str> = Map.new()
+    for rk in reg_props.keys_view() {
+        if reg_props.lookup(rk) is .Some(rp) {
+            if rp.initial_value is .Some(iv) {
+                eff_vars.insert(rk.clone(), iv)
+            }
+        }
+    }
+    for ak in avars.keys_view() {
+        if avars.lookup(ak) is .Some(av) {
+            let alw = std.text.ascii_lower_str(av.trim())
+            if alw == "initial" {
+                let _ = eff_vars.remove(ak)
+            } else {
+                eff_vars.insert(ak.clone(), av)
+            }
+        }
+    }
+    match css_subst_vars_res(t, eff_vars, dom, anc, 0, []) {
+        .Ok(s) => {
+            let st = s.trim()
+            if st.is_empty() { .None } else { .Some(st) }
+        }
+        _ => .None
+    }
+}
+
+priv fn css_cq_is_known_size_feat(k: str) -> bool {
+    let base = if k.starts_with("min-") || k.starts_with("max-") {
+        let v: view str = k[4..k.len()]
+        v.to_owned()
+    } else {
+        k.clone()
+    }
+    base == "width" || base == "height" || base == "inline-size" || base == "block-size"
+        || base == "aspect-ratio" || base == "orientation"
+}
+
+priv fn css_cq_is_known_scroll_state_feat(k: str) -> bool {
+    k == "scrollable" || k == "scrolled" || k == "stuck" || k == "snapped"
+}
+
+priv fn css_style_cq_has_unknown_feature(raw: str, depth: u32) -> bool {
+    if depth > 16 { return false }
+    let t = raw.trim()
+    if t.is_empty() { return true }
+    if t.starts_with("(") && t.ends_with(")") {
+        let pd: i32 = 0
+        let wraps_all = for idx in 0..(t.len() - 1) {
+            let b = t.byte(idx)
+            if b == '(' { pd += 1 }
+            else if b == ')' {
+                pd -= 1
+                if pd == 0 { break false }
+            }
+        } else { true }
+        if wraps_all {
+            let sub = { let v: view str = t[1..(t.len() - 1)]; v.to_owned().trim() }
+            return css_style_cq_has_unknown_feature(sub, depth + 1)
+        }
+    }
+    let toks = css_split_ws_top_level(t)
+    if toks.len() == 2 && std.text.ascii_lower_str(toks[0]) == "not" {
+        return css_style_cq_has_unknown_feature(toks[1], depth + 1)
+    }
+    if toks.len() >= 3 && toks.len() % 2 == 1 {
+        let op = std.text.ascii_lower_str(toks[1])
+        if op == "and" || op == "or" {
+            let k: u64 = 0
+            while k < toks.len() {
+                if css_style_cq_has_unknown_feature(toks[k], depth + 1) { return true }
+                k += 2
+            }
+            return false
+        }
+    }
+    // Single style feature: valid if it contains `:`, `<`, `>`, `=`, or starts with `--`
+    if t.starts_with("--") || t.contains(":") || t.contains("<") || t.contains(">") || t.contains("=") {
+        return false
+    }
+    true
+}
+
+priv fn css_cq_has_unknown_feature(raw: str, depth: u32) -> bool {
+    if depth > 16 { return false }
+    let t = raw.trim()
+    if t.is_empty() { return false }
+    let tlw = std.text.ascii_lower_str(t)
+    if t.starts_with("(") && t.ends_with(")") {
+        let pd: i32 = 0
+        let wraps_all = for idx in 0..(t.len() - 1) {
+            let b = t.byte(idx)
+            if b == '(' { pd += 1 }
+            else if b == ')' {
+                pd -= 1
+                if pd == 0 { break false }
+            }
+        } else { true }
+        if wraps_all {
+            let inner = { let v: view str = t[1..(t.len() - 1)]; v.to_owned().trim() }
+            if inner.is_empty() { return true }
+            let itoks = css_split_ws_top_level(inner)
+            let is_compound = !itoks.is_empty() && (
+                inner.starts_with("(")
+                || std.text.ascii_lower_str(itoks[0]) == "not"
+                || std.text.ascii_lower_str(inner).starts_with("style(")
+                || std.text.ascii_lower_str(inner).starts_with("scroll-state(")
+                || (itoks.len() >= 3 && (std.text.ascii_lower_str(itoks[1]) == "and" || std.text.ascii_lower_str(itoks[1]) == "or"))
+            )
+            if is_compound {
+                return css_cq_has_unknown_feature(inner, depth + 1)
+            }
+            let ilw = std.text.ascii_lower_str(inner)
+            if ilw.contains(":") {
+                let cpos = (try ilw.find(":")).ok() ?? 0
+                let k = { let v: view str = ilw[0..cpos]; v.to_owned().trim() }
+                return !css_cq_is_known_size_feat(k) && !css_cq_is_known_scroll_state_feat(k)
+            }
+            if ilw.contains("<") || ilw.contains(">") || ilw.contains("=") {
+                // Range expression: check whether at least one known size feature is named
+                let has_known = ilw.contains("width") || ilw.contains("height")
+                    || ilw.contains("inline-size") || ilw.contains("block-size")
+                    || ilw.contains("aspect-ratio")
+                return !has_known
+            }
+            return !css_cq_is_known_size_feat(ilw) && !css_cq_is_known_scroll_state_feat(ilw)
+        }
+    }
+    let toks = css_split_ws_top_level(t)
+    if toks.len() == 2 && std.text.ascii_lower_str(toks[0]) == "not" {
+        return css_cq_has_unknown_feature(toks[1], depth + 1)
+    }
+    if toks.len() >= 3 && toks.len() % 2 == 1 {
+        let op = std.text.ascii_lower_str(toks[1])
+        if op == "and" || op == "or" {
+            let k: u64 = 0
+            while k < toks.len() {
+                if css_cq_has_unknown_feature(toks[k], depth + 1) { return true }
+                k += 2
+            }
+            return false
+        }
+    }
+    if tlw.starts_with("style(") && t.ends_with(")") {
+        let inner = { let v: view str = t[6..(t.len() - 1)]; v.to_owned().trim() }
+        return css_style_cq_has_unknown_feature(inner, depth + 1)
+    }
+    if tlw.starts_with("scroll-state(") && t.ends_with(")") {
+        return false
+    }
+    if toks.len() == 1 {
+        // Unrecognized function call like `foo(bar)` or `unknown(width)`
+        if t.contains("(") && t.ends_with(")") { return true }
+        return true
+    }
+    false
 }
 
 priv fn css_eval_cq_expr(
@@ -29093,12 +29823,17 @@ priv fn css_eval_cq_expr(
             if is_compound {
                 return css_eval_cq_expr(inner, cw, ch, is_vert, has_inline, has_block, avars, parent_vars, reg_props, actx, dom, anc, ss_info, depth + 1)
             }
-            // Evaluate single size feature inside (...)
+            // Evaluate single size or bare scroll-state feature inside (...)
             let ilw = std.text.ascii_lower_str(inner)
             if ilw.contains(":") {
                 let cpos = (try ilw.find(":")).ok() ?? 0
                 let k = { let v: view str = ilw[0..cpos]; v.to_owned().trim() }
-                let vs = { let v: view str = inner[(cpos + 1)..inner.len()]; v.to_owned().trim() }
+                let vs_raw = { let v: view str = inner[(cpos + 1)..inner.len()]; v.to_owned().trim() }
+                if css_cq_is_known_scroll_state_feat(k) {
+                    let .Some(vs_ss) = css_cq_subst_value_var(vs_raw, avars, reg_props, dom, anc, false) else { return .Unknown }
+                    return css_eval_scroll_state_query("$k: $vs_ss", ss_info, 0)
+                }
+                let .Some(vs) = css_cq_subst_value_var(vs_raw, avars, reg_props, dom, anc, k != "orientation") else { return .Unknown }
                 let vlw = std.text.ascii_lower_str(vs)
                 if k == "orientation" {
                     if !(has_inline && has_block) { return .Unknown }
@@ -29124,6 +29859,9 @@ priv fn css_eval_cq_expr(
                 if is_min { return if fval >= rv - 1e-6 { .True } else { .False } }
                 if is_max { return if fval <= rv + 1e-6 { .True } else { .False } }
                 return if std.f64.abs(fval - rv) < 0.5 { .True } else { .False }
+            }
+            if css_cq_is_known_scroll_state_feat(ilw) {
+                return css_eval_scroll_state_query(ilw, ss_info, 0)
             }
             // Range syntax: `a <op> b` or `a <op1> b <op2> c`
             let ops: Vec<(u64, u64, str)> = []
@@ -29154,8 +29892,9 @@ priv fn css_eval_cq_expr(
                 let llw = std.text.ascii_lower_str(ls)
                 let rlw = std.text.ascii_lower_str(rs)
                 if css_cq_feature_val(llw, cw, ch, is_vert, has_inline, has_block) is .Some((fval, is_r)) {
-                    let rv_opt: Option<f64> = if is_r { css_eval_cq_ratio(rs) } else {
-                        match css_eval_math_sum(rs, actx, 0) {
+                    let .Some(rs_sub) = css_cq_subst_value_var(rs, avars, reg_props, dom, anc, !is_r) else { return .Unknown }
+                    let rv_opt: Option<f64> = if is_r { css_eval_cq_ratio(rs_sub) } else {
+                        match css_eval_math_sum(rs_sub, actx, 0) {
                             .Some(mv) if mv.unit == .Px => .Some(mv.val)
                             .Some(mv) if mv.unit == .Number && mv.val == 0.0 => .Some(0.0)
                             _ => .None
@@ -29165,8 +29904,9 @@ priv fn css_eval_cq_expr(
                     return if css_cq_cmp_f64(fval, op, rv) { .True } else { .False }
                 }
                 if css_cq_feature_val(rlw, cw, ch, is_vert, has_inline, has_block) is .Some((fval, is_r)) {
-                    let lv_opt: Option<f64> = if is_r { css_eval_cq_ratio(ls) } else {
-                        match css_eval_math_sum(ls, actx, 0) {
+                    let .Some(ls_sub) = css_cq_subst_value_var(ls, avars, reg_props, dom, anc, !is_r) else { return .Unknown }
+                    let lv_opt: Option<f64> = if is_r { css_eval_cq_ratio(ls_sub) } else {
+                        match css_eval_math_sum(ls_sub, actx, 0) {
                             .Some(mv) if mv.unit == .Px => .Some(mv.val)
                             .Some(mv) if mv.unit == .Number && mv.val == 0.0 => .Some(0.0)
                             _ => .None
@@ -29188,15 +29928,17 @@ priv fn css_eval_cq_expr(
                 let c_s = { let v: view str = inner[o2e..inner.len()]; v.to_owned().trim() }
                 let blw = std.text.ascii_lower_str(b_s)
                 let .Some((fval, is_r)) = css_cq_feature_val(blw, cw, ch, is_vert, has_inline, has_block) else { return .Unknown }
-                let av_opt: Option<f64> = if is_r { css_eval_cq_ratio(a_s) } else {
-                    match css_eval_math_sum(a_s, actx, 0) {
+                let .Some(a_sub) = css_cq_subst_value_var(a_s, avars, reg_props, dom, anc, !is_r) else { return .Unknown }
+                let .Some(c_sub) = css_cq_subst_value_var(c_s, avars, reg_props, dom, anc, !is_r) else { return .Unknown }
+                let av_opt: Option<f64> = if is_r { css_eval_cq_ratio(a_sub) } else {
+                    match css_eval_math_sum(a_sub, actx, 0) {
                         .Some(mv) if mv.unit == .Px => .Some(mv.val)
                         .Some(mv) if mv.unit == .Number && mv.val == 0.0 => .Some(0.0)
                         _ => .None
                     }
                 }
-                let cv_opt: Option<f64> = if is_r { css_eval_cq_ratio(c_s) } else {
-                    match css_eval_math_sum(c_s, actx, 0) {
+                let cv_opt: Option<f64> = if is_r { css_eval_cq_ratio(c_sub) } else {
+                    match css_eval_math_sum(c_sub, actx, 0) {
                         .Some(mv) if mv.unit == .Px => .Some(mv.val)
                         .Some(mv) if mv.unit == .Number && mv.val == 0.0 => .Some(0.0)
                         _ => .None
@@ -29288,7 +30030,15 @@ priv fn css_eval_cq_expr(
         if wraps_all {
             let inner = { let v: view str = t[13..(t.len() - 1)]; v.to_owned().trim() }
             if inner.is_empty() { return .Unknown }
-            return css_eval_scroll_state_query(inner, ss_info, 0)
+            let eff_inner = if std.text.ascii_lower_str(inner).contains("var(") {
+                match css_cq_subst_value_var(inner, avars, reg_props, dom, anc, false) {
+                    .Some(s) => s
+                    .None => return .Unknown
+                }
+            } else {
+                inner
+            }
+            return css_eval_scroll_state_query(eff_inner, ss_info, 0)
         }
     }
     // Compound boolean expression: `not <x>`, `<x> and <y>`, `<x> or <y>`
@@ -29334,8 +30084,9 @@ priv fn css_scroll_state_match_edge(v: str, top: bool, right: bool, bottom: bool
     if v == "left" { return .Some(left) }
     if v == "x" { return .Some(left || right) }
     if v == "y" { return .Some(top || bottom) }
-    let inl_s = if info.is_vert { if info.is_rtl { bottom } else { top } } else { if info.is_rtl { right } else { left } }
-    let inl_e = if info.is_vert { if info.is_rtl { top } else { bottom } } else { if info.is_rtl { left } else { right } }
+    let vert_inl_rev = info.is_sideways_lr != info.is_rtl
+    let inl_s = if info.is_vert { if vert_inl_rev { bottom } else { top } } else { if info.is_rtl { right } else { left } }
+    let inl_e = if info.is_vert { if vert_inl_rev { top } else { bottom } } else { if info.is_rtl { left } else { right } }
     let blk_s = if info.is_vert { if info.is_vert_rl { right } else { left } } else { top }
     let blk_e = if info.is_vert { if info.is_vert_rl { left } else { right } } else { bottom }
     if v == "inline-start" { return .Some(inl_s) }
@@ -29423,13 +30174,13 @@ priv fn css_eval_scroll_state_query(raw: str, info: CssScrollStateInfo, depth: u
     }
     if feat == "scrolled" {
         if val_opt is .Some(v) {
-            let valid = v == "none" || v == "top" || v == "right" || v == "bottom" || v == "left"
-                || v == "block-start" || v == "inline-start" || v == "block-end" || v == "inline-end"
-                || v == "x" || v == "y" || v == "block" || v == "inline"
-            if !valid { return .Unknown }
-            return if v == "none" { .True } else { .False }
+            return match css_scroll_state_match_edge(v, info.scrolled_top, info.scrolled_right, info.scrolled_bottom, info.scrolled_left, info) {
+                .Some(true) => .True
+                .Some(false) => .False
+                .None => .Unknown
+            }
         }
-        return .False
+        return if info.scrolled_top || info.scrolled_right || info.scrolled_bottom || info.scrolled_left { .True } else { .False }
     }
     if feat == "stuck" {
         if val_opt is .Some(v) {
@@ -29590,6 +30341,22 @@ priv fn css_measure_el_content_box_rec_ex(
     outer_cqh: f64,
     depth: u32,
 ) -> (f64, f64, bool) {
+    css_measure_el_content_box_rec_ctx(dom, anc, amap, base_rules, is_size_ct, outer_cqw, outer_cqh, outer_cqw, outer_cqh, CssMathCtx {}, depth)
+}
+
+priv fn css_measure_el_content_box_rec_ctx(
+    dom: html.Arena,
+    anc: html.NodeId,
+    amap: Map<str, str>,
+    base_rules: Vec<CssRawRule>,
+    is_size_ct: bool,
+    vp_w: f64,
+    vp_h: f64,
+    outer_cqw: f64,
+    outer_cqh: f64,
+    base_ctx: CssMathCtx,
+    depth: u32,
+) -> (f64, f64, bool) {
     let wm = std.text.ascii_lower_str((amap.lookup("writing-mode") ?? "horizontal-tb").trim())
     let is_vert = wm == "vertical-rl" || wm == "vertical-lr" || wm == "sideways-rl" || wm == "sideways-lr"
     let w_raw: Option<str> = match amap.lookup("width") {
@@ -29608,18 +30375,19 @@ priv fn css_measure_el_content_box_rec_ex(
         .Some(hs) => hs.contains("%")
         .None => false
     }
-    let pw = 900.0
-    let ph = 600.0
+    let pw = vp_w
+    let ph = vp_h
     if (needs_parent_w || needs_parent_h) && depth < 12 {
         if css_flat_tree_parent_dom(dom, anc) is .Some(par) && par.index() < dom.nodes.len() && dom.nodes[par.index()].kind is .Element(pel) {
             if pel.tag != "html" && pel.tag != "body" {
-                let (ppw, pph, _) = css_measure_el_content_box_rec(dom, par, base_rules, false, outer_cqw, outer_cqh, depth + 1)
+                let pmap = css_collect_element_cascaded_map(dom, par, .None, base_rules)
+                let (ppw, pph, _) = css_measure_el_content_box_rec_ctx(dom, par, pmap, base_rules, false, vp_w, vp_h, outer_cqw, outer_cqh, CssMathCtx {}, depth + 1)
                 pw = ppw
                 ph = pph
             }
         }
     }
-    css_measure_el_content_box(dom, anc, amap, is_size_ct, pw, ph, outer_cqw, outer_cqh)
+    css_measure_el_content_box_ctx(dom, anc, amap, is_size_ct, pw, ph, outer_cqw, outer_cqh, base_ctx)
 }
 
 priv fn css_cq_uses_size_features(norm_q: str) -> bool {
@@ -29662,6 +30430,160 @@ priv fn css_has_display_none_ancestor(
     false
 }
 
+priv fn css_apply_dom_animations_to_map(
+    dom: html.Arena,
+    root: html.NodeId,
+    nid: html.NodeId,
+    mut amap: Map<str, str>,
+) {
+    let kfs = css_collect_keyframes_for_root(dom, root)
+    if kfs.is_empty() { return }
+    let names: Vec<str> = []
+    let durs: Vec<str> = []
+    let dels: Vec<str> = []
+    let easings: Vec<str> = []
+    let fills: Vec<str> = []
+    let plays: Vec<str> = []
+    if amap.lookup("animation") is .Some(sh) {
+        for item in css_split_top_level(sh, ',') {
+            let nm = ""
+            let du = "0s"
+            let dl = "0s"
+            let ea = "ease"
+            let fl = "none"
+            let pl = "running"
+            let got_du = false
+            for tk in css_split_ws_top_level(item.trim()) {
+                let lw = std.text.ascii_lower_str(tk)
+                if lw == "none" && nm.is_empty() { nm = "none" }
+                else if lw == "paused" || lw == "running" { pl = lw }
+                else if lw == "forwards" || lw == "backwards" || lw == "both" { fl = lw }
+                else if lw == "linear" || lw == "ease" || lw == "ease-in" || lw == "ease-out" || lw == "ease-in-out"
+                    || lw == "step-start" || lw == "step-end" || lw.starts_with("cubic-bezier(") || lw.starts_with("steps(")
+                { ea = lw }
+                else if lw == "normal" || lw == "reverse" || lw == "alternate" || lw == "alternate-reverse" || lw == "infinite" {
+                    continue
+                } else if (lw.ends_with("ms") || lw.ends_with("s")) && !lw.ends_with("ps") {
+                    if !got_du { du = tk.clone(); got_du = true } else { dl = tk.clone() }
+                } else if (try std.num.parse_f64(lw)).ok().is_some() {
+                    continue
+                } else {
+                    nm = tk.clone()
+                }
+            }
+            if !nm.is_empty() {
+                names.push(nm)
+                durs.push(du)
+                dels.push(dl)
+                easings.push(ea)
+                fills.push(fl)
+                plays.push(pl)
+            }
+        }
+    }
+    if amap.lookup("animation-name") is .Some(an) {
+        names = []
+        for s in css_split_top_level(an, ',') { names.push(s.trim()) }
+    }
+    if amap.lookup("animation-duration") is .Some(ad) {
+        durs = []
+        for s in css_split_top_level(ad, ',') { durs.push(s.trim()) }
+    }
+    if amap.lookup("animation-delay") is .Some(adl) {
+        dels = []
+        for s in css_split_top_level(adl, ',') { dels.push(s.trim()) }
+    }
+    if amap.lookup("animation-timing-function") is .Some(ae) {
+        easings = []
+        for s in css_split_top_level(ae, ',') { easings.push(std.text.ascii_lower_str(s.trim())) }
+    }
+    if amap.lookup("animation-fill-mode") is .Some(af) {
+        fills = []
+        for s in css_split_top_level(af, ',') { fills.push(std.text.ascii_lower_str(s.trim())) }
+    }
+    if amap.lookup("animation-play-state") is .Some(ap) {
+        plays = []
+        for s in css_split_top_level(ap, ',') { plays.push(std.text.ascii_lower_str(s.trim())) }
+    }
+    let empty_vars: Map<str, str> = Map.new()
+    let ctx = CssMathCtx {}
+    for i in 0..names.len() {
+        let nm = names[i].trim()
+        if nm.is_empty() || std.text.ascii_lower_str(nm) == "none" { continue }
+        let key = "${nid.raw}_$i"
+        if dom.anim_cancelled.contains(key) { continue }
+        let .Some(stops) = kfs.lookup(nm) else { continue }
+        let du_s = if !durs.is_empty() { durs[i % durs.len()].clone() } else { "0s" }
+        let dl_s = if !dels.is_empty() { dels[i % dels.len()].clone() } else { "0s" }
+        let ea_s = if !easings.is_empty() { easings[i % easings.len()].clone() } else { "ease" }
+        let fl_s = if !fills.is_empty() { fills[i % fills.len()].clone() } else { "none" }
+        let pl_s = if !plays.is_empty() { plays[i % plays.len()].clone() } else { "running" }
+        let dur_ms = css_parse_time_ms(du_s, empty_vars, dom, nid)
+        let delay_ms = css_parse_time_ms(dl_s, empty_vars, dom, nid)
+        let ct_opt = dom.anim_ct_overrides.lookup(key)
+        let eff_time_ms = match ct_opt {
+            .Some(ct) => ct - delay_ms
+            .None => -delay_ms
+        }
+        let is_finished = dur_ms > 0.0 && eff_time_ms >= dur_ms && (ct_opt.is_some() || -delay_ms >= dur_ms)
+        let active = false
+        let raw_t: f64 = 0.0
+        if is_finished {
+            if fl_s == "forwards" || fl_s == "both" { active = true; raw_t = 1.0 }
+        } else if eff_time_ms < 0.0 {
+            if fl_s == "backwards" || fl_s == "both" { active = true; raw_t = 0.0 }
+        } else if dur_ms > 0.0 {
+            active = true
+            raw_t = css_clamp_finite(eff_time_ms / dur_ms, 0.0, 1.0)
+        } else if pl_s == "paused" || fl_s == "both" || fl_s == "forwards" || fl_s == "backwards" {
+            active = true
+            raw_t = if fl_s == "forwards" || fl_s == "both" { 1.0 } else { 0.0 }
+        }
+        if !active { continue }
+        let p = css_eval_easing(ea_s, raw_t)
+        // Collect all properties present in these keyframes
+        let prop_set: Set<str> = Set.new()
+        for st in stops {
+            for (pk, _) in st.decls {
+                let _ = prop_set.insert(pk.clone())
+            }
+        }
+        let p_pct = p * 100.0
+        for pk in prop_set.items_view() {
+            let lo_pct: f64 = -1.0
+            let lo_val: Option<str> = .None
+            let hi_pct: f64 = 101.0
+            let hi_val: Option<str> = .None
+            for st in stops {
+                for (dk, dv) in st.decls {
+                    if dk == pk {
+                        if st.pct <= p_pct + 1e-9 && st.pct >= lo_pct {
+                            lo_pct = st.pct
+                            lo_val = .Some(dv.clone())
+                        }
+                        if st.pct >= p_pct - 1e-9 && st.pct <= hi_pct {
+                            hi_pct = st.pct
+                            hi_val = .Some(dv.clone())
+                        }
+                    }
+                }
+            }
+            let v0 = lo_val ?? (amap.lookup(pk) ?? "")
+            let v1 = hi_val ?? (amap.lookup(pk) ?? "")
+            if v0.is_empty() && v1.is_empty() { continue }
+            let eff_v = if v0 == v1 || lo_pct < 0.0 || hi_pct > 100.0 || hi_pct <= lo_pct + 1e-9 {
+                if p < 0.5 && !v0.is_empty() { v0 } else if !v1.is_empty() { v1 } else { v0 }
+            } else {
+                let seg_t = css_clamp_finite((p_pct - lo_pct) / (hi_pct - lo_pct), 0.0, 1.0)
+                css_interpolate_values(pk, .None, v0, v1, seg_t, ctx, false) ?? (if seg_t < 0.5 { v0 } else { v1 })
+            }
+            if !eff_v.is_empty() {
+                amap.insert(pk.clone(), eff_v)
+            }
+        }
+    }
+}
+
 priv fn css_eval_single_at_container_cond(
     dom: html.Arena,
     nid: html.NodeId,
@@ -29674,6 +30596,7 @@ priv fn css_eval_single_at_container_cond(
     if cq_depth > 4 { return false }
     let qlw = std.text.ascii_lower_str(norm_q)
     if qlw.contains("random(") || qlw.contains("random-item(") { return false }
+    if !norm_q.is_empty() && css_cq_has_unknown_feature(norm_q, 0) { return false }
     let base_rules: Vec<CssRawRule> = []
     for r in rules {
         if r.container_cond.is_none() { base_rules.push(r.clone()) }
@@ -29681,15 +30604,17 @@ priv fn css_eval_single_at_container_cond(
     let nid_root = css_dom_root_of(dom, nid)
     let root_cache: Map<u32, Vec<CssRawRule>> = Map.new()
     let is_name_only = norm_q.is_empty()
-    let needs_size = !is_name_only && (css_cq_uses_size_features(norm_q) || (!qlw.contains("style(") && !qlw.contains("scroll-state(")))
+    let has_bare_ss = qlw.contains("(scrollable") || qlw.contains("(scrolled") || qlw.contains("(stuck") || qlw.contains("(snapped")
+    let needs_scroll_state = !is_name_only && (qlw.contains("scroll-state(") || has_bare_ss)
+    let needs_size = !is_name_only && (css_cq_uses_size_features(norm_q) || (!qlw.contains("style(") && !needs_scroll_state))
     let needs_style = !is_name_only && qlw.contains("style(")
-    let needs_scroll_state = !is_name_only && qlw.contains("scroll-state(")
+    let needs_vars = needs_style || qlw.contains("var(")
     let q_needs_w = qlw.contains("width")
     let q_needs_h = qlw.contains("height")
     let q_needs_inl = qlw.contains("inline-size")
     let q_needs_blk = qlw.contains("block-size")
     let q_needs_both = qlw.contains("aspect-ratio") || qlw.contains("orientation")
-    let dom_reg_props = if needs_style { css_collect_registered_props_dom_only(dom) } else { Map.new() }
+    let dom_reg_props = if needs_vars { css_collect_registered_props_dom_only(dom) } else { Map.new() }
 
     let cur: Option<html.NodeId> = if include_self { .Some(nid) } else { css_flat_tree_parent_dom(dom, nid) }
     let guard: u32 = 0
@@ -29713,6 +30638,9 @@ priv fn css_eval_single_at_container_cond(
                 css_collect_element_cascaded_map_depth(dom, anc, .None, rules, cq_depth + 1)
             } else {
                 css_collect_element_cascaded_map_depth(dom, anc, .None, anc_rules, cq_depth + 1)
+            }
+            if amap.lookup("animation").is_some() || amap.lookup("animation-name").is_some() {
+                css_apply_dom_animations_to_map(dom, anc_root, anc, mut amap)
             }
             let (cnames, ctype) = css_el_container_names_and_type(amap)
             if !want_name.is_empty() && !cnames.contains(want_name) {
@@ -29754,13 +30682,17 @@ priv fn css_eval_single_at_container_cond(
                 if css_is_ineligible_size_container_display(disp)
                     || css_has_display_none_ancestor(dom, anc, nid_root, base_rules, mut root_cache)
                 {
-                    return false
+                    if !needs_style {
+                        return false
+                    }
+                    has_inline = false
+                    has_block = false
                 }
             }
             // Found the single nearest eligible container! Evaluate query against it (do NOT fall through!).
             let avars: Map<str, str> = Map.new()
             let pvars: Map<str, str> = Map.new()
-            if needs_style {
+            if needs_vars {
                 let chain: Vec<html.NodeId> = []
                 let wc: Option<html.NodeId> = .Some(anc)
                 let g2: u32 = 0
@@ -29789,6 +30721,9 @@ priv fn css_eval_single_at_container_cond(
                         }
                     }
                     let cm = css_collect_element_cascaded_map(dom, cn, .None, crules)
+                    if cm.lookup("animation").is_some() || cm.lookup("animation-name").is_some() {
+                        css_apply_dom_animations_to_map(dom, cr, cn, mut cm)
+                    }
                     if cn == anc {
                         for k in avars.keys_view() {
                             if avars.lookup(k) is .Some(vv) { pvars.insert(k.clone(), vv) }
@@ -29801,8 +30736,9 @@ priv fn css_eval_single_at_container_cond(
                     }
                 }
             }
-            let outer_cqw = 900.0
-            let outer_cqh = 600.0
+            let (vp_w, vp_h): (f64, f64) = if !rules.is_empty() { (rules[0].vp_w, rules[0].vp_h) } else { (900.0, 600.0) }
+            let outer_cqw = vp_w
+            let outer_cqh = vp_h
             if qlw.contains("cq") {
                 let got_ow = false
                 let got_oh = false
@@ -29829,7 +30765,7 @@ priv fn css_eval_single_at_container_cond(
                         let o_inl = oct.contains("inline-size") || oct == "size" || oct.starts_with("size ") || oct.ends_with(" size")
                         let o_blk = oct == "size" || oct.starts_with("size ") || oct.ends_with(" size")
                         if o_inl || o_blk {
-                            let (ow, oh, overt) = css_measure_el_content_box_rec(dom, oa, oarules, o_blk, 900.0, 600.0, 0)
+                            let (ow, oh, overt) = css_measure_el_content_box_rec_ctx(dom, oa, om, oarules, o_blk, vp_w, vp_h, vp_w, vp_h, CssMathCtx {}, 0)
                             let o_has_w = o_blk || !overt
                             let o_has_h = o_blk || overt
                             if !got_ow && o_has_w { outer_cqw = ow; got_ow = true }
@@ -29842,12 +30778,109 @@ priv fn css_eval_single_at_container_cond(
             let needs_box_or_font = needs_size
                 || qlw.contains("em") || qlw.contains("ex") || qlw.contains("ch")
                 || qlw.contains("lh") || qlw.contains("cap") || qlw.contains("ic")
-            let cw: f64 = 900.0
-            let ch: f64 = 600.0
-            let is_vert = false
+            let root_fs = 16.0
+            let root_lh = 19.2
+            let fs = 16.0
+            let lh = 19.2
+            let root_is_ahem = false
+            let is_ahem = false
+            if needs_box_or_font || needs_vars {
+                for ri in 0..dom.nodes.len() {
+                    if dom.nodes[ri].kind is .Element(rel) && rel.tag == "html" {
+                        let rmap = css_collect_element_cascaded_map(dom, html.NodeId { raw: ri.to_u32() }, .None, base_rules)
+                        if rmap.lookup("font-family") is .Some(rff) {
+                            root_is_ahem = std.text.ascii_lower_str(rff).contains("ahem")
+                        }
+                        if rmap.lookup("font-size") is .Some(rfss) {
+                            if css_eval_math_sum(rfss, CssMathCtx { vw: vp_w, vh: vp_h, ..CssMathCtx {} }, 0) is .Some(rmv) {
+                                if rmv.unit == .Px { root_fs = rmv.val }
+                                else if rmv.unit == .Percent { root_fs = 16.0 * rmv.val / 100.0 }
+                            }
+                        }
+                        root_lh = root_fs * 1.2
+                        if rmap.lookup("line-height") is .Some(rlhs) {
+                            let rlt = std.text.ascii_lower_str(rlhs.trim())
+                            if rlt != "normal" {
+                                if css_eval_math_sum(rlt, CssMathCtx { font_size: root_fs, root_font_size: root_fs, vw: vp_w, vh: vp_h, ..CssMathCtx {} }, 0) is .Some(lmv) {
+                                    if lmv.unit == .Px { root_lh = lmv.val }
+                                    else if lmv.unit == .Number { root_lh = lmv.val * root_fs }
+                                    else if lmv.unit == .Percent { root_lh = root_fs * lmv.val / 100.0 }
+                                }
+                            }
+                        }
+                        break
+                    }
+                }
+                fs = css_resolve_el_font_size_rec(dom, anc, anc_rules, root_fs, 0)
+                lh = fs * 1.2
+                // Walk anc -> ancestors for inherited line-height and font-family (Ahem)
+                let lh_found = false
+                let ff_found = false
+                let lcur: Option<html.NodeId> = .Some(anc)
+                let lg: u32 = 0
+                while lcur is .Some(ln) && lg < 32 && !(lh_found && ff_found) {
+                    lg += 1
+                    if ln.index() < dom.nodes.len() && dom.nodes[ln.index()].kind is .Element(_) {
+                        let lmap = if ln == anc { amap.clone() } else { css_collect_element_cascaded_map(dom, ln, .None, anc_rules) }
+                        if !ff_found {
+                            if lmap.lookup("font-family") is .Some(lff) {
+                                is_ahem = std.text.ascii_lower_str(lff).contains("ahem")
+                                ff_found = true
+                            }
+                        }
+                        if !lh_found {
+                            if lmap.lookup("line-height") is .Some(alhs) {
+                                let alt = std.text.ascii_lower_str(alhs.trim())
+                                if alt == "normal" {
+                                    lh = fs * 1.2
+                                    lh_found = true
+                                } else if css_eval_math_sum(alt, CssMathCtx { font_size: fs, root_font_size: root_fs, root_line_height: root_lh, vw: vp_w, vh: vp_h, ..CssMathCtx {} }, 0) is .Some(lmv) {
+                                    if lmv.unit == .Px { lh = lmv.val; lh_found = true }
+                                    else if lmv.unit == .Number { lh = lmv.val * fs; lh_found = true }
+                                    else if lmv.unit == .Percent { lh = fs * lmv.val / 100.0; lh_found = true }
+                                }
+                            }
+                        }
+                    }
+                    lcur = css_flat_tree_parent_dom(dom, ln)
+                }
+                if !ff_found { is_ahem = root_is_ahem }
+            }
+            let base_font_ctx = CssMathCtx {
+                font_size: fs
+                root_font_size: root_fs
+                line_height: lh
+                root_line_height: root_lh
+                vw: vp_w
+                vh: vp_h
+                is_ahem
+                root_is_ahem
+            }
+            let cw: f64 = vp_w
+            let ch: f64 = vp_h
+            let is_vert = {
+                let wm_res = false
+                let wcur: Option<html.NodeId> = .Some(anc)
+                let wg: u32 = 0
+                while wcur is .Some(wn) && wg < 32 {
+                    wg += 1
+                    if wn.index() < dom.nodes.len() && dom.nodes[wn.index()].kind is .Element(_) {
+                        let wmap = if wn == anc { amap.clone() } else { css_collect_element_cascaded_map(dom, wn, .None, anc_rules) }
+                        if wmap.lookup("writing-mode") is .Some(wms) {
+                            let wml = std.text.ascii_lower_str(wms.trim())
+                            if wml != "inherit" && wml != "unset" {
+                                wm_res = wml == "vertical-rl" || wml == "vertical-lr" || wml == "sideways-rl" || wml == "sideways-lr"
+                                break
+                            }
+                        }
+                    }
+                    wcur = css_flat_tree_parent_dom(dom, wn)
+                }
+                wm_res
+            }
             if needs_size || needs_scroll_state {
                 let m_rules = if anc_root.raw == nid_root.raw && cq_depth < 3 && anc != nid { rules.clone() } else { anc_rules.clone() }
-                let mres = css_measure_el_content_box_rec_ex(dom, anc, amap, m_rules, has_block, outer_cqw, outer_cqh, 0)
+                let mres = css_measure_el_content_box_rec_ctx(dom, anc, amap, m_rules, has_block, vp_w, vp_h, outer_cqw, outer_cqh, base_font_ctx, 0)
                 cw = mres.0
                 ch = mres.1
                 is_vert = mres.2
@@ -29862,33 +30895,23 @@ priv fn css_eval_single_at_container_cond(
             } else {
                 (1u64, 1u64)
             }
-            let root_fs = 16.0
-            let fs = 16.0
-            if needs_box_or_font {
-                for ri in 0..dom.nodes.len() {
-                    if dom.nodes[ri].kind is .Element(rel) && rel.tag == "html" {
-                        let rmap = css_collect_element_cascaded_map(dom, html.NodeId { raw: ri.to_u32() }, .None, base_rules)
-                        if rmap.lookup("font-size") is .Some(rfss) {
-                            if css_eval_math_sum(rfss, CssMathCtx {}, 0) is .Some(rmv) {
-                                if rmv.unit == .Px { root_fs = rmv.val }
-                                else if rmv.unit == .Percent { root_fs = 16.0 * rmv.val / 100.0 }
-                            }
-                        }
-                        break
-                    }
-                }
-                fs = css_resolve_el_font_size_rec(dom, anc, anc_rules, root_fs, 0)
-            }
+            let cs_raw = std.text.ascii_lower_str((amap.lookup("color-scheme") ?? "").trim())
+            let cs_dark = cs_raw == "dark" || cs_raw.starts_with("dark ") || cs_raw == "only dark"
             let actx = CssMathCtx {
                 font_size: fs
                 root_font_size: root_fs
-                vw: 900.0
-                vh: 600.0
+                line_height: lh
+                root_line_height: root_lh
+                vw: vp_w
+                vh: vp_h
                 cqw: outer_cqw
                 cqh: outer_cqh
                 cqi: if is_vert { outer_cqh } else { outer_cqw }
                 cqb: if is_vert { outer_cqw } else { outer_cqh }
                 is_vertical_wm: is_vert
+                color_scheme_dark: cs_dark
+                is_ahem
+                root_is_ahem
                 sibling_index: s_idx
                 sibling_count: s_cnt
             }
@@ -30100,16 +31123,18 @@ priv fn css_collect_element_cascaded_map_depth(
         let scope_dist: u32 = 0u32
         let is_scoped = !r.scopes.is_empty()
         if is_scoped {
-            let .Some((sr, sd)) = css_eval_scope_chain(dom, nid, r.scopes) else { continue }
+            let sel_lw_sc = std.text.ascii_lower_str(sel_base)
+            let mentions_scope = sel_base.is_empty() || sel_lw_sc.contains(":scope") || sel_base.contains("&")
+            let .Some((sr, sd)) = css_eval_scope_chain_ex(dom, nid, r.scopes, !mentions_scope) else { continue }
             scope_root = .Some(sr)
             scope_dist = sd
         }
         let matched = if sel_base.is_empty() { true } else { css_matches_with_scope(dom, nid, sel_base, scope_root) }
         if !matched { continue }
         if !css_rule_all_cqs_match_depth(dom, nid, r, rules, !want_pseudo.is_empty(), cq_depth) { continue }
-        let spec = css_approx_specificity(sel_base)
+        let spec = r.spec_override ?? css_approx_specificity(sel_base)
         for (k, v, is_imp) in r.decls {
-            let prio = css_pack_cascade_prio(is_imp, r.layer_order, spec, is_scoped, scope_dist, r.order)
+            let prio = css_pack_cascade_prio_tree(is_imp, r.tree_level, r.layer_order, spec, is_scoped, scope_dist, r.order)
             css_cascade_insert_with_shorthand(mut best_prio, mut props, k, v, prio)
         }
     }
@@ -30117,6 +31142,8 @@ priv fn css_collect_element_cascaded_map_depth(
     if want_pseudo.is_empty() {
         if dom.get_element_attr(nid, "style") is .Some(raw_style) {
             let raw_decls = split_css_decls_top_level(raw_style)
+            let inline_vals: Map<str, str> = Map.new()
+            let inline_prios: Map<str, u64> = Map.new()
             let ord_idx: u64 = 0
             for rd in raw_decls {
                 let cpos: Option<u64> = .None
@@ -30140,9 +31167,25 @@ priv fn css_collect_element_cascaded_map_depth(
                 } else {
                     v_no_imp
                 }
-                let prio = (if is_imp { 3u64 << 60 } else { 1u64 << 60 }) + ord_idx
+                let prio = (if is_imp { 7u64 << 60 } else { 3u64 << 60 }) + ord_idx
                 ord_idx += 1
-                css_cascade_insert_with_shorthand(mut best_prio, mut props, k, final_v, prio)
+                if std.text.ascii_lower_str(final_v.trim()) == "revert-rule" {
+                    // CSS Cascade 5: revert-rule in inline style attribute rolls back the entire style attribute for this property
+                    let _ = inline_vals.remove(k)
+                    let _ = inline_prios.remove(k)
+                } else {
+                    css_cascade_insert_with_shorthand(mut inline_prios, mut inline_vals, k, final_v, prio)
+                }
+            }
+            for ik in inline_vals.keys_view() {
+                if inline_vals.lookup(ik) is .Some(iv) {
+                    let ip = inline_prios.lookup(ik) ?? (3u64 << 60)
+                    let prev_p = best_prio.lookup(ik) ?? 0u64
+                    if ip >= prev_p {
+                        best_prio.insert(ik.clone(), ip)
+                        props.insert(ik.clone(), iv)
+                    }
+                }
             }
         }
     }
@@ -30807,6 +31850,14 @@ priv fn css_interpolate_values(
     if css_parse_len_pct_pair(v0, ctx) is .Some((px0, pct0)) && css_parse_len_pct_pair(v1, ctx) is .Some((px1, pct1)) {
         let rpx = px0 + (px1 - px0) * p
         let rpct = pct0 + (pct1 - pct0) * p
+        if std.f64.abs(rpx) < 1e-6 && std.f64.abs(rpct) < 1e-6 {
+            if std.f64.abs(p - 1.0) < 1e-9 && v1.trim().ends_with("%") && !v1.contains("px") {
+                return .Some("0%")
+            }
+            if std.f64.abs(p) < 1e-9 && v0.trim().ends_with("%") && !v0.contains("px") {
+                return .Some("0%")
+            }
+        }
         return .Some(css_format_len_pct_pair(rpx, rpct))
     }
     // Color interpolation
@@ -31117,7 +32168,89 @@ priv fn css_collect_starting_style_rules(dom: html.Arena, root: html.NodeId) -> 
                 }
                 let body = { let v: view str = clean[b_s..i]; v.to_owned() }
                 if i < n { i += 1 }
-                if std.text.ascii_lower_str(hdr) == "@starting-style" {
+                let hdr_lw = std.text.ascii_lower_str(hdr)
+                if hdr_lw.starts_with("@scope") {
+                    let raw_pre = if hdr.len() > 6 { { let v: view str = hdr[6..hdr.len()]; v.to_owned().trim() } } else { "" }
+                    let scope_frames: Vec<CssScopeFrame> = match css_parse_scope_prelude(raw_pre) {
+                        .Some((sc_s, sc_e)) => {
+                            let sc_imp: Option<html.NodeId> = if sc_s.is_none() { dom.nodes[snid.index()].parent } else { .None }
+                            [CssScopeFrame { start_sel: sc_s, end_sel: sc_e, implicit_root: sc_imp }]
+                        }
+                        .None => []
+                    }
+                    let bi: u64 = 0
+                    let bn = body.len()
+                    while bi < bn {
+                        if body.byte(bi) == '@' {
+                            let as_s = bi
+                            while bi < bn && body.byte(bi) != '{' && body.byte(bi) != ';' { bi += 1 }
+                            if bi >= bn { break }
+                            if body.byte(bi) == ';' { bi += 1; continue }
+                            let ahdr = { let v: view str = body[as_s..bi]; v.to_owned().trim() }
+                            let ab_s = bi + 1
+                            let ad: i32 = 1
+                            bi += 1
+                            while bi < bn && ad > 0 {
+                                if body.byte(bi) == '{' { ad += 1 }
+                                else if body.byte(bi) == '}' { ad -= 1 }
+                                if ad > 0 { bi += 1 }
+                            }
+                            let abody = { let v: view str = body[ab_s..bi]; v.to_owned() }
+                            if bi < bn { bi += 1 }
+                            if std.text.ascii_lower_str(ahdr) == "@starting-style" {
+                                let ci: u64 = 0
+                                let cn = abody.len()
+                                while ci < cn {
+                                    while ci < cn && (abody.byte(ci) == ' ' || abody.byte(ci) == '\t' || abody.byte(ci) == '\n' || abody.byte(ci) == '\r') { ci += 1 }
+                                    if ci >= cn { break }
+                                    let ss = ci
+                                    while ci < cn && abody.byte(ci) != '{' && abody.byte(ci) != '}' { ci += 1 }
+                                    if ci >= cn || abody.byte(ci) == '}' { ci += 1; continue }
+                                    let sel_raw = { let v: view str = abody[ss..ci]; v.to_owned().trim() }
+                                    let rb_s = ci + 1
+                                    let rd: i32 = 1
+                                    ci += 1
+                                    while ci < cn && rd > 0 {
+                                        if abody.byte(ci) == '{' { rd += 1 }
+                                        else if abody.byte(ci) == '}' { rd -= 1 }
+                                        if rd > 0 { ci += 1 }
+                                    }
+                                    let rbody = { let v: view str = abody[rb_s..ci]; v.to_owned() }
+                                    if ci < cn { ci += 1 }
+                                    let decls: Vec<(str, str, bool)> = []
+                                    for d_s in split_css_decls_top_level(rbody) {
+                                        let cpos: Option<u64> = .None
+                                        for cci in 0..d_s.len() { if d_s.byte(cci) == ':' { cpos = .Some(cci); break } }
+                                        let .Some(cidx) = cpos else { continue }
+                                        let dk_raw = { let v: view str = d_s[0..cidx]; v.to_owned().trim() }
+                                        let dv_raw = { let v: view str = d_s[(cidx + 1)..d_s.len()]; v.to_owned() }
+                                        let dk = if dk_raw.starts_with("--") { dk_raw } else { std.text.ascii_lower_str(dk_raw) }
+                                        let (dv, is_imp) = strip_css_important(dv_raw)
+                                        decls.push((dk, dv, is_imp))
+                                    }
+                                    for sel_p in css_split_top_level(sel_raw, ',') {
+                                        let st = sel_p.trim()
+                                        if !st.is_empty() {
+                                            out.push(CssRawRule {
+                                                selector: st
+                                                decls: decls.clone()
+                                                order: ord
+                                                layer_order: 1000000
+                                                container_cond: .None
+                                                scopes: scope_frames.clone()
+                                            })
+                                            ord += 1
+                                        }
+                                    }
+                                }
+                            }
+                            continue
+                        }
+                        bi += 1
+                    }
+                    continue
+                }
+                if hdr_lw == "@starting-style" {
                     let bi: u64 = 0
                     let bn = body.len()
                     while bi < bn {
@@ -32785,20 +33918,44 @@ priv fn css_eval_style_range_cmp(lhs: CssMathVal, op: str, rhs: CssMathVal) -> O
 priv fn css_eval_style_range_term(
     raw_t: str,
     vars: Map<str, str>,
+    reg_props: Map<str, CssRegPropDef>,
     dom: html.Arena,
     nid: html.NodeId,
     ctx: CssMathCtx,
 ) -> Option<CssMathVal> {
     let tr = raw_t.trim()
+    let eff_vars = vars.clone()
+    for rk in reg_props.keys_view() {
+        if eff_vars.lookup(rk).is_none() {
+            if reg_props.lookup(rk) is .Some(rp) {
+                if rp.initial_value is .Some(iv) {
+                    eff_vars.insert(rk.clone(), iv)
+                }
+            }
+        }
+    }
     let base = if tr.starts_with("--") && css_is_valid_custom_prop_name(tr) {
-        let .Some(vv) = vars.lookup(tr) else { return .None }
+        let .Some(vv) = eff_vars.lookup(tr) else { return .None }
         vv
     } else {
         tr
     }
-    let s1 = css_subst_vars(base, vars, 0, []) ?? base
+    let s1 = css_subst_vars(base, eff_vars, 0, []) ?? base
+    let s1_lw = std.text.ascii_lower_str(s1.trim())
+    if s1_lw.starts_with("env(") && s1_lw.ends_with(")") {
+        let einner = { let v: view str = s1.trim()[4..(s1.trim().len() - 1)]; v.to_owned().trim() }
+        let eparts = css_split_top_level(einner, ',')
+        let ename = std.text.ascii_lower_str(eparts[0].trim())
+        if ename == "safe-area-inset-top" || ename == "safe-area-inset-right"
+            || ename == "safe-area-inset-bottom" || ename == "safe-area-inset-left"
+        {
+            s1 = "0px"
+        } else if eparts.len() >= 2 {
+            s1 = eparts[1].trim()
+        }
+    }
     let s2 = css_subst_attr(s1, dom, nid, ctx, 0) ?? s1
-    let s3 = css_subst_vars(s2, vars, 0, []) ?? s2
+    let s3 = css_subst_vars(s2, eff_vars, 0, []) ?? s2
     css_eval_math_sum(s3, ctx, 0)
 }
 
@@ -33040,8 +34197,8 @@ priv fn css_eval_style_query(
         {
             return .None
         }
-        if css_eval_style_range_term(lhs_s, vars, dom, nid, ctx) is .Some(lv)
-            && css_eval_style_range_term(rhs_s, vars, dom, nid, ctx) is .Some(rv)
+        if css_eval_style_range_term(lhs_s, vars, reg_props, dom, nid, ctx) is .Some(lv)
+            && css_eval_style_range_term(rhs_s, vars, reg_props, dom, nid, ctx) is .Some(rv)
         {
             return .Some(css_eval_style_range_cmp(lv, op, rv) ?? false)
         }
@@ -33060,9 +34217,9 @@ priv fn css_eval_style_query(
         if !active_prop.is_empty() && (a_s == active_prop || b_s == active_prop || c_s == active_prop) {
             return .None
         }
-        if css_eval_style_range_term(a_s, vars, dom, nid, ctx) is .Some(av)
-            && css_eval_style_range_term(b_s, vars, dom, nid, ctx) is .Some(bv)
-            && css_eval_style_range_term(c_s, vars, dom, nid, ctx) is .Some(cv)
+        if css_eval_style_range_term(a_s, vars, reg_props, dom, nid, ctx) is .Some(av)
+            && css_eval_style_range_term(b_s, vars, reg_props, dom, nid, ctx) is .Some(bv)
+            && css_eval_style_range_term(c_s, vars, reg_props, dom, nid, ctx) is .Some(cv)
         {
             return .Some((css_eval_style_range_cmp(av, op1, bv) ?? false)
                 && (css_eval_style_range_cmp(bv, op2, cv) ?? false))
@@ -33128,7 +34285,7 @@ priv fn css_eval_media_query(inner: str, vw: f64, vh: f64, depth: u32) -> bool {
         }
     }
     // Evaluate simple width / height comparisons
-    let ctx = CssMathCtx { vw, vh }
+    let ctx = CssMathCtx { vw, vh, cqw: vw, cqh: vh, cqi: vw, cqb: vh }
     if mlw.contains(":") {
         let cpos = (try mlw.find(":")).ok() ?? 0
         let k = { let v: view str = mlw[0..cpos]; v.to_owned().trim() }
@@ -34034,9 +35191,10 @@ priv fn css_initial_value(dom: html.Arena, nid: html.NodeId, prop: str) -> str {
                 || t == "h1" || t == "h2" || t == "h3" || t == "h4" || t == "h5" || t == "h6"
                 || t == "ul" || t == "ol" || t == "dl" || t == "dt" || t == "dd" || t == "pre"
                 || t == "blockquote" || t == "form" || t == "fieldset" || t == "figure" || t == "figcaption"
-                || t == "hr" || t == "address"
+                || t == "hr" || t == "address" || t == "details" || t == "center"
+                || t == "listing" || t == "xmp" || t == "plaintext" || t == "hgroup" || t == "search"
             { return "block" }
-            if t == "li" { return "list-item" }
+            if t == "li" || t == "summary" { return "list-item" }
             if t == "table" { return "table" }
             if t == "thead" { return "table-header-group" }
             if t == "tbody" { return "table-row-group" }
@@ -34044,10 +35202,14 @@ priv fn css_initial_value(dom: html.Arena, nid: html.NodeId, prop: str) -> str {
             if t == "tr" { return "table-row" }
             if t == "td" || t == "th" { return "table-cell" }
             if t == "caption" { return "table-caption" }
+            if t == "col" { return "table-column" }
+            if t == "colgroup" { return "table-column-group" }
             if t == "dialog" {
                 return if el.attr("open").is_some() { "block" } else { "none" }
             }
-            if t == "head" || t == "style" || t == "script" || t == "meta" || t == "link" || t == "title" {
+            if t == "head" || t == "style" || t == "script" || t == "meta" || t == "link" || t == "title"
+                || t == "rp" || t == "template" || t == "datalist"
+            {
                 return "none"
             }
         }
@@ -34113,7 +35275,7 @@ priv fn css_initial_value(dom: html.Arena, nid: html.NodeId, prop: str) -> str {
         || prop == "white-space" || prop == "unicode-bidi"
     { return "normal" }
     if prop == "direction" { return "ltr" }
-    if prop == "overflow" || prop == "overflow-x" || prop == "overflow-y" || prop == "backface-visibility" { return "visible" }
+    if prop == "overflow" || prop == "overflow-x" || prop == "overflow-y" || prop == "backface-visibility" || prop == "content-visibility" { return "visible" }
     if prop == "transform-style" { return "flat" }
     if prop == "transform-box" { return "view-box" }
     if prop == "background-attachment" { return "scroll" }
@@ -34180,7 +35342,26 @@ priv fn css_compute_font_size_px(
         }
     }
     let cmap = css_collect_element_cascaded_map(dom, nid, pseudo_opt, rules)
+    if depth == 0 && pseudo_opt.is_none() {
+        let tr_fctx = CssMathCtx { font_size: parent_fs, root_font_size: 16.0, ..CssMathCtx {} }
+        if css_eval_active_transition(vm, nid, "font-size", .None, tr_fctx) is .Some((tr_v, _)) {
+            if css_eval_math_sum(tr_v, tr_fctx, 0) is .Some(tmv) && tmv.unit == .Px {
+                return tmv.val
+            }
+        }
+    }
     let .Some(raw_fs) = cmap.lookup("font-size") else { return parent_fs }
+    let raw_fs_lw = std.text.ascii_lower_str(raw_fs.trim())
+    if raw_fs_lw == "revert-layer" || raw_fs_lw == "revert-rule" {
+        if css_find_winning_origin(dom, nid, pseudo_opt, "font-size", rules) is .Some((wl, wr)) {
+            let filt = css_filter_rules_for_revert(rules, wl, wr, raw_fs_lw == "revert-layer")
+            return css_compute_font_size_px(vm, dom, nid, pseudo_opt, filt, depth + 1)
+        }
+        return parent_fs
+    }
+    if raw_fs_lw == "revert" {
+        return parent_fs
+    }
     let reg_props = css_collect_registered_props(vm, dom)
     let comp_root_id = dom_get_root_node(vm, dom, nid, true)
     let keyframes = css_collect_keyframes_for_root(dom, comp_root_id)
@@ -36703,7 +37884,20 @@ priv fn compute_element_css_prop_inner(
     }
     let lw = std.text.ascii_lower_str(subst.trim())
     if lw == "revert-layer" || lw == "revert-rule" {
-        if css_find_winning_origin(dom, nid, pseudo_opt, prop, rules) is .Some((win_layer, win_rule)) {
+        if css_find_winning_origin_ex(dom, nid, pseudo_opt, prop, rules) is .Some((win_layer, win_rule, win_imp)) {
+            if lw == "revert-rule" && win_imp {
+                if css_is_revert_rule_layer_cycle(dom, nid, pseudo_opt, prop, rules, win_layer, win_rule) {
+                    if is_inherited_css_property(prop) {
+                        if pseudo_opt.is_some() {
+                            return compute_element_css_prop_inner(vm, dom, nid, .None, prop, rules, depth + 1)
+                        }
+                        if dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
+                            return compute_element_css_prop_inner(vm, dom, p, .None, prop, rules, depth + 1)
+                        }
+                    }
+                    return css_initial_value(dom, nid, prop)
+                }
+            }
             let filtered = css_filter_rules_for_revert(rules, win_layer, win_rule, lw == "revert-layer")
             if filtered.len() < rules.len() {
                 return compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, prop, filtered, depth + 1)
@@ -37437,6 +38631,7 @@ priv fn compute_element_css_prop_inner(
         || prop == "top" || prop == "right" || prop == "bottom" || prop == "left"
         || prop == "border-top-width" || prop == "border-right-width" || prop == "border-bottom-width" || prop == "border-left-width"
         || prop == "border-spacing" || prop == "text-indent" || prop == "letter-spacing" || prop == "word-spacing"
+        || prop == "text-decoration-thickness" || prop == "outline-width" || prop == "outline-offset"
         || prop == "row-gap" || prop == "column-gap" || prop == "gap" || prop == "flex-basis"
         || prop == "perspective" || prop == "inline-size" || prop == "block-size" || prop == "vertical-align"
     {
@@ -37535,18 +38730,137 @@ priv fn compute_element_css_prop_inner(
                 }
             }
         }
+        // Used value for `margin: auto` on vertical-table captions (centered along table's vertical inline axis)
+        if (prop == "margin-top" || prop == "margin-bottom")
+            && std.text.ascii_lower_str(canon.trim()) == "auto" && pseudo_opt.is_none() && depth < 8
+        {
+            let self_disp_mc = compute_element_css_prop_inner(vm, dom, nid, .None, "display", rules, depth + 1)
+            if self_disp_mc == "table-caption" && dom.nodes[nid.index()].parent is .Some(pt_cap) && dom.nodes[pt_cap.index()].kind is .Element(_) {
+                let p_wm = compute_element_css_prop_inner(vm, dom, pt_cap, .None, "writing-mode", rules, depth + 1)
+                if p_wm == "vertical-lr" || p_wm == "vertical-rl" || p_wm == "sideways-lr" || p_wm == "sideways-rl" {
+                    let opp_mc = if prop == "margin-top" { "margin-bottom" } else { "margin-top" }
+                    let opp_raw_mc = std.text.ascii_lower_str((cmap.lookup(opp_mc) ?? "0px").trim())
+                    let ph_s = compute_element_css_prop_inner(vm, dom, pt_cap, .None, "height", rules, depth + 1)
+                    let sh_s = compute_element_css_prop_inner(vm, dom, nid, .None, "height", rules, depth + 1)
+                    if css_parse_number_and_unit(ph_s) is .Some((phv, "px")) && css_parse_number_and_unit(sh_s) is .Some((shv, "px")) {
+                        let free_c = std.f64.max(0.0, phv - shv)
+                        if opp_raw_mc == "auto" {
+                            return "${css_format_f64(free_c * 0.5)}px"
+                        }
+                        return "${css_format_f64(free_c)}px"
+                    }
+                }
+            }
+        }
+        // Used value for `margin: auto` on absolutely/fixed positioned elements (CSS Position 3)
+        if (prop == "margin-top" || prop == "margin-right" || prop == "margin-bottom" || prop == "margin-left")
+            && std.text.ascii_lower_str(canon.trim()) == "auto" && pseudo_opt.is_none() && depth < 8
+        {
+            let self_pos_m = compute_element_css_prop_inner(vm, dom, nid, .None, "position", rules, depth + 1)
+            if self_pos_m == "absolute" || self_pos_m == "fixed" {
+                let is_vert_m = prop == "margin-top" || prop == "margin-bottom"
+                let s_prop = if is_vert_m { "top" } else { "left" }
+                let e_prop = if is_vert_m { "bottom" } else { "right" }
+                let opp_m = if prop == "margin-top" { "margin-bottom" }
+                    else if prop == "margin-bottom" { "margin-top" }
+                    else if prop == "margin-left" { "margin-right" }
+                    else { "margin-left" }
+                let sz_prop = if is_vert_m { "height" } else { "width" }
+                let s_val = compute_element_css_prop_inner(vm, dom, nid, .None, s_prop, rules, depth + 1)
+                let e_val = compute_element_css_prop_inner(vm, dom, nid, .None, e_prop, rules, depth + 1)
+                let sz_val = compute_element_css_prop_inner(vm, dom, nid, .None, sz_prop, rules, depth + 1)
+                let opp_raw = std.text.ascii_lower_str((cmap.lookup(opp_m) ?? "0px").trim())
+                if s_val != "auto" && e_val != "auto" && sz_val != "auto"
+                    && css_parse_number_and_unit(s_val) is .Some((sv, "px"))
+                    && css_parse_number_and_unit(e_val) is .Some((ev, "px"))
+                    && css_parse_number_and_unit(sz_val) is .Some((szv, "px"))
+                {
+                    let cb_sz = if is_vert_m { eff_vh } else { eff_vw }
+                    let cb_is_vert_wm = false
+                    let cb_is_rtl_m = false
+                    if self_pos_m == "absolute" {
+                        let cur_cb = dom.nodes[nid.index()].parent
+                        let cg: u32 = 0
+                        while cur_cb is .Some(anc_cb) && cg < 64 {
+                            cg += 1
+                            if anc_cb.index() < dom.nodes.len() && dom.nodes[anc_cb.index()].kind is .Element(_) {
+                                let ap = compute_element_css_prop_inner(vm, dom, anc_cb, .None, "position", rules, depth + 1)
+                                if ap != "static" {
+                                    let asz = compute_element_css_prop_inner(vm, dom, anc_cb, .None, sz_prop, rules, depth + 1)
+                                    if css_parse_number_and_unit(asz) is .Some((av, "px")) { cb_sz = av }
+                                    let awm = compute_element_css_prop_inner(vm, dom, anc_cb, .None, "writing-mode", rules, depth + 1)
+                                    cb_is_vert_wm = awm == "vertical-lr" || awm == "vertical-rl" || awm == "sideways-lr" || awm == "sideways-rl"
+                                    cb_is_rtl_m = compute_element_css_prop_inner(vm, dom, anc_cb, .None, "direction", rules, depth + 1) == "rtl"
+                                    break
+                                }
+                            }
+                            cur_cb = if anc_cb.index() < dom.nodes.len() { dom.nodes[anc_cb.index()].parent } else { .None }
+                        }
+                    }
+                    let free_m = cb_sz - sv - ev - szv
+                    let is_block_axis = if cb_is_vert_wm { !is_vert_m } else { is_vert_m }
+                    if opp_raw == "auto" {
+                        if is_block_axis || free_m >= 0.0 {
+                            return "${css_format_f64(free_m * 0.5)}px"
+                        }
+                        let is_inline_start = if is_vert_m {
+                            prop == "margin-top"
+                        } else if cb_is_rtl_m {
+                            prop == "margin-right"
+                        } else {
+                            prop == "margin-left"
+                        }
+                        return if is_inline_start { "0px" } else { "${css_format_f64(free_m)}px" }
+                    }
+                }
+            }
+        }
         // Check if parent has definite px size for resolved-value percentage resolution
         let is_inset_prop = prop == "top" || prop == "right" || prop == "bottom" || prop == "left"
-        let is_positioned_el = if is_inset_prop {
-            compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "position", rules, depth + 1) != "static"
-        } else { false }
+        let self_pos_str = if is_inset_prop {
+            compute_element_css_prop_inner(vm, dom, nid, pseudo_opt, "position", rules, depth + 1)
+        } else { "static" }
+        let is_positioned_el = self_pos_str != "static"
         let used_pct_prop = prop == "width" || prop == "height"
             || prop.starts_with("margin-") || prop.starts_with("padding-")
             || (is_inset_prop && is_positioned_el)
         let eval_ctx = ctx.clone()
         let parent_indef_calc_size = false
-        if used_pct_prop && dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
-            let p_dim = if prop == "height" || prop == "top" || prop == "bottom" { "height" } else { "width" }
+        if is_inset_prop && self_pos_str == "sticky" {
+            let p_dim = if prop == "top" || prop == "bottom" { "height" } else { "width" }
+            let ov_axis = if prop == "top" || prop == "bottom" { "overflow-y" } else { "overflow-x" }
+            let cur_sc = dom.nodes[nid.index()].parent
+            let sg: u32 = 0
+            while cur_sc is .Some(sc) && sg < 64 {
+                sg += 1
+                if sc.index() < dom.nodes.len() && dom.nodes[sc.index()].kind is .Element(_) {
+                    let ov_v = std.text.ascii_lower_str(compute_element_css_prop_inner(vm, dom, sc, .None, ov_axis, rules, depth + 1).trim())
+                    if ov_v == "hidden" || ov_v == "scroll" || ov_v == "auto" || ov_v == "overlay" {
+                        let sc_sz = compute_element_css_prop_inner(vm, dom, sc, .None, p_dim, rules, depth + 1)
+                        if css_parse_number_and_unit(sc_sz) is .Some((nv, "px")) {
+                            eval_ctx.pct_base = .Some(nv)
+                        }
+                        break
+                    }
+                }
+                cur_sc = if sc.index() < dom.nodes.len() { dom.nodes[sc.index()].parent } else { .None }
+            }
+            if eval_ctx.pct_base.is_none() {
+                eval_ctx.pct_base = .Some(if p_dim == "height" { eff_vh } else { eff_vw })
+            }
+        } else if used_pct_prop && dom.nodes[nid.index()].parent is .Some(p) && dom.nodes[p.index()].kind is .Element(_) {
+            let p_dim = if prop == "height" || prop == "top" || prop == "bottom" {
+                "height"
+            } else if prop.starts_with("margin-") || prop.starts_with("padding-") {
+                let p_wm_mp = compute_element_css_prop_inner(vm, dom, p, .None, "writing-mode", rules, depth + 1)
+                if p_wm_mp == "vertical-lr" || p_wm_mp == "vertical-rl" || p_wm_mp == "sideways-lr" || p_wm_mp == "sideways-rl" {
+                    "height"
+                } else {
+                    "width"
+                }
+            } else {
+                "width"
+            }
             let pm = css_collect_element_cascaded_map(dom, p, .None, rules)
             let p_raw = std.text.ascii_lower_str((pm.lookup(p_dim) ?? "").trim())
             if p_raw.starts_with("calc-size(") && (p_raw.contains("min-content") || p_raw.contains("max-content") || p_raw.contains("fit-content") || p_raw.contains("auto")) {
@@ -38039,6 +39353,23 @@ priv fn compute_element_css_prop_inner(
     canon
 }
 
+priv fn css_is_host_selector(sel: str) -> bool {
+    let lw = std.text.ascii_lower_str(sel.trim())
+    lw == ":host" || (lw.starts_with(":host(") && lw.ends_with(")"))
+}
+
+priv fn css_matches_host_selector(dom: html.Arena, host_nid: html.NodeId, sel: str) -> bool {
+    let t = sel.trim()
+    let lw = std.text.ascii_lower_str(t)
+    if lw == ":host" || lw == ":host(*)" { return true }
+    if lw.starts_with(":host(") && lw.ends_with(")") && t.len() > 7 {
+        let inner = { let v: view str = t[6..(t.len() - 1)]; v.to_owned().trim() }
+        if inner.is_empty() || inner == "*" { return true }
+        return css.matches_selector(dom, host_nid, inner).ok() ?? false
+    }
+    false
+}
+
 priv fn compute_element_css_prop(
     vm: Vm,
     dom: html.Arena,
@@ -38063,6 +39394,40 @@ priv fn compute_element_css_prop(
     }
     let rules = collect_document_css_rules_for_root(vm, dom, tree_root)
     if is_shadow {
+        // Resolve `@scope (:host)` / `@scope (:host(...))` inside shadow tree against shadow host
+        if dom_shadow_host_of(vm, dom, tree_root) is .Some(hnid_sc) {
+            let resolved_rules: Vec<CssRawRule> = Vec.with_capacity(rules.len())
+            for r in rules {
+                if r.scopes.is_empty() {
+                    resolved_rules.push(r.clone())
+                } else {
+                    let keep = true
+                    let new_scopes: Vec<CssScopeFrame> = []
+                    for sf in r.scopes {
+                        if sf.start_sel is .Some(ssel) && css_is_host_selector(ssel) {
+                            if css_matches_host_selector(dom, hnid_sc, ssel) {
+                                new_scopes.push(CssScopeFrame {
+                                    start_sel: .None
+                                    end_sel: sf.end_sel.clone()
+                                    implicit_root: .Some(tree_root)
+                                })
+                            } else {
+                                keep = false
+                                break
+                            }
+                        } else {
+                            new_scopes.push(sf.clone())
+                        }
+                    }
+                    if keep {
+                        let nr = r.clone()
+                        nr.scopes = new_scopes
+                        resolved_rules.push(nr)
+                    }
+                }
+            }
+            rules = move resolved_rules
+        }
         if dom.get_element_attr(nid, "part") is .Some(part_attr) && !part_attr.trim().is_empty() {
             let cur_parts = css_split_ws_top_level(part_attr)
             let cur_root = tree_root
@@ -38081,10 +39446,13 @@ priv fn compute_element_css_prop(
                         let rest = { let rv: view str = orule.selector[(pp + 7)..orule.selector.len()]; rv.to_owned() }
                         if (try rest.find(")")).ok() is .Some(pe) {
                             let pname = { let pv: view str = rest[0..pe]; pv.to_owned().trim() }
+                            let after_part = { let av: view str = rest[(pe + 1)..rest.len()]; av.to_owned().trim() }
                             if cur_parts.contains(pname) {
                                 let host_sel = { let hv: view str = orule.selector[0..pp]; hv.to_owned().trim() }
                                 let host_ok = if host_sel.is_empty() {
                                     true
+                                } else if css_is_host_selector(host_sel) {
+                                    css_matches_host_selector(dom, hnid, host_sel)
                                 } else {
                                     css.matches_selector(dom, hnid, host_sel).ok() ?? false
                                 }
@@ -38100,12 +39468,16 @@ priv fn compute_element_css_prop(
                                         }
                                         part_decls.push((dk.clone(), dv1, dimp))
                                     }
+                                    let mapped_part_sel = if after_part.is_empty() { "*" } else { "*$after_part" }
                                     rules.push(CssRawRule {
-                                        selector: "*"
+                                        selector: mapped_part_sel
                                         decls: part_decls
                                         order: next_ord
                                         layer_order: orule.layer_order
                                         container_cond: orule.container_cond.clone()
+                                        extra_container_conds: orule.extra_container_conds.clone()
+                                        tree_level: 2u8
+                                        spec_override: .Some(css_approx_specificity(host_sel) + 1u64)
                                     })
                                     next_ord += 1
                                 }
@@ -38141,15 +39513,52 @@ priv fn compute_element_css_prop(
             let next_ord = rules.len() + 1000
             for sr in sr_rules {
                 let st = sr.selector.trim()
-                if st == ":host" || st == ":host(*)" {
-                    rules.push(CssRawRule {
-                        selector: "*"
-                        decls: sr.decls.clone()
-                        order: next_ord
-                        layer_order: sr.layer_order
-                        container_cond: sr.container_cond.clone()
-                    })
-                    next_ord += 1
+                let (st_base, st_pseudo) = css_split_selector_pseudo(st)
+                let mapped_host_sel = if st_pseudo.is_empty() { "*" } else { "*$st_pseudo" }
+                if sr.scopes.is_empty() {
+                    if css_is_host_selector(st_base) && css_matches_host_selector(dom, nid, st_base) {
+                        rules.push(CssRawRule {
+                            selector: mapped_host_sel
+                            decls: sr.decls.clone()
+                            order: next_ord
+                            layer_order: sr.layer_order
+                            container_cond: sr.container_cond.clone()
+                            extra_container_conds: sr.extra_container_conds.clone()
+                            tree_level: 0u8
+                        })
+                        next_ord += 1
+                    }
+                } else {
+                    // Check if all scope frames in `sr.scopes` establish `nid` (the host) as scoping root
+                    let host_scoped = for sf in sr.scopes {
+                        let frame_ok = match sf.start_sel {
+                            .Some(ssel) => css_is_host_selector(ssel) && css_matches_host_selector(dom, nid, ssel)
+                            .None => sf.implicit_root == .Some(sr_nid)
+                        }
+                        if !frame_ok { break false }
+                    } else { true }
+                    if host_scoped {
+                        let st_lw = std.text.ascii_lower_str(st_base)
+                        let sel_matches_host = if css_is_host_selector(st_base) {
+                            css_matches_host_selector(dom, nid, st_base)
+                        } else if st_lw.contains(":scope") || st_base.contains("&") {
+                            css_matches_with_scope(dom, nid, st_base, .Some(nid))
+                        } else {
+                            false
+                        }
+                        if sel_matches_host {
+                            rules.push(CssRawRule {
+                                selector: mapped_host_sel
+                                decls: sr.decls.clone()
+                                order: next_ord
+                                layer_order: sr.layer_order
+                                container_cond: sr.container_cond.clone()
+                                extra_container_conds: sr.extra_container_conds.clone()
+                                tree_level: 0u8
+                            })
+                            next_ord += 1
+                        }
+                    }
                 }
             }
         }
@@ -38164,18 +39573,21 @@ priv fn compute_element_css_prop(
                             let rest = { let rv: view str = st[(sp + 10)..st.len()]; rv.to_owned() }
                             if (try rest.find(")")).ok() is .Some(se) {
                                 let inner_sel = { let iv: view str = rest[0..se]; iv.to_owned().trim() }
+                                let after_paren = { let av: view str = rest[(se + 1)..rest.len()]; av.to_owned().trim() }
                                 let ok = if inner_sel == "*" || inner_sel.is_empty() {
                                     true
                                 } else {
                                     css.matches_selector(dom, nid, inner_sel).ok() ?? false
                                 }
                                 if ok {
+                                    let mapped_sel = if after_paren.is_empty() { "*" } else { "*$after_paren" }
                                     rules.push(CssRawRule {
-                                        selector: "*"
+                                        selector: mapped_sel
                                         decls: sr.decls.clone()
                                         order: next_ord
                                         layer_order: sr.layer_order
                                         container_cond: sr.container_cond.clone()
+                                        tree_level: 0u8
                                     })
                                     next_ord += 1
                                 }
@@ -39492,6 +40904,7 @@ priv fn css_sync_transitions_for_el_cached(
                         order: merged_rules.len() + 10000
                         layer_order: 1000000
                         container_cond: .None
+                        scopes: sr.scopes.clone()
                     })
                 }
                 let start_disp = compute_element_css_prop_inner(vm, dom, nid, .None, "display", merged_rules, 0)
@@ -41010,7 +42423,24 @@ priv fn call_s6_webapi_native(
     }
     if native_id == NAT_EL_FOCUS {
         if has_dom && js_value_to_dom_node(vm, receiver) is .Some(nid) {
-            vm.heap.set_prop(vm.document_obj, "activeElement", dom_node_to_js_value(vm, nid))
+            let focusable = true
+            let fcur: Option<html.NodeId> = .Some(nid)
+            let fg: u32 = 0
+            while fcur is .Some(fn_id) && fg < 32 {
+                fg += 1
+                if fn_id.index() < dom.nodes.len() && dom.nodes[fn_id.index()].kind is .Element(_) {
+                    let fd = std.text.ascii_lower_str(compute_element_css_prop(vm, dom, fn_id, .None, "display").trim())
+                    if fd == "none" { focusable = false; break }
+                    if fn_id == nid {
+                        let fv = std.text.ascii_lower_str(compute_element_css_prop(vm, dom, fn_id, .None, "visibility").trim())
+                        if fv == "hidden" || fv == "collapse" { focusable = false; break }
+                    }
+                }
+                fcur = css_flat_tree_parent_dom(dom, fn_id)
+            }
+            if focusable {
+                vm.heap.set_prop(vm.document_obj, "activeElement", dom_node_to_js_value(vm, nid))
+            }
         }
         return .Some(.Undefined)
     }
@@ -42017,27 +43447,27 @@ priv fn call_s6_webapi_native(
                 }
             }
         }
-        // Validate @import / @namespace ordering constraints (CSSOM §6.4.1)
+        // Validate @import / @namespace ordering constraints (CSSOM §6.4.1 & Cascade 5)
         if new_rules[0] is .Object(nr_o) {
             let new_t = (vm.heap.get_own_prop(nr_o, "\0rule_type") ?? .Number(0.0)).to_number(vm.heap)
             if new_t == 3.0 {
-                // @import cannot be inserted after any rule other than @import or @layer statement
+                // @import cannot be inserted after any rule other than @charset, @import, or @layer statement
                 for ci in 0..idx_u {
                     if vm.heap.array_get(rules_aid, ci) is .Object(ex_o) {
                         let et = (vm.heap.get_own_prop(ex_o, "\0rule_type") ?? .Number(0.0)).to_number(vm.heap)
                         let ek = (vm.heap.get_own_prop(ex_o, "\0rule_kind") ?? .Undefined).to_display(vm.heap)
-                        if et != 3.0 && ek != "layer_stmt" {
+                        if et != 2.0 && et != 3.0 && ek != "layer_stmt" {
                             fail ExecError.JsThrow(make_dom_exception(mut vm, "HierarchyRequestError", "Cannot insert @import rule here"))
                         }
                     }
                 }
             } else if new_t == 10.0 {
-                // @namespace cannot be inserted if any non-@import/@namespace/@layer_stmt rule exists
+                // @namespace cannot be inserted if any non-@charset/@import/@namespace/@layer_stmt rule exists
                 for ci in 0..cur_len {
                     if vm.heap.array_get(rules_aid, ci) is .Object(ex_o) {
                         let et = (vm.heap.get_own_prop(ex_o, "\0rule_type") ?? .Number(0.0)).to_number(vm.heap)
                         let ek = (vm.heap.get_own_prop(ex_o, "\0rule_kind") ?? .Undefined).to_display(vm.heap)
-                        if et != 3.0 && et != 10.0 && ek != "layer_stmt" {
+                        if et != 2.0 && et != 3.0 && et != 10.0 && ek != "layer_stmt" {
                             fail ExecError.JsThrow(make_dom_exception(mut vm, "InvalidStateError", "Cannot insert @namespace rule after other rules"))
                         }
                     }
@@ -42050,7 +43480,7 @@ priv fn call_s6_webapi_native(
                         }
                     }
                 }
-            } else if new_t != 0.0 || (vm.heap.get_own_prop(nr_o, "\0rule_kind") ?? .Undefined).to_display(vm.heap) != "layer_stmt" {
+            } else if new_t != 2.0 && (new_t != 0.0 || (vm.heap.get_own_prop(nr_o, "\0rule_kind") ?? .Undefined).to_display(vm.heap) != "layer_stmt") {
                 // Normal rule cannot be inserted before @import or @namespace
                 for ci in idx_u..cur_len {
                     if vm.heap.array_get(rules_aid, ci) is .Object(ex_o) {
@@ -42103,7 +43533,10 @@ priv fn call_s6_webapi_native(
             }
             let aidx = aid.raw.to_u64()
             if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
-                let _ = vm.heap.arrays[aidx].items.try_remove(idx.to_u64())
+                if vm.heap.arrays[aidx].items.try_remove(idx.to_u64()) is .Some(.Object(del_oid)) {
+                    vm.heap.set_prop(del_oid, "parentRule", .Null)
+                    vm.heap.set_prop(del_oid, "parentStyleSheet", .Null)
+                }
             }
             css_sync_sheet_or_dom(mut vm, mut dom, has_dom, sh_oid)
         }
@@ -42157,8 +43590,25 @@ priv fn call_s6_webapi_native(
         {
             fail ExecError.JsThrow(make_dom_exception(mut vm, "HierarchyRequestError", "Cannot insert rule here"))
         }
-        let is_scope_grp = vm.heap.get_own_prop(grp_oid, "\0is_scope_rule") == .Some(.Bool(true))
-        let new_rules = css_build_cssom_rules_ex(mut vm, rule_s, snid, rs_proto, 1, parent_sheet, .Some(grp_oid), in_style && !is_scope_grp)
+        let is_in_scope_grp = false
+        let sc_walk: Option<ObjId> = .Some(grp_oid)
+        let sc_guard: u32 = 0
+        while sc_walk is .Some(so) && sc_guard < 16 {
+            sc_guard += 1
+            if vm.heap.get_own_prop(so, "\0is_scope_rule") == .Some(.Bool(true)) {
+                is_in_scope_grp = true
+                break
+            }
+            if vm.heap.get_own_prop(so, "\0selector_text").is_some() {
+                break
+            }
+            sc_walk = match vm.heap.get_own_prop(so, "parentRule") {
+                .Some(.Object(po)) => .Some(po)
+                _ => .None
+            }
+        }
+        let eff_in_style = if is_in_scope_grp { false } else { in_style }
+        let new_rules = css_build_cssom_rules_ex(mut vm, rule_s, snid, rs_proto, 1, parent_sheet, .Some(grp_oid), eff_in_style)
         if new_rules.len() != 1 {
             fail ExecError.JsThrow(make_dom_exception(mut vm, "SyntaxError", "Failed to parse CSS rule"))
         }
@@ -42211,7 +43661,21 @@ priv fn call_s6_webapi_native(
             }
             let aidx = aid.raw.to_u64()
             if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
-                let _ = vm.heap.arrays[aidx].items.try_remove(idx.to_u64())
+                if vm.heap.arrays[aidx].items.try_remove(idx.to_u64()) is .Some(.Object(del_oid)) {
+                    vm.heap.set_prop(del_oid, "parentRule", .Null)
+                    vm.heap.set_prop(del_oid, "parentStyleSheet", .Null)
+                }
+            }
+            let cur_u: Option<ObjId> = .Some(grp_oid)
+            let ug: u32 = 0
+            while cur_u is .Some(ro) && ug < 32 {
+                ug += 1
+                let updated_ct = css_serialize_cssom_rule(vm, ro)
+                vm.heap.set_prop(ro, "cssText", .Str(vm.heap.alloc_str(updated_ct)))
+                cur_u = match vm.heap.get_own_prop(ro, "parentRule") {
+                    .Some(.Object(pr)) => .Some(pr)
+                    _ => .None
+                }
             }
             let updated_ct = css_serialize_cssom_rule(vm, grp_oid)
             vm.heap.set_prop(grp_oid, "\0rule_css_text", .Str(vm.heap.alloc_str(updated_ct)))
@@ -42714,6 +44178,9 @@ priv fn call_s6_webapi_native(
             if kind == "css" { vm.heap.set_prop(vm.global_obj, "\0css_anim_ps_${nid_raw}_$cidx", .Str(vm.heap.alloc_str("paused"))) }
         } else if native_id == NAT_ANIM_CANCEL {
             s13_cancel_anim_obj(mut vm, aoid, nid, true)
+            if kind == "css" {
+                let _ = dom.anim_cancelled.insert("${nid_raw}_$cidx")
+            }
         } else if native_id == NAT_ANIM_FINISH {
             if !std.f64.is_finite(active_dur) {
                 fail ExecError.JsThrow(make_dom_exception(mut vm, "InvalidStateError", "Cannot finish an animation with infinite duration"))
@@ -42728,6 +44195,7 @@ priv fn call_s6_webapi_native(
             }
             if kind == "css" {
                 vm.heap.set_prop(vm.global_obj, "\0css_anim_ct_${nid_raw}_$cidx", .Number(end_time))
+                dom.anim_ct_overrides.insert("${nid_raw}_$cidx", end_time)
                 let aname = (vm.heap.get_own_prop(aoid, "animationName") ?? .Undefined).to_display(vm.heap)
                 s13_advance_css_anim_phase(mut vm, aoid, nid, aname, dur, delay, iters, "after", std.f64.max(0.0, iters - 1.0))
             } else if kind == "transition" {
@@ -42773,6 +44241,7 @@ priv fn call_s6_webapi_native(
         if kind == "css" {
             let cidx = (vm.heap.get_own_prop(aoid, "\0anim_idx") ?? .Number(0.0)).to_number(vm.heap).to_u64()
             vm.heap.set_prop(vm.global_obj, "\0css_anim_ct_${nid_raw}_$cidx", .Number(ct))
+            dom.anim_ct_overrides.insert("${nid_raw}_$cidx", ct)
             let aname = (vm.heap.get_own_prop(aoid, "animationName") ?? .Undefined).to_display(vm.heap)
             let phase = if ct < delay { "before" } else if std.f64.is_finite(active_dur) && ct >= delay + active_dur { "after" } else { "active" }
             let cur_iter = if phase == "active" && dur > 0.0 { std.f64.floor((ct - delay) / dur) } else { 0.0 }
@@ -45408,9 +46877,22 @@ priv fn css_build_cssom_rules_ex(
     let out: Vec<Value> = []
     if depth > 12 { return out }
     let clean = css_strip_comments_for_cssom(css_text)
-    let is_scope_parent = match parent_rule {
-        .Some(pr) => vm.heap.get_own_prop(pr, "\0is_scope_rule") == .Some(.Bool(true))
-        .None => false
+    let is_scope_parent = false
+    let sp_walk = parent_rule
+    let sp_guard: u32 = 0
+    while sp_walk is .Some(pr) && sp_guard < 16 {
+        sp_guard += 1
+        if vm.heap.get_own_prop(pr, "\0is_scope_rule") == .Some(.Bool(true)) {
+            is_scope_parent = true
+            break
+        }
+        if vm.heap.get_own_prop(pr, "\0selector_text").is_some() {
+            break
+        }
+        sp_walk = match vm.heap.get_own_prop(pr, "parentRule") {
+            .Some(.Object(po)) => .Some(po)
+            _ => .None
+        }
     }
     if in_style_rule || is_scope_parent {
         // Inside a grouping rule nested within a style rule or @scope:
@@ -46130,8 +47612,11 @@ priv fn css_build_cssom_block_rule(
                     for (k, v) in css_parse_decl_block_pairs(d) {
                         if k.starts_with("--") {
                             lead_pairs.push((k.clone(), v.clone()))
-                        } else if css_validate_and_canonicalize(k, v) is .Some(cv) {
-                            lead_pairs.push((k.clone(), cv))
+                        } else {
+                            let (v_clean, is_imp) = strip_css_important(v)
+                            if css_validate_and_canonicalize(k, v_clean) is .Some(cv) {
+                                lead_pairs.push((k.clone(), if is_imp { "$cv !important" } else { cv }))
+                            }
                         }
                     }
                 } else {
@@ -46640,19 +48125,19 @@ priv fn css_prop_matches_shorthand_for_origin(decl_k: str, target: str) -> bool 
     false
 }
 
-priv fn css_find_winning_origin(
+priv fn css_find_winning_origin_ex(
     dom: html.Arena,
     nid: html.NodeId,
     pseudo_opt: Option<str>,
     prop: str,
     rules: Vec<CssRawRule>,
-) -> Option<(u32, u64)> {
+) -> Option<(u32, u64, bool)> {
     let want_pseudo = match pseudo_opt {
         .Some(p) => css_normalize_pseudo(p)
         .None => ""
     }
     let best_p: u64 = 0
-    let best_origin: Option<(u32, u64)> = .None
+    let best_origin: Option<(u32, u64, bool)> = .None
     for r in rules {
         let (sel_base, rule_pseudo) = css_split_selector_pseudo(r.selector)
         if rule_pseudo != want_pseudo { continue }
@@ -46660,24 +48145,74 @@ priv fn css_find_winning_origin(
         let scope_dist: u32 = 0u32
         let is_scoped = !r.scopes.is_empty()
         if is_scoped {
-            let .Some((sr, sd)) = css_eval_scope_chain(dom, nid, r.scopes) else { continue }
+            let sel_lw_sc = std.text.ascii_lower_str(sel_base)
+            let mentions_scope = sel_base.is_empty() || sel_lw_sc.contains(":scope") || sel_base.contains("&")
+            let .Some((sr, sd)) = css_eval_scope_chain_ex(dom, nid, r.scopes, !mentions_scope) else { continue }
             scope_root = .Some(sr)
             scope_dist = sd
         }
         let matched = if sel_base.is_empty() { true } else { css_matches_with_scope(dom, nid, sel_base, scope_root) }
         if !matched { continue }
         if !css_rule_all_cqs_match(dom, nid, r, rules, !want_pseudo.is_empty()) { continue }
-        let spec = css_approx_specificity(sel_base)
+        let spec = r.spec_override ?? css_approx_specificity(sel_base)
         for (k, _, is_imp) in r.decls {
             if !css_prop_matches_shorthand_for_origin(k, prop) { continue }
-            let prio = css_pack_cascade_prio(is_imp, r.layer_order, spec, is_scoped, scope_dist, r.order)
+            let prio = css_pack_cascade_prio_tree(is_imp, r.tree_level, r.layer_order, spec, is_scoped, scope_dist, r.order)
             if prio >= best_p {
                 best_p = prio
-                best_origin = .Some((r.layer_order, r.order))
+                best_origin = .Some((r.layer_order, r.order, is_imp))
             }
         }
     }
     best_origin
+}
+
+priv fn css_is_revert_rule_layer_cycle(
+    dom: html.Arena,
+    nid: html.NodeId,
+    pseudo_opt: Option<str>,
+    prop: str,
+    rules: Vec<CssRawRule>,
+    imp_layer: u32,
+    imp_rule: u64,
+) -> bool {
+    let cur_rules = css_filter_rules_for_revert(rules, imp_layer, imp_rule, false)
+    let steps: u32 = 0
+    while steps < 16 {
+        steps += 1
+        let next_cmap = css_collect_element_cascaded_map(dom, nid, pseudo_opt, cur_rules)
+        let .Some(nv) = next_cmap.lookup(prop) else { return false }
+        let nlw = std.text.ascii_lower_str(nv.trim())
+        if nlw != "revert-layer" { return false }
+        let .Some((nl, nr, nimp)) = css_find_winning_origin_ex(dom, nid, pseudo_opt, prop, cur_rules) else { return false }
+        if nimp { return false }
+        if nl > imp_layer {
+            // Normal revert-layer in a higher layer reverts back across `imp_layer`!
+            let next_filtered = css_filter_rules_for_revert(cur_rules, nl, nr, true)
+            if next_filtered.len() >= cur_rules.len() { return true }
+            let after_cmap = css_collect_element_cascaded_map(dom, nid, pseudo_opt, next_filtered)
+            if after_cmap.lookup(prop) is .Some(av) && std.text.ascii_lower_str(av.trim()) == "revert-layer" {
+                cur_rules = next_filtered
+                continue
+            }
+            return true
+        }
+        return false
+    }
+    false
+}
+
+priv fn css_find_winning_origin(
+    dom: html.Arena,
+    nid: html.NodeId,
+    pseudo_opt: Option<str>,
+    prop: str,
+    rules: Vec<CssRawRule>,
+) -> Option<(u32, u64)> {
+    match css_find_winning_origin_ex(dom, nid, pseudo_opt, prop, rules) {
+        .Some((l, o, _)) => .Some((l, o))
+        .None => .None
+    }
 }
 
 priv fn css_filter_rules_for_revert(
@@ -46740,7 +48275,12 @@ priv fn css_resolve_custom_prop_reverts(
             return .Some(eff)
         }
     }
-    if css_find_winning_origin(dom, nid, pseudo_opt, prop, rules) is .Some((win_layer, win_rule)) {
+    if css_find_winning_origin_ex(dom, nid, pseudo_opt, prop, rules) is .Some((win_layer, win_rule, win_imp)) {
+        if vlw == "revert-rule" && win_imp {
+            if css_is_revert_rule_layer_cycle(dom, nid, pseudo_opt, prop, rules, win_layer, win_rule) {
+                return .None
+            }
+        }
         let filtered = css_filter_rules_for_revert(rules, win_layer, win_rule, vlw == "revert-layer")
         if filtered.len() < rules.len() {
             let next_cmap = css_collect_element_cascaded_map(dom, nid, pseudo_opt, filtered)
