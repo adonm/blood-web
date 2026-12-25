@@ -1845,7 +1845,7 @@ priv fn abort_signal_fire(
         vm.heap.set_prop(ev_oid, "currentTarget", .Object(soid))
         vm.heap.set_prop(ev_oid, "srcElement", .Object(soid))
         let onabort = vm.heap.get_prop(soid, "onabort")
-        if onabort is .Function(_) {
+        if onabort is .Function(_) && s14_is_target_obj_fully_active(vm, soid) {
             let _ = invoke_value(mut vm, onabort, .Object(soid), [.Object(ev_oid)], mut dom, has_dom)?
         }
         let _ = obj_dispatch_event(mut vm, soid, [.Object(ev_oid)], mut dom, has_dom)?
@@ -1877,6 +1877,9 @@ priv fn encode_utf8_replace_surrogates(s: str) -> Vec<u8> {
 
 priv fn construct_abort_controller(mut vm: Vm) -> Value {
     let sig_oid = construct_abort_signal(mut vm, false, .Undefined)
+    if vm.current_realm_global is .Some(rg) {
+        vm.heap.set_prop(sig_oid, "\0realm_global", .Object(rg))
+    }
     let ctrl_oid = vm.heap.alloc_object_with_proto(.Some(vm.abort_controller_proto))
     vm.heap.set_prop(ctrl_oid, "signal", .Object(sig_oid))
     .Object(ctrl_oid)
@@ -2401,6 +2404,7 @@ priv struct MutationTargetReg {
     attribute_old_value: bool = false
     character_data_old_value: bool = false
     attribute_filter: Option<Vec<str>> = .None
+    is_transient: bool = false
 }
 
 priv struct MutationObserverData {
@@ -2463,31 +2467,11 @@ priv fn notify_mutation_full(
             opaque_ranges_disconnect_subtree(mut vm, dom, rn)
         }
     }
-    if kind == "attributes" && attr_name == .Some("style") {
-        if dom.get_element_attr(target, "style") is .Some(st_s) {
-            let slw = std.text.ascii_lower_str(st_s)
-            if slw.contains("animation-play-state") && slw.contains("running") {
-                let key_sched = "\0anim_sched_${target.raw}"
-                if vm.heap.get_own_prop(vm.global_obj, key_sched).is_none() {
-                    vm.heap.set_prop(vm.global_obj, key_sched, .Bool(true))
-                    let holder = vm.heap.alloc_object()
-                    vm.heap.set_prop(holder, "\0nid", .Number(target.raw.to_f64()))
-                    let cb_fid = vm.heap.alloc_bound_native_fn(NAT_ANIM_END_TIMER, "", .Some(.Object(holder)))
-                    let id = vm.next_timer_id
-                    vm.next_timer_id += 1
-                    let order = vm.timer_seq
-                    vm.timer_seq += 1
-                    vm.timers.push(TimerTask {
-                        id
-                        delay_ms: 10
-                        order
-                        callback: .Function(cb_fid)
-                        interval_ms: .None
-                        fire_at_ms: vm.now_ms + 10
-                    })
-                }
-            }
-        }
+    if kind == "attributes" && (attr_name == .Some("style") || attr_name == .Some("class")) {
+        s14_schedule_anim_or_transition_events(mut vm, dom, target, attr_name)
+    }
+    if kind == "attributes" && attr_name == .Some("src") && dom.tag_of(target) == .Some("img") {
+        s14_schedule_img_load_if_ready(mut vm, dom, target)
     }
     if kind == "childList"
         || (kind == "attributes" && (attr_name == .Some("slot") || attr_name == .Some("name")))
@@ -2496,6 +2480,38 @@ priv fn notify_mutation_full(
     }
     if vm.mutation_observers.is_empty() { return }
     let obs_count = vm.mutation_observers.len()
+    let any_queued = false
+    // Attach transient registered observers for nodes removed from a subtree-observed ancestor (WHATWG DOM).
+    if kind == "childList" && !removed.is_empty() {
+        for oi in 0..obs_count {
+            if !vm.mutation_observers[oi].alive { continue }
+            let extra_regs: Vec<MutationTargetReg> = []
+            for reg in vm.mutation_observers[oi].targets {
+                if !reg.subtree { continue }
+                if reg.target == target || dom_is_ancestor_or_self(dom, reg.target, target) {
+                    for rn in removed {
+                        extra_regs.push(MutationTargetReg {
+                            target: rn
+                            child_list: reg.child_list
+                            attributes: reg.attributes
+                            character_data: reg.character_data
+                            subtree: true
+                            attribute_old_value: reg.attribute_old_value
+                            character_data_old_value: reg.character_data_old_value
+                            attribute_filter: reg.attribute_filter.clone()
+                            is_transient: true
+                        })
+                    }
+                }
+            }
+            if !extra_regs.is_empty() {
+                any_queued = true
+            }
+            for er in move extra_regs {
+                vm.mutation_observers[oi].targets.push(move er)
+            }
+        }
+    }
     for oi in 0..obs_count {
         if !vm.mutation_observers[oi].alive { continue }
         let matched = false
@@ -2562,9 +2578,13 @@ priv fn notify_mutation_full(
         vm.heap.set_prop(rec_oid, "oldValue", old_val)
 
         vm.mutation_observers[oi].records.push(rec_oid)
-        if !vm.mutation_observers[oi].delivery_queued {
-            vm.mutation_observers[oi].delivery_queued = true
-            vm.microtasks.push(.DeliverMutationObserver(oi.to_u32()))
+        any_queued = true
+    }
+    if any_queued {
+        let already = (vm.heap.get_own_prop(vm.global_obj, "\0mo_compound_queued") ?? .Bool(false)).is_truthy(vm.heap)
+        if !already {
+            vm.heap.set_prop(vm.global_obj, "\0mo_compound_queued", .Bool(true))
+            vm.microtasks.push(.DeliverMutationObserver(std.u32.MAX))
         }
     }
 }
@@ -2575,6 +2595,38 @@ priv fn deliver_mutation_observer(
     mut dom: html.Arena,
     has_dom: bool,
 ) -> () needs { Fetch } fails { ExecError } {
+    if obs_id == std.u32.MAX {
+        vm.heap.set_prop(vm.global_obj, "\0mo_compound_queued", .Bool(false))
+        let count = vm.mutation_observers.len()
+        for idx in 0..count {
+            if !vm.mutation_observers[idx].alive { continue }
+            vm.mutation_observers[idx].delivery_queued = false
+            // Prune transient registered observers per WHATWG DOM "notify mutation observers"
+            let kept: Vec<MutationTargetReg> = []
+            for reg in vm.mutation_observers[idx].targets {
+                if !reg.is_transient {
+                    kept.push(reg.clone())
+                }
+            }
+            vm.mutation_observers[idx].targets = move kept
+            if vm.mutation_observers[idx].records.is_empty() { continue }
+            let recs = std.mem.take(mut vm.mutation_observers[idx].records)
+            let cb = vm.mutation_observers[idx].callback
+            let obs_obj = vm.mutation_observers[idx].observer_obj
+            let items: Vec<Value> = Vec.with_capacity(recs.len())
+            for r in recs { items.push(.Object(r)) }
+            let arr_id = vm.heap.alloc_array_with(move items)
+            let res = try invoke_value(mut vm, cb, .Object(obs_obj), [.Array(arr_id), .Object(obs_obj)], mut dom, has_dom)
+            match move res {
+                .Ok(_) => {}
+                .Err(.JsThrow(thrown)) => {
+                    report_uncaught_error_in_realm(mut vm, s14_value_realm_global(vm, cb), thrown, mut dom, has_dom)
+                }
+                .Err(.VmError(e)) => fail ExecError.VmError(e)
+            }
+        }
+        return
+    }
     let idx = obs_id.to_u64()
     if idx >= vm.mutation_observers.len() || !vm.mutation_observers[idx].alive { return }
     vm.mutation_observers[idx].delivery_queued = false
