@@ -60,10 +60,9 @@ Applying lessons from **Zipp**, **Ladybird LibJS**, **QuickJS**, **Nova**, **Jav
 
 ---
 
-## Sprint 19 — Opt-In Native JIT Tier (`pkg/js-jit`, Target: Rival V8 / JSC / Zipp)
+## Sprint 19 — Tier 0 + Tier 2: JS → Pure Safe Blood (`caps: []`) → LLVM `-O3` (`pkg/js-blood-aot`)
 
-Keeping `pkg/js` **100% pure Blood (`caps: []`, zero `unsafe`, zero FFI)** while enabling V8-class peak speed for native browsers (`vixen`) and benchmarks via a separate opt-in package:
+Primary architecture: **Tier 0** (world-class pure-Blood NaN-boxed Register VM + Lite Loop, 0 ms compile) + **Tier 2** (**JS → Pure Safe Blood (`caps: []`, zero `unsafe`) → LLVM `-O3` `cdylib` with content-addressed disk cache + AOT mode**) — delivering full LLVM `-O3` + AVX2/NEON peak throughput with **zero hand-written assembly**, **zero W^X `mprotect` attack surface**, full cross-arch portability (x86-64, ARM64, Wasm), and **compile-time Blood safety/capability verification of every JIT-compiled JS function**:
 
-- [ ] **19A (In Flight — `s19-jit-core`):** Standalone `pkg/js-jit` crate with explicit capability-gated W^X code buffer service, x86-64 & ARM64 macro-assembler, CFG+SSA IR + verifier, linear-scan register allocator, and native execution/deopt unit tests.
-- [ ] **19B (Wave 3):** Wire `pkg/js-jit` onto Sprint 17C's 3-address Register VM IC feedback snapshots: off-thread compilation, **OSR loop entry**, **int32/f64 unboxing**, **SROA scalar replacement**, **monomorphic/polymorphic inlined guards**, and **exact frame-state deoptimization**.
-- [ ] **19C (Wave 3):** Direct DOM `HostMember` JIT fast-entries (Ladybird `#19821` + Sprint 18B `HostMemberSpec`) and continuous lockstep **interpreter-vs-JIT parity gate** across Test262 + WPT + `tools/js-bench`.
+- [ ] **19T2 (In Flight — `s19-blood-aot`):** Build `pkg/js-blood-aot` — typed JS/RegIR + IC-snapshot → pure safe Blood (`caps: []`) emitter (unboxed `i32`/`f64`, `@overflow(wrap)`, `std.simd` hints, NaN-boxed guards returning exact `DEOPT_AT(pc)` exits, shape-guarded slot loads, direct `HostMember` DOM calls), content-addressed disk cache (`blood build --emit cdylib --opt 3`, `< 1 ms` warm reload), minimal `dlopen` loader, AOT static-module mode, and end-to-end native execution + benchmark proofs vs Node/Bun.
+- [ ] **19B (Wave 3):** Wire `pkg/js-blood-aot` onto Sprint 17C's 3-address Register VM IC feedback snapshots with off-thread background compilation, disk cache persistence, OSR loop entry, direct DOM `HostMember` fast-entries (Sprint 18B `HostMemberSpec`), and continuous lockstep **Tier-0 vs Tier-2 parity CI** across Test262 + WPT + `tools/js-bench`.
