@@ -9,15 +9,18 @@ priv fn comment_needs_space_sep(prev: u8, next: u8) -> bool {
     false
 }
 
+@overflow(wrap)
 priv fn contains_comment_or_cdata_bytes(b: [u8]) -> bool {
     let n = b.len()
     let i: u64 = 0
     while i + 1 < n {
-        let ch = b[i]
-        if ch == '/' && b[i + 1] == '*' { return true }
-        if ch == '<' && i + 9 <= n && bytes_eq_slice(b, i, i + 9, "<![CDATA[") { return true }
-        if ch == ']' && i + 3 <= n && b[i + 1] == ']' && b[i + 2] == '>' { return true }
-        i += 1
+        let hit = find_either3_simd(b, i, n, '/', '<', ']')
+        if hit + 1 >= n { return false }
+        let ch = b[hit]
+        if ch == '/' && b[hit + 1] == '*' { return true }
+        if ch == '<' && hit + 9 <= n && bytes_eq_slice(b, hit, hit + 9, "<![CDATA[") { return true }
+        if ch == ']' && hit + 3 <= n && b[hit + 1] == ']' && b[hit + 2] == '>' { return true }
+        i = hit + 1
     }
     false
 }
@@ -27,50 +30,91 @@ priv fn contains_comment_or_cdata(css: str) -> bool {
     contains_comment_or_cdata_bytes(b)
 }
 
-priv fn strip_css_comments(css: str) -> str {
+@inline
+@overflow(wrap)
+priv fn find_comment_trigger_simd(b: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    if end - i >= 32 {
+        let v_sl = std.simd.u8x32.splat('/')
+        let v_dq = std.simd.u8x32.splat('"')
+        let v_sq = std.simd.u8x32.splat('\'')
+        let v_bs = std.simd.u8x32.splat('\\')
+        let v_lt = std.simd.u8x32.splat('<')
+        let v_rb = std.simd.u8x32.splat(']')
+        while i + 32 <= end {
+            let v = std.simd.u8x32.load_slice(b, i)
+            let m = ((v == v_sl) | (v == v_dq) | (v == v_sq) | (v == v_bs) | (v == v_lt) | (v == v_rb)).bitmask()
+            if m != 0 {
+                return i + m.trailing_zeros().to_u64()
+            }
+            i += 32
+        }
+    }
+    while i < end {
+        let ch = b[i]
+        if ch == '/' || ch == '"' || ch == '\'' || ch == '\\' || ch == '<' || ch == ']' {
+            return i
+        }
+        i += 1
+    }
+    end
+}
+
+@overflow(wrap)
+priv fn strip_css_comments_opt(css: str) -> Option<str> {
     let b: [u8] = css
     let n = b.len()
     let i: u64 = 0
     let quote: u8 = 0
     let last_byte: u8 = 0
-    // Fast single pass until the first comment/CDATA outside strings.
+    // Fast SIMD single pass until the first comment/CDATA outside strings.
     let first_hit: Option<u64> = .None
     while i < n {
-        let ch = b[i]
         if quote != 0 {
+            let hit = find_either2_simd(b, i, n, quote, '\\')
+            if hit > i { last_byte = b[hit - 1] }
+            if hit >= n {
+                i = n
+                break
+            }
+            let ch = b[hit]
             last_byte = ch
-            if ch == '\\' && i + 1 < n {
-                last_byte = b[i + 1]
-                i += 2
+            if ch == '\\' && hit + 1 < n {
+                last_byte = b[hit + 1]
+                i = hit + 2
                 continue
             }
-            if ch == quote { quote = 0 }
-            i += 1
+            quote = 0
+            i = hit + 1
             continue
         }
+        let hit = find_comment_trigger_simd(b, i, n)
+        if hit > i { last_byte = b[hit - 1] }
+        if hit >= n { break }
+        let ch = b[hit]
         if ch == '"' || ch == '\'' {
             quote = ch
             last_byte = ch
-            i += 1
+            i = hit + 1
             continue
         }
-        if ch == '\\' && i + 1 < n {
-            last_byte = b[i + 1]
-            i += 2
+        if ch == '\\' && hit + 1 < n {
+            last_byte = b[hit + 1]
+            i = hit + 2
             continue
         }
-        if (i + 1 < n && ch == '/' && b[i + 1] == '*')
-            || (ch == '<' && i + 9 <= n && bytes_eq_slice(b, i, i + 9, "<![CDATA["))
-            || (ch == ']' && i + 3 <= n && b[i + 1] == ']' && b[i + 2] == '>')
+        if (hit + 1 < n && ch == '/' && b[hit + 1] == '*')
+            || (ch == '<' && hit + 9 <= n && bytes_eq_slice(b, hit, hit + 9, "<![CDATA["))
+            || (ch == ']' && hit + 3 <= n && b[hit + 1] == ']' && b[hit + 2] == '>')
         {
-            first_hit = .Some(i)
+            first_hit = .Some(hit)
             break
         }
         last_byte = ch
-        i += 1
+        i = hit + 1
     }
     let .Some(hit_pos) = first_hit else {
-        return css.clone()
+        return .None
     }
     let out = std.bytes.Bytes.with_capacity(n)
     if hit_pos > 0 {
@@ -79,49 +123,68 @@ priv fn strip_css_comments(css: str) -> str {
     i = hit_pos
     let chunk_start = hit_pos
     while i < n {
-        let ch = b[i]
         if quote != 0 {
+            let hit = find_either2_simd(b, i, n, quote, '\\')
+            if hit > i { last_byte = b[hit - 1] }
+            if hit >= n {
+                i = n
+                break
+            }
+            let ch = b[hit]
             last_byte = ch
-            if ch == '\\' && i + 1 < n {
-                last_byte = b[i + 1]
-                i += 2
+            if ch == '\\' && hit + 1 < n {
+                last_byte = b[hit + 1]
+                i = hit + 2
                 continue
             }
-            if ch == quote { quote = 0 }
-            i += 1
+            quote = 0
+            i = hit + 1
             continue
         }
+        let hit = find_comment_trigger_simd(b, i, n)
+        if hit > i { last_byte = b[hit - 1] }
+        if hit >= n { break }
+        let ch = b[hit]
         if ch == '"' || ch == '\'' {
             quote = ch
             last_byte = ch
-            i += 1
+            i = hit + 1
             continue
         }
-        if ch == '\\' && i + 1 < n {
-            last_byte = b[i + 1]
-            i += 2
+        if ch == '\\' && hit + 1 < n {
+            last_byte = b[hit + 1]
+            i = hit + 2
             continue
         }
         // Strip XHTML CDATA wrappers (`<![CDATA[` and `]]>`) inside <style>.
-        if ch == '<' && i + 9 <= n && bytes_eq_slice(b, i, i + 9, "<![CDATA[") {
-            if i > chunk_start { out.push_bytes(b[chunk_start..i]) }
-            i += 9
+        if ch == '<' && hit + 9 <= n && bytes_eq_slice(b, hit, hit + 9, "<![CDATA[") {
+            if hit > chunk_start { out.push_bytes(b[chunk_start..hit]) }
+            i = hit + 9
             chunk_start = i
             continue
         }
-        if ch == ']' && i + 3 <= n && b[i + 1] == ']' && b[i + 2] == '>' {
-            if i > chunk_start { out.push_bytes(b[chunk_start..i]) }
-            i += 3
+        if ch == ']' && hit + 3 <= n && b[hit + 1] == ']' && b[hit + 2] == '>' {
+            if hit > chunk_start { out.push_bytes(b[chunk_start..hit]) }
+            i = hit + 3
             chunk_start = i
             continue
         }
-        if i + 1 < n && ch == '/' && b[i + 1] == '*' {
-            if i > chunk_start { out.push_bytes(b[chunk_start..i]) }
-            i += 2
-            while i + 1 < n && !(b[i] == '*' && b[i + 1] == '/') {
-                i += 1
+        if hit + 1 < n && ch == '/' && b[hit + 1] == '*' {
+            if hit > chunk_start { out.push_bytes(b[chunk_start..hit]) }
+            let ci = hit + 2
+            while ci + 1 < n {
+                let star = find_byte_simd(b, ci, n - 1, '*')
+                if star >= n - 1 {
+                    ci = n
+                    break
+                }
+                if b[star + 1] == '/' {
+                    ci = star + 2
+                    break
+                }
+                ci = star + 1
             }
-            i = std.num.min(n, i + 2)
+            i = if ci < n { ci } else { n }
             let next_byte: u8 = if i < n { b[i] } else { 0 }
             if comment_needs_space_sep(last_byte, next_byte) {
                 out.push_byte(' ')
@@ -131,12 +194,19 @@ priv fn strip_css_comments(css: str) -> str {
             continue
         }
         last_byte = ch
-        i += 1
+        i = hit + 1
     }
     if n > chunk_start {
         out.push_bytes(b[chunk_start..n])
     }
-    out.to_str() ?? ""
+    .Some(out.to_str() ?? "")
+}
+
+priv fn strip_css_comments(css: str) -> str {
+    match strip_css_comments_opt(css) {
+        .Some(cleaned) => cleaned
+        .None => css.clone()
+    }
 }
 
 @derive(Copy)
@@ -147,9 +217,10 @@ priv struct BlockBodyScan {
     semi_count: u64
 }
 
-/// Single-pass scan from `{` at `open_pos` to its matching `}`, simultaneously recording
+/// Single-pass SIMD scan from `{` at `open_pos` to its matching `}`, simultaneously recording
 /// whether any nested `{` exists, whether the body is simple (no quotes/escapes/parens/brackets/`!`),
 /// and the exact semicolon count for zero-reallocation `Vec<Declaration>` sizing.
+@overflow(wrap)
 priv fn scan_block_body_bytes(b: [u8], open_pos: u64, end: u64) -> BlockBodyScan {
     let depth: u64 = 1
     let quote: u8 = 0
@@ -157,6 +228,81 @@ priv fn scan_block_body_bytes(b: [u8], open_pos: u64, end: u64) -> BlockBodyScan
     let is_simple = true
     let semi_count: u64 = 1
     let i = open_pos + 1
+    if end - i >= 32 {
+        let v_rb = std.simd.u8x32.splat('}')
+        let v_sm = std.simd.u8x32.splat(';')
+        let v_lb = std.simd.u8x32.splat('{')
+        let v_dq = std.simd.u8x32.splat('"')
+        let v_sq = std.simd.u8x32.splat('\'')
+        let v_bs = std.simd.u8x32.splat('\\')
+        let v_lp = std.simd.u8x32.splat('(')
+        let v_lk = std.simd.u8x32.splat('[')
+        let v_bg = std.simd.u8x32.splat('!')
+        while i + 32 <= end {
+            if quote != 0 {
+                let hit = find_either2_simd(b, i, end, quote, '\\')
+                if hit >= end {
+                    return BlockBodyScan { close_pos: end, has_nested_brace, is_simple, semi_count }
+                }
+                if b[hit] == '\\' && hit + 1 < end {
+                    i = hit + 2
+                } else {
+                    quote = 0
+                    i = hit + 1
+                }
+                continue
+            }
+            let v = std.simd.u8x32.load_slice(b, i)
+            let m_spec = (
+                (v == v_rb) | (v == v_lb) | (v == v_dq) | (v == v_sq)
+                    | (v == v_bs) | (v == v_lp) | (v == v_lk) | (v == v_bg)
+            ).bitmask()
+            if m_spec == 0 {
+                if depth == 1 && semi_count < 64 {
+                    let m_sm = (v == v_sm).bitmask()
+                    if m_sm != 0 {
+                        semi_count = std.num.min(64, semi_count + m_sm.popcount().to_u64())
+                    }
+                }
+                i += 32
+                continue
+            }
+            let tz = m_spec.trailing_zeros()
+            let pos = i + tz.to_u64()
+            if depth == 1 && semi_count < 64 && tz > 0 {
+                let m_sm = (v == v_sm).bitmask()
+                let below = (1u32 << tz) - 1u32
+                let sm_before = m_sm & below
+                if sm_before != 0 {
+                    semi_count = std.num.min(64, semi_count + sm_before.popcount().to_u64())
+                }
+            }
+            let ch = b[pos]
+            if ch == '}' {
+                depth -= 1
+                if depth == 0 {
+                    return BlockBodyScan { close_pos: pos, has_nested_brace, is_simple, semi_count }
+                }
+                i = pos + 1
+            } else if ch == '{' {
+                has_nested_brace = true
+                is_simple = false
+                depth += 1
+                i = pos + 1
+            } else if ch == '"' || ch == '\'' {
+                quote = ch
+                is_simple = false
+                i = pos + 1
+            } else if ch == '\\' {
+                is_simple = false
+                i = if pos + 1 < end { pos + 2 } else { pos + 1 }
+            } else {
+                // '(' | '[' | '!'
+                is_simple = false
+                i = pos + 1
+            }
+        }
+    }
     while i < end {
         let ch = b[i]
         if quote != 0 {
@@ -196,6 +342,7 @@ priv fn scan_block_body_bytes(b: [u8], open_pos: u64, end: u64) -> BlockBodyScan
     BlockBodyScan { close_pos: end, has_nested_brace, is_simple, semi_count }
 }
 
+@overflow(wrap)
 priv fn find_matching_delim_bytes(
     b: [u8],
     open_pos: u64,
@@ -207,6 +354,49 @@ priv fn find_matching_delim_bytes(
     let depth: u64 = 1
     let quote: u8 = 0
     let i = open_pos + 1
+    if end - i >= 32 {
+        let v_op = std.simd.u8x32.splat(open_ch)
+        let v_cl = std.simd.u8x32.splat(close_ch)
+        let v_dq = std.simd.u8x32.splat('"')
+        let v_sq = std.simd.u8x32.splat('\'')
+        let v_bs = std.simd.u8x32.splat('\\')
+        while i + 32 <= end && depth > 0 {
+            if quote != 0 {
+                let hit = find_either2_simd(b, i, end, quote, '\\')
+                if hit >= end { return .None }
+                if b[hit] == '\\' && hit + 1 < end {
+                    i = hit + 2
+                } else {
+                    quote = 0
+                    i = hit + 1
+                }
+                continue
+            }
+            let v = std.simd.u8x32.load_slice(b, i)
+            let m = ((v == v_op) | (v == v_cl) | (v == v_dq) | (v == v_sq) | (v == v_bs)).bitmask()
+            if m == 0 {
+                i += 32
+                continue
+            }
+            let pos = i + m.trailing_zeros().to_u64()
+            let ch = b[pos]
+            if ch == '"' || ch == '\'' {
+                quote = ch
+                i = pos + 1
+            } else if ch == '\\' && pos + 1 < end {
+                i = pos + 2
+            } else if ch == open_ch {
+                depth += 1
+                i = pos + 1
+            } else if ch == close_ch {
+                depth -= 1
+                if depth == 0 { return .Some(pos) }
+                i = pos + 1
+            } else {
+                i = pos + 1
+            }
+        }
+    }
     while i < end && depth > 0 {
         let ch = b[i]
         if quote != 0 {
@@ -239,9 +429,11 @@ priv fn find_matching_delim(s: str, open_pos: u64, open_ch: u8, close_ch: u8) ->
     find_matching_delim_bytes(b, open_pos, b.len(), open_ch, close_ch)
 }
 
+@overflow(wrap)
 priv fn split_top_level(s: str, sep: u8) -> Vec<str> {
+    let b: [u8] = s
     let out: Vec<str> = []
-    let n = s.len()
+    let n = b.len()
     let start: u64 = 0
     let paren: u64 = 0
     let bracket: u64 = 0
@@ -249,7 +441,7 @@ priv fn split_top_level(s: str, sep: u8) -> Vec<str> {
     let quote: u8 = 0
     let i: u64 = 0
     while i < n {
-        let ch = s.byte(i)
+        let ch = b[i]
         if quote != 0 {
             if ch == '\\' && i + 1 < n {
                 i += 2
@@ -288,14 +480,16 @@ priv fn split_top_level(s: str, sep: u8) -> Vec<str> {
     out
 }
 
+@overflow(wrap)
 priv fn find_first_top_level(s: str, sep: u8) -> Option<u64> {
-    let n = s.len()
+    let b: [u8] = s
+    let n = b.len()
     let paren: u64 = 0
     let bracket: u64 = 0
     let quote: u8 = 0
     let i: u64 = 0
     while i < n {
-        let ch = s.byte(i)
+        let ch = b[i]
         if quote != 0 {
             if ch == '\\' && i + 1 < n {
                 i += 2
@@ -326,19 +520,21 @@ priv fn find_first_top_level(s: str, sep: u8) -> Option<u64> {
     .None
 }
 
+@overflow(wrap)
 priv fn split_ws_top_level(s: str) -> Vec<str> {
+    let b: [u8] = s
     let out: Vec<str> = []
-    let n = s.len()
+    let n = b.len()
     let i: u64 = 0
     while i < n {
-        while i < n && is_ws(s.byte(i)) { i += 1 }
+        i = skip_ws_simd(b, i, n)
         if i >= n { break }
         let start = i
         let paren: u64 = 0
         let bracket: u64 = 0
         let quote: u8 = 0
         while i < n {
-            let ch = s.byte(i)
+            let ch = b[i]
             if quote != 0 {
                 if ch == '\\' && i + 1 < n {
                     i += 2
@@ -374,14 +570,16 @@ priv fn split_ws_top_level(s: str) -> Vec<str> {
     out
 }
 
+@overflow(wrap)
 priv fn split_ws(s: str) -> Vec<str> {
+    let b: [u8] = s
     let out: Vec<str> = []
-    let n = s.len()
+    let n = b.len()
     let i: u64 = 0
     while i < n {
-        while i < n && is_ws(s.byte(i)) { i += 1 }
+        i = skip_ws_simd(b, i, n)
         let start = i
-        while i < n && !is_ws(s.byte(i)) { i += 1 }
+        i = scan_non_ws_simd(b, i, n)
         if i > start {
             let tok_v: view str = s[start..i]
             out.push(tok_v.to_owned())
@@ -556,13 +754,27 @@ priv struct DeclScanFlags {
     has_simple_var: bool = false
 }
 
+@overflow(wrap)
 priv fn count_semicolons_capped(b: [u8], start: u64, end: u64) -> u64 {
     let cnt: u64 = 1
-    for i in start..end {
+    let i = start
+    if end - i >= 32 {
+        let v_sm = std.simd.u8x32.splat(';')
+        while i + 32 <= end {
+            let m = (std.simd.u8x32.load_slice(b, i) == v_sm).bitmask()
+            if m != 0 {
+                cnt += m.popcount().to_u64()
+                if cnt >= 64 { return 64 }
+            }
+            i += 32
+        }
+    }
+    while i < end {
         if b[i] == ';' {
             cnt += 1
             if cnt >= 64 { return 64 }
         }
+        i += 1
     }
     cnt
 }
@@ -706,8 +918,151 @@ priv fn parse_declarations_range_into(
     }
 }
 
+/// Intern the most frequent CSS property names to static string literals (zero heap alloc!).
+/// Returns `(interned_str, is_font_or_scheme)` on hit.
+@inline
+@overflow(wrap)
+priv fn intern_common_css_prop(b: [u8], ps: u64, pe: u64) -> Option<(str, bool)> {
+    let len = pe - ps
+    let c0 = ascii_lower_byte(b[ps])
+    match len {
+        3 => {
+            if c0 == 'g' && bytes_eq_ascii_ci(b, ps, pe, "gap") { return .Some(("gap", false)) }
+            if c0 == 't' && bytes_eq_ascii_ci(b, ps, pe, "top") { return .Some(("top", false)) }
+            if c0 == 'a' && bytes_eq_ascii_ci(b, ps, pe, "all") { return .Some(("all", true)) }
+        }
+        4 => {
+            if c0 == 'l' && bytes_eq_ascii_ci(b, ps, pe, "left") { return .Some(("left", false)) }
+            if c0 == 'f' && bytes_eq_ascii_ci(b, ps, pe, "font") { return .Some(("font", true)) }
+            if c0 == 'z' && bytes_eq_ascii_ci(b, ps, pe, "zoom") { return .Some(("zoom", true)) }
+        }
+        5 => {
+            if c0 == 'c' && bytes_eq_ascii_ci(b, ps, pe, "color") { return .Some(("color", false)) }
+            if c0 == 'w' && bytes_eq_ascii_ci(b, ps, pe, "width") { return .Some(("width", false)) }
+            if c0 == 'r' && bytes_eq_ascii_ci(b, ps, pe, "right") { return .Some(("right", false)) }
+            if c0 == 'f' && bytes_eq_ascii_ci(b, ps, pe, "float") { return .Some(("float", false)) }
+        }
+        6 => {
+            if c0 == 'm' && bytes_eq_ascii_ci(b, ps, pe, "margin") { return .Some(("margin", false)) }
+            if c0 == 'b' && bytes_eq_ascii_ci(b, ps, pe, "border") { return .Some(("border", false)) }
+            if c0 == 'h' && bytes_eq_ascii_ci(b, ps, pe, "height") { return .Some(("height", false)) }
+            if c0 == 'b' && bytes_eq_ascii_ci(b, ps, pe, "bottom") { return .Some(("bottom", false)) }
+        }
+        7 => {
+            if c0 == 'p' && bytes_eq_ascii_ci(b, ps, pe, "padding") { return .Some(("padding", false)) }
+            if c0 == 'd' && bytes_eq_ascii_ci(b, ps, pe, "display") { return .Some(("display", false)) }
+            if c0 == 'o' && bytes_eq_ascii_ci(b, ps, pe, "opacity") { return .Some(("opacity", false)) }
+            if c0 == 'z' && bytes_eq_ascii_ci(b, ps, pe, "z-index") { return .Some(("z-index", false)) }
+            if c0 == 'c' && bytes_eq_ascii_ci(b, ps, pe, "content") { return .Some(("content", false)) }
+        }
+        8 => {
+            if c0 == 'p' && bytes_eq_ascii_ci(b, ps, pe, "position") { return .Some(("position", false)) }
+            if c0 == 'o' && bytes_eq_ascii_ci(b, ps, pe, "overflow") { return .Some(("overflow", false)) }
+        }
+        9 => {
+            if c0 == 'f' && bytes_eq_ascii_ci(b, ps, pe, "font-size") { return .Some(("font-size", true)) }
+            if c0 == 'm' && bytes_eq_ascii_ci(b, ps, pe, "max-width") { return .Some(("max-width", false)) }
+            if c0 == 'm' && bytes_eq_ascii_ci(b, ps, pe, "min-width") { return .Some(("min-width", false)) }
+            if c0 == 'f' && bytes_eq_ascii_ci(b, ps, pe, "flex-wrap") { return .Some(("flex-wrap", false)) }
+        }
+        10 => {
+            if c0 == 'b' && bytes_eq_ascii_ci(b, ps, pe, "background") { return .Some(("background", false)) }
+            if c0 == 'b' && bytes_eq_ascii_ci(b, ps, pe, "box-sizing") { return .Some(("box-sizing", false)) }
+            if c0 == 't' && bytes_eq_ascii_ci(b, ps, pe, "text-align") { return .Some(("text-align", false)) }
+            if c0 == 'm' && bytes_eq_ascii_ci(b, ps, pe, "margin-top") { return .Some(("margin-top", false)) }
+        }
+        11 => {
+            if c0 == 'f' && bytes_eq_ascii_ci(b, ps, pe, "font-weight") { return .Some(("font-weight", false)) }
+            if c0 == 'l' && bytes_eq_ascii_ci(b, ps, pe, "line-height") { return .Some(("line-height", true)) }
+            if c0 == 'f' && bytes_eq_ascii_ci(b, ps, pe, "font-family") { return .Some(("font-family", false)) }
+            if c0 == 'a' && bytes_eq_ascii_ci(b, ps, pe, "align-items") { return .Some(("align-items", false)) }
+            if c0 == 'p' && bytes_eq_ascii_ci(b, ps, pe, "padding-top") { return .Some(("padding-top", false)) }
+            if c0 == 'm' && bytes_eq_ascii_ci(b, ps, pe, "margin-left") { return .Some(("margin-left", false)) }
+        }
+        12 => {
+            if c0 == 'b' && bytes_eq_ascii_ci(b, ps, pe, "border-color") { return .Some(("border-color", false)) }
+            if c0 == 'c' && bytes_eq_ascii_ci(b, ps, pe, "color-scheme") { return .Some(("color-scheme", true)) }
+            if c0 == 'm' && bytes_eq_ascii_ci(b, ps, pe, "margin-right") { return .Some(("margin-right", false)) }
+            if c0 == 'p' && bytes_eq_ascii_ci(b, ps, pe, "padding-left") { return .Some(("padding-left", false)) }
+        }
+        13 => {
+            if c0 == 'b' && bytes_eq_ascii_ci(b, ps, pe, "border-radius") { return .Some(("border-radius", false)) }
+            if c0 == 'm' && bytes_eq_ascii_ci(b, ps, pe, "margin-bottom") { return .Some(("margin-bottom", false)) }
+            if c0 == 'p' && bytes_eq_ascii_ci(b, ps, pe, "padding-right") { return .Some(("padding-right", false)) }
+        }
+        14 => {
+            if c0 == 'f' && bytes_eq_ascii_ci(b, ps, pe, "flex-direction") { return .Some(("flex-direction", false)) }
+            if c0 == 'p' && bytes_eq_ascii_ci(b, ps, pe, "padding-bottom") { return .Some(("padding-bottom", false)) }
+        }
+        15 => {
+            if c0 == 't' && bytes_eq_ascii_ci(b, ps, pe, "text-decoration") { return .Some(("text-decoration", false)) }
+            if c0 == 'j' && bytes_eq_ascii_ci(b, ps, pe, "justify-content") { return .Some(("justify-content", false)) }
+        }
+        16 => {
+            if c0 == 'b' && bytes_eq_ascii_ci(b, ps, pe, "background-color") { return .Some(("background-color", false)) }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// Intern the most frequent CSS keyword/short values to static literals (zero heap alloc!).
+@inline
+@overflow(wrap)
+priv fn intern_common_css_val(b: [u8], vs: u64, ve: u64) -> Option<str> {
+    let len = ve - vs
+    if len == 0 || len > 11 { return .None }
+    let c0 = b[vs]
+    match len {
+        1 => {
+            if c0 == '0' { return .Some("0") }
+            if c0 == '1' { return .Some("1") }
+        }
+        3 => {
+            if c0 == '0' && b[vs + 1] == 'p' && b[vs + 2] == 'x' { return .Some("0px") }
+            if c0 == '4' && b[vs + 1] == 'p' && b[vs + 2] == 'x' { return .Some("4px") }
+            if c0 == '6' && b[vs + 1] == 'p' && b[vs + 2] == 'x' { return .Some("6px") }
+            if c0 == '8' && b[vs + 1] == 'p' && b[vs + 2] == 'x' { return .Some("8px") }
+            if c0 == 'r' && b[vs + 1] == 'o' && b[vs + 2] == 'w' { return .Some("row") }
+        }
+        4 => {
+            if c0 == 'f' && bytes_eq_slice(b, vs, ve, "flex") { return .Some("flex") }
+            if c0 == 'n' && bytes_eq_slice(b, vs, ve, "none") { return .Some("none") }
+            if c0 == 'b' && bytes_eq_slice(b, vs, ve, "bold") { return .Some("bold") }
+            if c0 == 'a' && bytes_eq_slice(b, vs, ve, "auto") { return .Some("auto") }
+            if c0 == '1' && bytes_eq_slice(b, vs, ve, "16px") { return .Some("16px") }
+            if c0 == '1' && bytes_eq_slice(b, vs, ve, "14px") { return .Some("14px") }
+            if c0 == '1' && bytes_eq_slice(b, vs, ve, "12px") { return .Some("12px") }
+            if c0 == '1' && bytes_eq_slice(b, vs, ve, "18px") { return .Some("18px") }
+            if c0 == '2' && bytes_eq_slice(b, vs, ve, "20px") { return .Some("20px") }
+        }
+        5 => {
+            if c0 == 'b' && bytes_eq_slice(b, vs, ve, "block") { return .Some("block") }
+            if c0 == 's' && bytes_eq_slice(b, vs, ve, "solid") { return .Some("solid") }
+        }
+        6 => {
+            if c0 == 'c' && bytes_eq_slice(b, vs, ve, "column") { return .Some("column") }
+            if c0 == 'c' && bytes_eq_slice(b, vs, ve, "center") { return .Some("center") }
+            if c0 == 'i' && bytes_eq_slice(b, vs, ve, "inline") { return .Some("inline") }
+            if c0 == 'h' && bytes_eq_slice(b, vs, ve, "hidden") { return .Some("hidden") }
+            if c0 == 'n' && bytes_eq_slice(b, vs, ve, "normal") { return .Some("normal") }
+        }
+        8 => {
+            if c0 == 'r' && bytes_eq_slice(b, vs, ve, "relative") { return .Some("relative") }
+            if c0 == 'a' && bytes_eq_slice(b, vs, ve, "absolute") { return .Some("absolute") }
+        }
+        10 => {
+            if c0 == 'b' && bytes_eq_slice(b, vs, ve, "border-box") { return .Some("border-box") }
+            if c0 == 's' && bytes_eq_slice(b, vs, ve, "sans-serif") { return .Some("sans-serif") }
+        }
+        _ => {}
+    }
+    .None
+}
+
 /// Fast path for simple declaration blocks guaranteed to contain no quotes, escapes,
 /// parentheses, brackets, braces, or `!` (no `!important` and no `var(...)`).
+@overflow(wrap)
 priv fn parse_declarations_simple_flagged(
     cleaned: str,
     b: [u8],
@@ -719,68 +1074,63 @@ priv fn parse_declarations_simple_flagged(
     let out: Vec<Declaration> = Vec.with_capacity(cap_hint)
     let i = start
     while i < end {
-        while i < end && (is_ws(b[i]) || b[i] == ';') { i += 1 }
+        i = skip_ws_or_semi_simd(b, i, end)
         if i >= end { break }
         let ps = i
+        let pe = i
         let valid_prop = true
         let has_upper = false
+        let seen_ws = false
         while i < end {
             let ch = b[i]
             if ch == ':' || ch == ';' { break }
-            if !is_ws(ch) {
-                if !is_ident_char(ch) { valid_prop = false }
-                else if ch >= 'A' && ch <= 'Z' { has_upper = true }
+            if is_ws(ch) {
+                if !seen_ws {
+                    pe = i
+                    seen_ws = true
+                }
+            } else if seen_ws {
+                valid_prop = false
+            } else if !is_ident_char(ch) {
+                valid_prop = false
+            } else if ch >= 'A' && ch <= 'Z' {
+                has_upper = true
             }
             i += 1
         }
+        if !seen_ws { pe = i }
         if i >= end || b[i] == ';' {
             if i < end { i += 1 }
             continue
         }
-        let pe = i
-        while pe > ps && is_ws(b[pe - 1]) { pe -= 1 }
-        if pe > ps && valid_prop {
-            // Confirm no internal whitespace inside property name.
-            for k in ps..pe {
-                if is_ws(b[k]) {
-                    valid_prop = false
-                    break
-                }
-            }
-        }
         i += 1 // skip ':'
         let raw_vs = i
-        while i < end && b[i] != ';' { i += 1 }
-        let seg_end = i
-        if i < end && b[i] == ';' { i += 1 }
+        let seg_end = find_byte_simd(b, i, end, ';')
+        i = if seg_end < end { seg_end + 1 } else { end }
         if ps >= pe || !valid_prop { continue }
         let is_custom = pe - ps >= 2 && b[ps] == '-' && b[ps + 1] == '-'
-        let vs = raw_vs
+        let vs = skip_ws_simd(b, raw_vs, seg_end)
         let ve = seg_end
-        while vs < ve && is_ws(b[vs]) { vs += 1 }
         while ve > vs && is_ws(b[ve - 1]) { ve -= 1 }
         let has_val = if is_custom { seg_end > raw_vs } else { vs < ve }
         if !has_val { continue }
-        let prop = if is_custom || !has_upper {
-            let pv: view str = cleaned[ps..pe]
-            pv.to_owned()
-        } else {
-            ascii_lower_span(cleaned, b, ps, pe)
-        }
-        let vv: view str = cleaned[vs..ve]
+        let prop = ""
         if is_custom {
             flags.has_custom_props = true
+            let pv: view str = cleaned[ps..pe]
+            prop = pv.to_owned()
         } else {
             flags.has_normal = true
-            let plen = pe - ps
-            if (plen == 9 && prop == "font-size")
-                || (plen == 4 && prop == "font")
-                || (plen == 11 && prop == "line-height")
-                || (plen == 4 && prop == "zoom")
-                || (plen == 12 && prop == "color-scheme")
-                || (plen == 3 && prop == "all")
-            {
-                flags.has_font_or_scheme = true
+            if intern_common_css_prop(b, ps, pe) is .Some((iprop, is_fs)) {
+                prop = iprop
+                if is_fs { flags.has_font_or_scheme = true }
+            } else {
+                prop = if !has_upper {
+                    let pv: view str = cleaned[ps..pe]
+                    pv.to_owned()
+                } else {
+                    ascii_lower_span(cleaned, b, ps, pe)
+                }
             }
             if vs < ve && ascii_lower_byte(b[vs]) == 'r' {
                 let vlen = ve - vs
@@ -791,9 +1141,15 @@ priv fn parse_declarations_simple_flagged(
                 }
             }
         }
+        let val = if intern_common_css_val(b, vs, ve) is .Some(iv) {
+            iv
+        } else {
+            let vv: view str = cleaned[vs..ve]
+            vv.to_owned()
+        }
         out.push(Declaration {
             property: move prop
-            value: vv.to_owned()
+            value: move val
             important: false
         })
     }
@@ -813,9 +1169,52 @@ priv fn parse_declarations_range_flagged(
     out
 }
 
+@overflow(wrap)
 priv fn scan_to_rule_delim_bytes(b: [u8], start: u64, end: u64, stop_semi: bool) -> u64 {
     let i = start
     let quote: u8 = 0
+    if end - i >= 32 {
+        let v_lb = std.simd.u8x32.splat('{')
+        let v_dq = std.simd.u8x32.splat('"')
+        let v_sq = std.simd.u8x32.splat('\'')
+        let v_bs = std.simd.u8x32.splat('\\')
+        let v_sm = std.simd.u8x32.splat(';')
+        while i + 32 <= end {
+            if quote != 0 {
+                let hit = find_either2_simd(b, i, end, quote, '\\')
+                if hit >= end { return end }
+                if b[hit] == '\\' && hit + 1 < end {
+                    i = hit + 2
+                } else {
+                    quote = 0
+                    i = hit + 1
+                }
+                continue
+            }
+            let v = std.simd.u8x32.load_slice(b, i)
+            let m = if stop_semi {
+                ((v == v_lb) | (v == v_sm) | (v == v_dq) | (v == v_sq) | (v == v_bs)).bitmask()
+            } else {
+                ((v == v_lb) | (v == v_dq) | (v == v_sq) | (v == v_bs)).bitmask()
+            }
+            if m == 0 {
+                i += 32
+                continue
+            }
+            let pos = i + m.trailing_zeros().to_u64()
+            let ch = b[pos]
+            if ch == '{' || (stop_semi && ch == ';') {
+                return pos
+            } else if ch == '"' || ch == '\'' {
+                quote = ch
+                i = pos + 1
+            } else if ch == '\\' && pos + 1 < end {
+                i = pos + 2
+            } else {
+                i = pos + 1
+            }
+        }
+    }
     while i < end {
         let ch = b[i]
         if quote != 0 {
@@ -3205,7 +3604,7 @@ priv fn parse_stylesheet_range(
     let i = start
 
     while i < end {
-        while i < end && is_ws(b[i]) { i += 1 }
+        i = skip_ws_simd(b, i, end)
         if i >= end { break }
 
         if b[i] == '@' {
@@ -3426,26 +3825,46 @@ pub fn parse_stylesheet(css: str) -> Stylesheet {
 }
 
 pub fn parse_stylesheet_with_context(css: str, media: MediaContext) -> Stylesheet {
-    let cleaned = strip_css_comments(css)
-    let b: [u8] = cleaned
-    let rules: Vec<Rule> = Vec.with_capacity(b.len() / 64 + 8)
+    let rules: Vec<Rule> = Vec.with_capacity(css.len() / 64 + 8)
     let font_faces: Vec<FontFaceRule> = []
     let layer_decls: Vec<Vec<str>> = []
     let anon_counter: u64 = 0
-    parse_stylesheet_range(
-        cleaned,
-        b,
-        0,
-        b.len(),
-        media,
-        [],
-        -1,
-        [],
-        mut anon_counter,
-        mut layer_decls,
-        mut rules,
-        mut font_faces,
-    )
+    match strip_css_comments_opt(css) {
+        .Some(cleaned) => {
+            let b: [u8] = cleaned
+            parse_stylesheet_range(
+                cleaned,
+                b,
+                0,
+                b.len(),
+                media,
+                [],
+                -1,
+                [],
+                mut anon_counter,
+                mut layer_decls,
+                mut rules,
+                mut font_faces,
+            )
+        }
+        .None => {
+            let b: [u8] = css
+            parse_stylesheet_range(
+                css,
+                b,
+                0,
+                b.len(),
+                media,
+                [],
+                -1,
+                [],
+                mut anon_counter,
+                mut layer_decls,
+                mut rules,
+                mut font_faces,
+            )
+        }
+    }
     Stylesheet { rules, font_faces, layer_decls }
 }
 
