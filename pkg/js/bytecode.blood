@@ -246,6 +246,63 @@ pub enum Op {
 }
 
 pub const IC_UNINIT: u32 = 4294967295
+pub const IC_NONE_SLOT: u16 = 65535
+
+pub const IC_KIND_EMPTY: u8 = 0
+pub const IC_KIND_OWN_PROP: u8 = 1
+pub const IC_KIND_PROTO_PROP: u8 = 2
+pub const IC_KIND_SET_TRANS: u8 = 3
+pub const IC_KIND_ENV: u8 = 4
+pub const IC_KIND_NATIVE_CALL: u8 = 5
+
+/// Compact per-IC-site inline cache supporting 4-way polymorphic own/proto/method caches.
+pub struct IcEntry {
+    pub kind: u8 = 0
+    pub count: u8 = 0
+    pub shape0: u32 = 4294967295
+    pub slot0: u32 = 0
+    pub target0: u32 = 4294967295
+    pub proto0: u32 = 4294967295
+    pub epoch: u32 = 0
+    pub shape1: u32 = 4294967295
+    pub slot1: u32 = 0
+    pub target1: u32 = 4294967295
+    pub proto1: u32 = 4294967295
+    pub shape2: u32 = 4294967295
+    pub slot2: u32 = 0
+    pub target2: u32 = 4294967295
+    pub proto2: u32 = 4294967295
+    pub shape3: u32 = 4294967295
+    pub slot3: u32 = 0
+    pub target3: u32 = 4294967295
+    pub proto3: u32 = 4294967295
+}
+
+priv fn op_needs_ic(op: Op) -> bool {
+    match op {
+        .GetProp(_)
+        | .LocalGetProp(_, _)
+        | .SetProp(_)
+        | .SetPropPop(_)
+        | .SetPropInit(_)
+        | .VarGetProp(_, _)
+        | .VarGetPropAdd(_, _)
+        | .VarSetPropLocal(_, _, _, _)
+        | .LoadVar(_)
+        | .LoadCallIdent(_)
+        | .StoreVar(_)
+        | .StoreVarPop(_)
+        | .StoreVarResult(_)
+        | .AddAssignVarLocal(_, _, _)
+        | .AddStoreVar(_, _)
+        | .UpdateVar(_, _, _)
+        | .UpdateVarDiscard(_, _)
+        | .CallVar1LocalSubConst(_, _, _)
+        | .CallMethod(_, _)
+        | .ForSumVarLoop(_, _, _, _, _) => true
+        _ => false
+    }
+}
 
 /// Compiled bytecode chunk for a top-level script or JS function.
 pub struct Chunk {
@@ -266,12 +323,11 @@ pub struct Chunk {
     pub ops: Vec<Op> = []
     pub consts: Vec<Value> = []
     pub names: Vec<str> = []
-    pub ic_shape: Vec<u32> = []
-    pub ic_slot: Vec<u32> = []
-    pub ic_target_shape: Vec<u32> = []
-    pub ic_epoch: Vec<u32> = []
+    pub ic_slots: Vec<u16> = []
+    pub ics: Vec<IcEntry> = []
     pub num_locals: u32 = 0
     pub num_params: u32 = 0
+    pub this_slot: Option<u32> = .None
     pub is_fast_frame: bool = false
     pub is_eval: bool = false
     priv priv_scopes: Vec<ClassPrivScope> = []
@@ -280,19 +336,32 @@ pub struct Chunk {
 pub fn Chunk.emit(mut c: Chunk, op: Op) -> u32 {
     let idx = c.ops.len().to_u32()
     c.ops.push(op)
-    c.ic_shape.push(IC_UNINIT)
-    c.ic_slot.push(0)
-    c.ic_target_shape.push(IC_UNINIT)
-    c.ic_epoch.push(0)
     idx
 }
 
 pub fn Chunk.pop_op(mut c: Chunk) {
     let _ = c.ops.try_pop()
-    let _ = c.ic_shape.try_pop()
-    let _ = c.ic_slot.try_pop()
-    let _ = c.ic_target_shape.try_pop()
-    let _ = c.ic_epoch.try_pop()
+}
+
+/// Build the compact `ic_slots` index and dense `ics` table after all peephole rewrites finish.
+pub fn Chunk.finalize_ics(mut c: Chunk) {
+    let n = c.ops.len()
+    let slots: Vec<u16> = Vec.with_capacity(n)
+    let ic_count: u64 = 0
+    for i in 0..n {
+        if op_needs_ic(c.ops[i]) && ic_count < 65535 {
+            slots.push(ic_count.to_u16())
+            ic_count += 1
+        } else {
+            slots.push(IC_NONE_SLOT)
+        }
+    }
+    let table: Vec<IcEntry> = Vec.with_capacity(ic_count)
+    for _ in 0..ic_count {
+        table.push(IcEntry {})
+    }
+    c.ic_slots = move slots
+    c.ics = move table
 }
 
 pub fn Chunk.add_const(mut c: Chunk, val: Value) -> u32 {
@@ -6985,23 +7054,25 @@ priv fn validate_scope_decls(
     }
 }
 
-priv fn can_use_fast_frame(
+/// Returns `.Some(uses_this)` if the function can compile to a flat fast-frame, or `.None` otherwise.
+priv fn fast_frame_mode(
     ast: AstArena,
     stmts: Vec<StmtId>,
     is_arrow: bool,
     param_names: Vec<str>,
-) -> bool {
+) -> Option<bool> {
     for i in 0..param_names.len() {
         let pn = param_names[i]
         if pn == "eval" || pn == "arguments" || pn == "this" || pn.starts_with("\0") {
-            return false
+            return .None
         }
         let j = i + 1
         while j < param_names.len() {
-            if param_names[j] == pn { return false }
+            if param_names[j] == pn { return .None }
             j += 1
         }
     }
+    let uses_this = false
     let work_stmts: Vec<StmtId> = stmts.clone()
     let work_exprs: Vec<ExprId> = []
     while !work_stmts.is_empty() || !work_exprs.is_empty() {
@@ -7010,17 +7081,17 @@ priv fn can_use_fast_frame(
                 .FnDecl { .. } | .ClassDecl { .. } | .With { .. }
                 | .Try { .. } | .Switch { .. } | .ForIn { .. } | .ForOf { .. }
                 | .ImportDecl { .. } | .ExportDecl { .. } | .ExportDefault { .. }
-                | .ExportNamed { .. } | .ExportAll { .. } => return false
+                | .ExportNamed { .. } | .ExportAll { .. } => return .None
                 .Empty | .Break(_) | .Continue(_) => {}
                 .VarDecl { kind, decls } => {
-                    if kind == .Using || kind == .AwaitUsing { return false }
+                    if kind == .Using || kind == .AwaitUsing { return .None }
                     for d in decls {
                         if ast.pats[d.pat.raw.to_u64()] is .Ident(nm) {
                             if nm == "eval" || nm == "arguments" || nm == "this" || nm.starts_with("\0") {
-                                return false
+                                return .None
                             }
                         } else {
-                            return false
+                            return .None
                         }
                         if d.init is .Some(ie) { work_exprs.push(ie) }
                     }
@@ -7052,12 +7123,15 @@ priv fn can_use_fast_frame(
                 .FnExpr { .. } | .ClassExpr { .. } | .DestructAssign { .. }
                 | .SuperCall(_) | .SuperMember(_) | .SuperIndex(_) | .NewTarget
                 | .Yield { .. } | .OptMember { .. } | .OptIndex { .. } | .OptCall { .. }
-                | .TaggedTemplate { .. } => return false
+                | .TaggedTemplate { .. } => return .None
                 .Number(_) | .BigInt(_) | .Str(_) | .RegExp { .. }
                 | .Bool(_) | .Null | .Undefined => {}
                 .Ident(nm) => {
-                    if nm == "eval" || nm == "arguments" || (!is_arrow && nm == "this") {
-                        return false
+                    if nm == "eval" || nm == "arguments" {
+                        return .None
+                    }
+                    if !is_arrow && nm == "this" {
+                        uses_this = true
                     }
                 }
                 .ArrayLit(items) => {
@@ -7082,11 +7156,16 @@ priv fn can_use_fast_frame(
                 .PrivateIn { rhs, .. } => work_exprs.push(rhs)
                 .Unary { op, rhs } => {
                     if op == .Delete && ast.exprs[rhs.raw.to_u64()] is .Ident(_) {
-                        return false
+                        return .None
                     }
                     work_exprs.push(rhs)
                 }
-                .Update { target, .. } => work_exprs.push(target)
+                .Update { target, .. } => {
+                    if ast.exprs[target.raw.to_u64()] is .Ident(nm) && nm == "this" {
+                        return .None
+                    }
+                    work_exprs.push(target)
+                }
                 .Binary { lhs, rhs, .. } => {
                     work_exprs.push(lhs)
                     work_exprs.push(rhs)
@@ -7098,7 +7177,10 @@ priv fn can_use_fast_frame(
                 }
                 .Assign { op, target, value, .. } => {
                     if (op == .And || op == .Or || op == .Nullish) && !(ast.exprs[target.raw.to_u64()] is .Ident(_)) {
-                        return false
+                        return .None
+                    }
+                    if ast.exprs[target.raw.to_u64()] is .Ident(nm) && nm == "this" {
+                        return .None
                     }
                     work_exprs.push(target)
                     work_exprs.push(value)
@@ -7116,7 +7198,7 @@ priv fn can_use_fast_frame(
             }
         }
     }
-    true
+    .Some(uses_this)
 }
 
 priv fn stmts_and_exprs_allow_flat_locals(
@@ -7365,14 +7447,18 @@ priv fn compile_stmts_to_chunk(
         priv_scopes: priv_scopes.clone()
     }
 
-    let fast_frame = !is_script
+    let fast_mode: Option<bool> = if !is_script
         && !is_async
         && !is_generator
         && !has_param_exprs
         && rest_param.is_empty()
         && self_name.is_empty()
-        && can_use_fast_frame(ast, stmts, is_arrow, comp.chunk.params)
-    if fast_frame {
+    {
+        fast_frame_mode(ast, stmts, is_arrow, comp.chunk.params)
+    } else {
+        .None
+    }
+    if fast_mode is .Some(uses_this) {
         comp.is_fast_frame = true
         comp.chunk.is_fast_frame = true
         comp.chunk.num_params = comp.chunk.params.len().to_u32()
@@ -7380,6 +7466,11 @@ priv fn compile_stmts_to_chunk(
         for pn in comp.chunk.params {
             let slot = alloc_local_slot(mut comp)
             scope0.bindings.insert(pn.clone(), .Slot(slot, false, true))
+        }
+        if uses_this {
+            let tslot = alloc_local_slot(mut comp)
+            comp.chunk.this_slot = .Some(tslot)
+            scope0.bindings.insert("this", .Slot(tslot, true, true))
         }
         let hoisted_vars: Vec<str> = []
         for sid in stmts { collect_var_decls_stmt(ast, sid, mut hoisted_vars) }
@@ -7463,10 +7554,10 @@ priv fn compile_stmts_to_chunk(
     }
 
     compile_stmt_list(mut comp, stmts, ast, mut chunks, mut heap)?
-    if fast_frame {
+    if comp.is_fast_frame {
         let _ = comp.local_scopes.try_pop()
     }
-    if !fast_frame && has_param_exprs {
+    if !comp.is_fast_frame && has_param_exprs {
         let _ = comp.chunk.emit(.PopEnv)
         comp.env_depth -= 1
     }
@@ -7481,6 +7572,7 @@ priv fn compile_stmts_to_chunk(
         comp.chunk.uses_arguments = true
     }
     let cid = chunks.len().to_u32()
+    comp.chunk.finalize_ics()
     chunks.push(move comp.chunk)
     cid
 }
@@ -7546,6 +7638,7 @@ priv fn compile_fields_init_chunk(
     let _ = fcomp.chunk.emit(.Undefined)
     let _ = fcomp.chunk.emit(.Return)
     let cid = chunks.len().to_u32()
+    fcomp.chunk.finalize_ics()
     chunks.push(move fcomp.chunk)
     cid
 }
@@ -7666,6 +7759,7 @@ priv fn compile_class_common(
         let _ = synth.emit(.SuperCallSpread)
         let _ = synth.emit(.Return)
         let cid = chunks.len().to_u32()
+        synth.finalize_ics()
         chunks.push(move synth)
         cid
     } else {
@@ -7673,6 +7767,7 @@ priv fn compile_class_common(
         let _ = synth.emit(.Undefined)
         let _ = synth.emit(.Return)
         let cid = chunks.len().to_u32()
+        synth.finalize_ics()
         chunks.push(move synth)
         cid
     }
