@@ -52,10 +52,13 @@ Layer 5 (I/O)       browser (← all packages; caps: [.Clock, .Fs, .Stdio])
 
 ---
 
-## 4. Verification & Reproducible Toolchain
+## 4. Verification, Fast WPT Harness & Swarm Workflow
 
 - **Thorn (`project.js` + `thorn/blood.js` + `thorn.lock`):** Pins Blood `0.0.22` with SHA-256 verification and untouched compiler ELF so K2 std-store manifests remain valid across Linux and macOS.
-- **Zero-suppression lint gate (`thorn run -- ./scripts/dev.sh lint`):** Must remain at **0 findings** across all 10 packages without `blood-lint.json` suppressions.
+- **Zero-suppression lint gate (`thorn run -- ./scripts/dev.sh lint`):** Must remain at **0 findings** across all workspace packages (`pkg/` and `tools/`) without `blood-lint.json` suppressions. Use `./scripts/dev.sh lint-changed [base_ref]` for targeted inner-loop linting of only modified packages.
 - **Two-lane test suite (`thorn run -- ./scripts/dev.sh test`):**
-  - `test-fast` (`BLOOD_TEST_VM=1`): 443 deterministic unit tests across all 8 pure packages.
-  - `test-io`: 47 native tests across `web-storage` and `browser`.
+  - `test-fast` (`BLOOD_TEST_VM=1`): deterministic unit tests across all 8 pure packages.
+  - `test-io`: native tests across `web-storage` and `browser`.
+- **Workspace headless WPT runner (`tools/wpt-runner/`):** Pure-Blood binary (`caps: [.Env, .Fs, .Stdio]`) linking `pkg/*` directly inside `workspace.blood` (no temp-dir copies or rsync). `./scripts/dev.sh wpt-build --fast` compiles with `--opt 1 --lto off` into `.tmp/wpt-runner-fast` for fast, low-RAM inner loops; `--release` produces `.tmp/wpt-runner-release` for final benchmarking.
+- **Unified WPT CLI (`scripts/dev.sh wpt` / `scripts/wpt_cli.py`):** Wraps upstream WPT runners read-only with auto-stale rebuilds, `--smoke` (curated 42-file cross-track canary in `scripts/wpt_canary.json`, 100% baseline pass on `v0.12.0`), `--failing-from <prev.json>` (re-runs only previously non-passing files with fixed/still-failing/regressed delta), and `--diff <baseline.json> [--fail-on-regression]`.
+- **Swarm worktree lifecycle:** `./scripts/dev.sh worktree <name> [base_ref]` creates an isolated worktree under `../.blood-web-wt/<name>` with `.tmp/` ready; `./scripts/dev.sh worktree-clean <name>` removes the worktree and deletes the merged branch.

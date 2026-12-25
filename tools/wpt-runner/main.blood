@@ -1,0 +1,476 @@
+namespace wpt_runner
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("wpt_runner: stdout write error")
+    }
+}
+
+priv fn usage_text() -> str {
+    "wpt_runner CLI:\n  --dump [text|json] <file>\n  --paint [--light] <file>\n  --js-file <file...> [--js-prelude <path>]"
+}
+
+priv fn strip_file_scheme(raw: str) -> str {
+    if raw.starts_with("file://") {
+        let v: view str = raw[7..raw.len()]
+        v.to_owned()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn target_url(raw: str) -> web_cap.Url {
+    let s = if raw.starts_with("file://") { raw.clone() } else { "file://$raw" }
+    (try web_cap.Url.parse(s)).ok() ?? web_cap.Url {
+        scheme: "file"
+        host: ""
+        port: .None
+        path: "/index.html"
+        query: .None
+        fragment: .None
+    }
+}
+
+priv fn w3c_light_palette() -> css.Palette {
+    let base = css.Palette.light()
+    css.Palette {
+        bg: css.Rgba.rgb(255, 255, 255)
+        text: css.Rgba.rgb(0, 0, 0)
+        ..base
+    }
+}
+
+priv fn inject_js_telemetry_json(
+    base_json: str,
+    js_instructions: u64,
+    js_logs: Vec<str>,
+    js_errors: Vec<str>,
+) -> str {
+    let trimmed = base_json.trim()
+    if !trimmed.ends_with("}") {
+        return base_json.clone()
+    }
+    let prefix_v: view str = trimmed[0..(trimmed.len() - 1)]
+    let prefix = std.text.trim_end(prefix_v.to_owned())
+    let is_empty_obj = prefix == "{"
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 128)
+    out.push_str(prefix)
+    if !is_empty_obj {
+        out.push_byte(',')
+    }
+    out.push_str("\n  \"js_instructions\": ")
+    out.push_u64(js_instructions)
+    out.push_str(",\n  \"js_logs\": ")
+    out.push_str(std.json.encode(js_logs))
+    out.push_str(",\n  \"js_errors\": ")
+    out.push_str(std.json.encode(js_errors))
+    out.push_str("\n}")
+    out.to_str() ?? base_json.clone()
+}
+
+priv fn dom_preorder_ids(dom: html.Arena) -> Vec<html.NodeId> {
+    let out: Vec<html.NodeId> = []
+    let stack: Vec<html.NodeId> = [html.ROOT_NODE]
+    while !stack.is_empty() {
+        let id = stack.pop() catch { NotFound { .. } => break }
+        out.push(id)
+        let children = dom.children_ids(id)
+        let i = children.len()
+        while i > 0 {
+            i -= 1
+            stack.push(children[i])
+        }
+    }
+    out
+}
+
+priv fn is_executable_script_type(raw_type: str) -> bool {
+    let trimmed = raw_type.trim()
+    if trimmed.is_empty() { return true }
+    let base = match (try trimmed.find(";")).ok() {
+        .Some(semi) => {
+            let v: view str = trimmed[0..semi]
+            v.to_owned().trim()
+        }
+        .None => trimmed
+    }
+    let low = web_cap.to_ascii_lower(base)
+    low == "text/javascript"
+        || low == "application/javascript"
+        || low == "application/ecmascript"
+        || low == "text/ecmascript"
+        || low == "module"
+        || low == "text/jscript"
+}
+
+@derive(Copy)
+priv enum ScriptPhase {
+    Immediate
+    Async
+    Defer
+}
+
+priv struct PlannedScript {
+    node_id: html.NodeId
+    src: Option<str>
+    inline_code: str
+    is_module: bool
+    phase: ScriptPhase
+}
+
+priv fn plan_scripts(dom: html.Arena) -> Vec<PlannedScript> {
+    let immediate: Vec<PlannedScript> = []
+    let async_list: Vec<PlannedScript> = []
+    let defer_list: Vec<PlannedScript> = []
+    let order = dom_preorder_ids(dom)
+    for id in order {
+        if dom.nodes[id.index()].kind is .Element(el) {
+            if !web_cap.eq_ignore_ascii_case(el.tag, "script") { continue }
+            if el.attr("nomodule").is_some() { continue }
+            let raw_type = el.attr("type") ?? ""
+            if !is_executable_script_type(raw_type) { continue }
+            let base = match (try raw_type.find(";")).ok() {
+                .Some(semi) => {
+                    let v: view str = raw_type[0..semi]
+                    v.to_owned().trim()
+                }
+                .None => raw_type.trim()
+            }
+            let is_module = web_cap.eq_ignore_ascii_case(base, "module")
+            let has_async = el.attr("async").is_some()
+            let has_defer = el.attr("defer").is_some()
+            if el.attr("src") is .Some(raw_src) {
+                let trimmed = raw_src.trim()
+                if trimmed.is_empty() { continue }
+                let phase = if is_module {
+                    if has_async { ScriptPhase.Async } else { ScriptPhase.Defer }
+                } else if has_async {
+                    ScriptPhase.Async
+                } else if has_defer {
+                    ScriptPhase.Defer
+                } else {
+                    ScriptPhase.Immediate
+                }
+                let item = PlannedScript { node_id: id, src: .Some(move trimmed), inline_code: "", is_module, phase }
+                match item.phase {
+                    .Immediate => immediate.push(move item)
+                    .Async => async_list.push(move item)
+                    .Defer => defer_list.push(move item)
+                }
+            } else {
+                let body = dom.text_content(id)
+                if body.trim().is_empty() { continue }
+                let phase = if is_module {
+                    if has_async { ScriptPhase.Async } else { ScriptPhase.Defer }
+                } else {
+                    ScriptPhase.Immediate
+                }
+                let item = PlannedScript { node_id: id, src: .None, inline_code: move body, is_module, phase }
+                match item.phase {
+                    .Immediate => immediate.push(move item)
+                    .Async => async_list.push(move item)
+                    .Defer => defer_list.push(move item)
+                }
+            }
+        }
+    }
+    let out: Vec<PlannedScript> = []
+    for s in move immediate { out.push(move s) }
+    for s in move async_list { out.push(move s) }
+    for s in move defer_list { out.push(move s) }
+    out
+}
+
+priv fn find_script_dom_index(dom: html.Arena, target: html.NodeId) -> Option<u64> {
+    let scripts = dom.get_elements_by_tag_name(html.ROOT_NODE, "script")
+    for i in 0..scripts.len() {
+        if scripts[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn read_local_url(url: web_cap.Url) -> Option<str> needs { std.sys.Fs } {
+    if url.scheme != "file" { return .None }
+    let res: Result<str, str> = try { .Ok(std.sys.Fs.read_text(url.path)?) } catch {
+        std.sys.IoError { .. } => .Err("io")
+        std.Malformed { .. } => .Err("utf8")
+    }
+    res.ok()
+}
+
+priv fn load_local_stylesheets(base_url: web_cap.Url, dom: html.Arena) -> Vec<str> needs { std.sys.Fs } {
+    let hrefs = dom.stylesheet_links()
+    let sheets: Vec<str> = []
+    for h in hrefs {
+        if (try base_url.resolve(h)).ok() is .Some(css_url) {
+            if read_local_url(css_url) is .Some(body) {
+                if !body.is_empty() {
+                    sheets.push(move body)
+                }
+            }
+        }
+    }
+    sheets
+}
+
+priv layer LocalFileFetch(base_url: web_cap.Url): js.Fetch needs { std.sys.Fs } {
+    fn fetch(url: str, method: str, body: str) -> js.FetchReply fails { js.Error } {
+        let _ = body
+        let norm_method = web_cap.to_ascii_lower(method.trim())
+        if !norm_method.is_empty() && norm_method != "get" && norm_method != "head" {
+            fail js.Error.Runtime("fetch: HTTP method `$method` is not supported")
+        }
+        let target = url.trim()
+        let resolved = try { base_url.resolve(target)? } catch {
+            e => fail js.Error.Runtime("fetch invalid URL `$url`: ${e.message()}")
+        }
+        if resolved.scheme != "file" {
+            fail js.Error.Runtime("fetch offline: non-file URL `$url`")
+        }
+        let txt_opt = read_local_url(resolved)
+        let .Some(txt) = move txt_opt else {
+            fail js.Error.Runtime("fetch: cannot read `${resolved.path}`")
+        }
+        js.FetchReply {
+            status: 200u16
+            status_text: "OK"
+            url: resolved.to_string()
+            headers: []
+            body: if norm_method == "head" { "" } else { move txt }
+        }
+    }
+}
+
+priv fn run_scripts(
+    mut dom: html.Arena,
+    url: web_cap.Url,
+) -> (u64, Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let plan = plan_scripts(dom)
+    if plan.is_empty() {
+        return (0, [], [])
+    }
+    let js_errors: Vec<str> = []
+    let vm = js.Vm.new()
+    vm.max_instructions = 100_000_000
+    vm.set_user_agent("Vixen/0.9 (Blood)")
+    vm.set_location(url.to_string())
+    provide { LocalFileFetch(url) } {
+        let mod_idx: u64 = 0
+        for item in plan {
+            let code_opt: Option<str> = match item.src {
+                .Some(raw_src) => match (try url.resolve(raw_src)).ok() {
+                    .Some(resolved) => read_local_url(resolved)
+                    .None => .None
+                }
+                .None => .Some(item.inline_code.clone())
+            }
+            let .Some(code) = move code_opt else { continue }
+            if code.trim().is_empty() { continue }
+            if item.is_module {
+                let spec = "<inline-module-$mod_idx>"
+                mod_idx += 1
+                let _ = try {
+                    let _ = vm.eval_module(spec, code, mut dom)?
+                    ()
+                } catch {
+                    e => { js_errors.push(e.message()); () }
+                }
+            } else {
+                let needs_cs = code.contains("currentScript")
+                if needs_cs {
+                    let cs_stmt = match find_script_dom_index(dom, item.node_id) {
+                        .Some(idx) => "document.currentScript = document.getElementsByTagName(\"script\")[$idx] || null;"
+                        .None => "document.currentScript = null;"
+                    }
+                    let _ = try { vm.eval_with_fetch(cs_stmt, mut dom)? } catch {
+                        e => { js_errors.push(e.message()); js.Value.Undefined }
+                    }
+                }
+                let _ = try { vm.eval_with_fetch(code, mut dom)? } catch {
+                    e => { js_errors.push(e.message()); js.Value.Undefined }
+                }
+                if needs_cs {
+                    let _ = try { vm.eval_with_fetch("document.currentScript = null;", mut dom)? } catch {
+                        e => { js_errors.push(e.message()); js.Value.Undefined }
+                    }
+                }
+                if vm.load_dispatched && (vm.has_pending_post_load_frame() || vm.has_pending_work()) {
+                    let ticks: u32 = 0
+                    while ticks < 96 && (vm.has_pending_post_load_frame() || (ticks < 32 && vm.has_pending_work())) {
+                        let next_t: u64 = if vm.has_pending_post_load_frame() {
+                            vm.next_post_load_tick_ms()
+                        } else {
+                            let nd = vm.next_timer_delay_ms()
+                            vm.now_ms + (if nd == 0 { 1 } else { nd })
+                        }
+                        let rep = vm.tick_with_fetch(mut dom, next_t)
+                        for te in rep.errors {
+                            js_errors.push(te.clone())
+                        }
+                        ticks += 1
+                        if !vm.has_pending_post_load_frame() && !vm.has_pending_raf() && rep.fired_timers == 0 { break }
+                    }
+                }
+            }
+        }
+    }
+    (vm.instructions, vm.console_logs.clone(), js_errors)
+}
+
+priv fn run_dump_cli(fmt: str, target: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = strip_file_scheme(target)
+    let raw_res: Result<str, str> = try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .Err("wpt_runner: cannot read `$path`")
+        std.Malformed { .. } => .Err("wpt_runner: invalid UTF-8 in `$path`")
+    }
+    let markup = match move raw_res {
+        .Ok(s) => s
+        .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
+    }
+    let url = target_url(target)
+    let dom = html.parse_html(markup)
+    let (js_insns, js_logs, js_errors) = run_scripts(mut dom, url)
+    let sheets = load_local_stylesheets(url, dom)
+    let palette = css.Palette.dark()
+    let media = css.MediaContext { viewport_width: 900.0, dark_mode: true }
+    let styles = css.resolve_styles_with_context(dom, sheets, palette, media)
+    let doc = layout.build_display_doc_with_metrics(
+        dom,
+        styles,
+        url.to_std_url(),
+        900.0,
+        layout.FontMetricsSpec {},
+    )
+    if fmt == "json" {
+        let json = inject_js_telemetry_json(doc.dump_json(), js_insns, js_logs, js_errors)
+        write_stdout("$json\n")
+    } else {
+        write_stdout(doc.dump_text())
+    }
+    0u8
+}
+
+priv fn run_paint_cli(target: str, light_mode: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = strip_file_scheme(target)
+    let raw_res: Result<str, str> = try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .Err("wpt_runner: cannot read `$path`")
+        std.Malformed { .. } => .Err("wpt_runner: invalid UTF-8 in `$path`")
+    }
+    let markup = match move raw_res {
+        .Ok(s) => s
+        .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
+    }
+    let url = target_url(target)
+    let dom = html.parse_html(markup)
+    let _ = run_scripts(mut dom, url)
+    let sheets = load_local_stylesheets(url, dom)
+    let palette = if light_mode { w3c_light_palette() } else { css.Palette.dark() }
+    let media = css.MediaContext { viewport_width: 900.0, dark_mode: !light_mode }
+    let styles = css.resolve_styles_with_context(dom, sheets, palette, media)
+    let doc = layout.build_display_doc_with_metrics(
+        dom,
+        styles,
+        url.to_std_url(),
+        900.0,
+        layout.FontMetricsSpec {},
+    )
+    let dl = paint.build_display_list(doc, palette)
+    write_stdout("${dl.to_json()}\n")
+    0u8
+}
+
+priv fn run_js_files_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let preludes: Vec<str> = []
+    let files: Vec<str> = []
+    let i: u64 = 0
+    let in_js_file = false
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--js-prelude" {
+            if i + 1 >= args.len() { return 2u8 }
+            preludes.push(args[i + 1].clone())
+            i += 2
+            in_js_file = false
+        } else if arg == "--js-file" {
+            in_js_file = true
+            i += 1
+        } else if in_js_file {
+            files.push(arg.clone())
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    let ordered: Vec<str> = []
+    for p in preludes { ordered.push(p.clone()) }
+    for f in files { ordered.push(f.clone()) }
+    let vm = js.Vm.new()
+    vm.set_user_agent("Vixen/0.9 (Blood)")
+    let last_val: js.Value = .Undefined
+    for path in ordered {
+        let src_res: Result<str, str> = try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+            std.sys.IoError { .. } => .Err("cannot read $path")
+            std.Malformed { .. } => .Err("invalid UTF-8 in $path")
+        }
+        let src = match move src_res {
+            .Ok(t) => t
+            .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
+        }
+        let eval_res = try vm.eval_standalone(src)
+        match move eval_res {
+            .Ok(val) => last_val = val
+            .Err(e) => { std.sys.Stdio.eprintln("$path: ${e.message()}"); return 1u8 }
+        }
+    }
+    for log in vm.console_logs {
+        write_stdout("[console] $log\n")
+    }
+    let out = last_val.to_display(vm.heap)
+    write_stdout("$out\n")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.is_empty() {
+            write_stdout("${usage_text()}\n")
+            return 0u8
+        }
+        let cmd = args[0]
+        if cmd == "--help" || cmd == "-h" {
+            write_stdout("${usage_text()}\n")
+            return 0u8
+        }
+        if cmd == "--js-file" || cmd == "--js-prelude" {
+            return run_js_files_cli(args)
+        }
+        if cmd == "--paint" {
+            let light = false
+            let target = ""
+            let i: u64 = 1
+            while i < args.len() {
+                if args[i] == "--light" {
+                    light = true
+                } else {
+                    target = args[i].clone()
+                }
+                i += 1
+            }
+            if target.is_empty() { return 2u8 }
+            return run_paint_cli(target, light)
+        }
+        if cmd == "--dump" {
+            if args.len() == 2 {
+                return run_dump_cli("text", args[1])
+            }
+            if args.len() >= 3 {
+                return run_dump_cli(args[1], args[2])
+            }
+            return 2u8
+        }
+        1u8
+    }
+}
