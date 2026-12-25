@@ -80,9 +80,38 @@ priv fn build_display_doc_internal_ex(
     (res.0, res.1)
 }
 
+priv fn is_replaced_table_fixup_tag(tag: str) -> bool {
+    tag == "img" || tag == "input" || tag == "textarea" || tag == "select"
+        || tag == "canvas" || tag == "svg" || tag == "iframe" || tag == "video"
+        || tag == "audio" || tag == "object" || tag == "embed"
+}
+
+priv fn normalize_replaced_table_styles(dom: html.Arena, styles: css.Tree) -> css.Tree {
+    let n = std.num.min(dom.nodes.len(), styles.styles.len())
+    let need = for i in 0..n {
+        if styles.styles[i].table_display != .None && dom.nodes[i].kind is .Element(el) && is_replaced_table_fixup_tag(el.tag) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !need { return styles.clone() }
+    let out_styles = styles.styles.clone()
+    for i in 0..n {
+        let td = out_styles[i].table_display
+        if td != .None && dom.nodes[i].kind is .Element(el) && is_replaced_table_fixup_tag(el.tag) {
+            out_styles[i].table_display = .None
+            if out_styles[i].display != .None {
+                out_styles[i].display = if td == .Table { .Block } else { .Inline }
+            }
+        }
+    }
+    css.Tree { styles: move out_styles }
+}
+
 priv fn build_display_doc_core(
     dom: html.Arena,
-    styles: css.Tree,
+    styles_in: css.Tree,
     url: std.url.Url,
     viewport_width: f32,
     viewport_height: f32,
@@ -91,6 +120,7 @@ priv fn build_display_doc_core(
     use_cache: bool,
     record_table_rects: bool,
 ) -> (DisplayDoc, LayoutCacheStats, Vec<TableExtraDomRect>, LayoutExtras) {
+    let styles = normalize_replaced_table_styles(dom, styles_in)
     let scan = scan_doc_info(dom)
     let base_url = match scan.base_opt {
         .Some(bid) => match dom.get_element_attr(bid, "href") {
@@ -765,6 +795,38 @@ priv fn has_any_border(st: css.ComputedStyle) -> bool {
         || st.border_left_width > 0.0
 }
 
+priv fn subtree_has_inline_block_or_sticky(
+    dom: html.Arena,
+    styles: css.Tree,
+    extras: LayoutExtras,
+    root: html.NodeId,
+) -> bool {
+    let stack: Vec<html.NodeId> = []
+    let cur = dom.nodes[root.index()].first_child
+    while cur is .Some(cid) {
+        stack.push(cid)
+        cur = dom.nodes[cid.index()].next_sibling
+    }
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let id = stack[last]
+        stack.truncate(last)
+        if is_hidden_node(dom, styles, id) { continue }
+        if dom.nodes[id.index()].kind is .Element(_) {
+            let st = styles.styles[id.index()]
+            if st.position == .Sticky || is_inline_block_node(dom, styles, extras, id) {
+                return true
+            }
+            let c = dom.nodes[id.index()].first_child
+            while c is .Some(cid) {
+                stack.push(cid)
+                c = dom.nodes[cid.index()].next_sibling
+            }
+        }
+    }
+    false
+}
+
 priv fn is_inline_block_node(
     dom: html.Arena,
     styles: css.Tree,
@@ -891,19 +953,27 @@ priv fn build_child_step(
                 || st.position == .Absolute
                 || st.position == .Fixed
                 || st.float_mode != .None
-                || el.tag == "img"
+                || (el.tag == "img" && (group_items || !(b.keep_all_elements && st.display == .Inline)))
                 || el.tag == "legend"
                 || (el.tag == "br" && (st.clear_mode != .None || get_clear_mode(b.extras, child) != .None))
-                || is_embedded_block_tag(el.tag)
-                || (if use_fast {
-                    subtree_has_embedded_block_fast(dom, styles, child)
-                } else {
-                    subtree_has_embedded_block(dom, styles, child)
-                })
+                || (is_embedded_block_tag(el.tag) && (group_items || !(b.keep_all_elements && st.display == .Inline && el.tag == "input")))
+                || ((group_items || !(b.keep_all_elements && st.display == .Inline && (el.tag == "input" || el.tag == "img")))
+                    && (if use_fast {
+                        subtree_has_embedded_block_fast(dom, styles, child)
+                    } else {
+                        subtree_has_embedded_block(dom, styles, child)
+                    }))
+                || (b.keep_all_elements && st.display == .Inline && !is_inline_block_node(dom, styles, b.extras, child)
+                    && subtree_has_inline_block_or_sticky(dom, styles, b.extras, child))
             .Text(_) | .Comment(_) | .Document => false
         }
     }
-    let is_inline_blk = !is_block && !group_items && is_inline_block_node(dom, styles, b.extras, child)
+    let is_inline_replaced_blk = !is_block && !group_items && b.keep_all_elements && st.display == .Inline
+        && (match dom.nodes[child.index()].kind {
+            .Element(el_r) => el_r.tag == "img" || el_r.tag == "input"
+            _ => false
+        })
+    let is_inline_blk = !is_block && !group_items && (is_inline_block_node(dom, styles, b.extras, child) || is_inline_replaced_blk)
     let is_inline_item = if !is_block && group_items {
         match dom.nodes[child.index()].kind {
             .Element(el) => el.tag != "br"
@@ -1387,6 +1457,65 @@ priv fn parse_filename_dims_hint(src: str) -> Option<(f32, f32)> {
     .None
 }
 
+priv fn b64_val_byte(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i32() }
+    if b >= 'a' && b <= 'z' { return (b - 'a' + 26).to_i32() }
+    if b >= '0' && b <= '9' { return (b - '0' + 52).to_i32() }
+    if b == '+' { return 62 }
+    if b == '/' { return 63 }
+    -1
+}
+
+priv fn decode_b64_prefix(payload: str, max_bytes: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let buf: u32 = 0
+    let bits: u32 = 0
+    for i in 0..payload.len() {
+        if out.len() >= max_bytes { break }
+        let b = payload.byte(i)
+        if b == '=' { break }
+        let v = b64_val_byte(b)
+        if v < 0 { continue }
+        buf = (buf << 6) | v.to_u32()
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((buf >> bits) & 0xFFu32).to_u8())
+        }
+    }
+    out
+}
+
+priv fn parse_data_raster_intrinsic(src: str) -> Option<(f32, f32)> {
+    let lw = html.ascii_lower(src)
+    let is_png = lw.starts_with("data:image/png")
+    let is_gif = lw.starts_with("data:image/gif")
+    if !is_png && !is_gif { return .None }
+    let comma_opt = (try src.find(",")).ok()
+    let .Some(comma) = comma_opt else { return .None }
+    let meta = { let v: view str = lw[0..comma]; v.to_owned() }
+    if !meta.contains(";base64") { return .None }
+    let payload = { let v: view str = src[(comma + 1)..src.len()]; v.to_owned() }
+    let bytes = decode_b64_prefix(payload, 32)
+    if is_png && bytes.len() >= 24 {
+        if bytes[0] == 0x89u8 && bytes[1] == 0x50u8 && bytes[2] == 0x4Eu8 && bytes[3] == 0x47u8
+            && bytes[12] == 0x49u8 && bytes[13] == 0x48u8 && bytes[14] == 0x44u8 && bytes[15] == 0x52u8
+        {
+            let w = (bytes[16].to_u32() << 24) | (bytes[17].to_u32() << 16) | (bytes[18].to_u32() << 8) | bytes[19].to_u32()
+            let h = (bytes[20].to_u32() << 24) | (bytes[21].to_u32() << 16) | (bytes[22].to_u32() << 8) | bytes[23].to_u32()
+            if w > 0 && h > 0 { return .Some((w.to_f32(), h.to_f32())) }
+        }
+    }
+    if is_gif && bytes.len() >= 10 {
+        if bytes[0] == 0x47u8 && bytes[1] == 0x49u8 && bytes[2] == 0x46u8 {
+            let w = bytes[6].to_u32() | (bytes[7].to_u32() << 8)
+            let h = bytes[8].to_u32() | (bytes[9].to_u32() << 8)
+            if w > 0 && h > 0 { return .Some((w.to_f32(), h.to_f32())) }
+        }
+    }
+    .None
+}
+
 priv fn build_image_meta(
     base_url: std.url.Url,
     el: html.ElementData,
@@ -1399,7 +1528,7 @@ priv fn build_image_meta(
     let alt = (el.attr("alt") ?? "").trim()
     let svg_info = parse_data_svg_intrinsic(src)
     let file_hint = if html.ascii_lower(src).starts_with("data:") {
-        Option<(f32, f32)>.None
+        parse_data_raster_intrinsic(src)
     } else {
         parse_filename_dims_hint(src)
     }
@@ -1455,6 +1584,7 @@ priv fn build_image_meta(
     let height: f32 = 0.0
     if is_data_svg {
         // CSS Sizing 3: inline SVG uses its intrinsic width/height/viewBox, or 300x150 default object size.
+        let has_intrinsic_size = true
         if svg_info.0 is .Some(w) && svg_info.1 is .Some(h) {
             width = w
             height = h
@@ -1471,6 +1601,7 @@ priv fn build_image_meta(
                 _ => 300.0
             }
         } else if svg_info.2 is .Some(ar) && ar > 0.0 {
+            has_intrinsic_size = false
             if wanted_w is .Some(w) {
                 width = w
                 height = w / ar
@@ -1485,7 +1616,7 @@ priv fn build_image_meta(
             width = 300.0
             height = 150.0
         }
-        return .Some(ImageMeta { src, alt, width, height })
+        return .Some(ImageMeta { src, alt, width, height, has_intrinsic_size })
     }
     if keep_all_elements {
         if file_hint is .Some(fh) {
@@ -1871,22 +2002,16 @@ priv fn build_canvas_block(
     let chints = get_inline_hints(b.extras, id)
     let has_css_w = st.width.is_some() || st.width_mode == .Percent || chints.width_pct.is_some()
     let has_css_h = st.height.is_some() || st.height_mode == .Percent || chints.height_pct.is_some()
+    let canvas_iw = intrinsic_w
+    let canvas_ih = intrinsic_h
     if !has_css_w && !has_css_h {
-        // Clamp against viewport width proportionally (preserving aspect ratio), but do NOT clamp
-        // by CSS `max-width` here so flex base size sees the unclamped intrinsic size (CSS Flexbox §9.2).
+        // Store intrinsic dimensions without forcing explicit CSS width/height so flex/grid
+        // stretching can resize the canvas while preserving its aspect ratio.
         let vp_w = f32_max(b.viewport_width, 40.0)
-        let cw = intrinsic_w
-        let ch = intrinsic_h
-        if cw > vp_w && cw > 0.0 {
-            ch = ch * (vp_w / cw)
-            cw = vp_w
+        if !b.keep_all_elements && canvas_iw > vp_w && canvas_iw > 0.0 {
+            canvas_ih = canvas_ih * (vp_w / canvas_iw)
+            canvas_iw = vp_w
         }
-        st.width = .Some(cw)
-        st.height = .Some(ch)
-    } else if !has_css_w && has_css_h {
-        // Auto width with specified/percent height: derive width from aspect-ratio during layout.
-    } else if has_css_w && !has_css_h {
-        // Specified/percent width with auto height: derive height from aspect-ratio during layout.
     } else {
         let _ = sz
     }
@@ -1911,6 +2036,8 @@ priv fn build_canvas_block(
         element_id
         style: st
         is_canvas: true
+        canvas_intrinsic_w: canvas_iw
+        canvas_intrinsic_h: canvas_ih
         interactive: is_interactive_element(el)
         kind: .Paragraph {
             text: move label
@@ -2315,7 +2442,12 @@ priv fn build_block_in(
         let cur = dom.nodes[id.index()].first_child
         while cur is .Some(c) {
             if !has_block_child {
-                if subtree_has_embedded_block_fast(dom, styles, c) || is_inline_block_node(dom, styles, b.extras, c) {
+                if subtree_has_embedded_block_fast(dom, styles, c)
+                    || is_inline_block_node(dom, styles, b.extras, c)
+                    || (b.keep_all_elements && styles.styles[c.index()].display == .Inline
+                        && !is_inline_block_node(dom, styles, b.extras, c)
+                        && subtree_has_inline_block_or_sticky(dom, styles, b.extras, c))
+                {
                     has_block_child = true
                 }
             }
@@ -2340,7 +2472,12 @@ priv fn build_block_in(
     } else {
         dom_kids = flattened_children_ids(dom, styles, id)
         has_block_child = for c in dom_kids {
-            if subtree_has_embedded_block(dom, styles, c) || is_inline_block_node(dom, styles, b.extras, c) {
+            if subtree_has_embedded_block(dom, styles, c)
+                || is_inline_block_node(dom, styles, b.extras, c)
+                || (b.keep_all_elements && styles.styles[c.index()].display == .Inline
+                    && !is_inline_block_node(dom, styles, b.extras, c)
+                    && subtree_has_inline_block_or_sticky(dom, styles, b.extras, c))
+            {
                 break true
             }
         } else {

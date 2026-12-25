@@ -1038,6 +1038,20 @@ priv fn measure_intrinsic_widths_core(
     } else if blocks[idx].image is .Some(img) && img.width > 0.0 {
         inner_min = img.width
         inner_max = img.width
+    } else if blocks[idx].is_canvas && blocks[idx].canvas_intrinsic_w > 0.0 {
+        let ch_eff_hp = if st.height_mode == .Percent { st.height_percent } else { hints.height_pct }
+        if st.height.is_some() || ch_eff_hp.is_some() {
+            if ch_eff_hp is .Some(hp) && parent_def_h is .Some(pdh) && pdh > 0.0 {
+                if st.aspect_ratio is .Some(ar) && ar > 0.0 {
+                    let tw = (pdh * hp / 100.0) * ar
+                    inner_min = tw
+                    inner_max = tw
+                }
+            }
+        } else {
+            inner_min = blocks[idx].canvas_intrinsic_w
+            inner_max = blocks[idx].canvas_intrinsic_w
+        }
     } else if blocks[idx].form_control is .Some(fc) {
         let fcw = form_control_intrinsic_width(dom, blocks[idx].dom_id, fc, st, blocks[idx].kind, metrics)
         inner_min = fcw
@@ -1770,7 +1784,8 @@ priv fn measure_natural_width(
         }
     }
     if blocks[idx].svg_markup.is_some() || blocks[idx].is_canvas {
-        let w = (st.width ?? 300.0) + h_extras
+        let fallback_w = if blocks[idx].is_canvas && blocks[idx].canvas_intrinsic_w > 0.0 { blocks[idx].canvas_intrinsic_w } else { 300.0 }
+        let w = (st.width ?? fallback_w) + h_extras
         let out = f32_min(w + hm, max_w)
         cache_store_entry(mut cache, bid, .None, .None, .Definite(max_w), .MaxContent, out, 0.0)
         return out
@@ -2324,6 +2339,133 @@ priv fn compute_element_boxes_with_scroll_ex(
             scroll_width: cw
             scroll_height: ch
         })
+    }
+
+    // Emit bounding boxes for pure-inline elements (e.g. <span>) merged into .Paragraph blocks
+    for bi in 0..bn {
+        let p_rect = doc.blocks[bi].rect
+        let p_st = doc.blocks[bi].style
+        let p_dom = doc.blocks[bi].dom_id
+        if doc.blocks[bi].kind is .Paragraph { text, runs, list_marker, .. } {
+            let lines = doc.blocks[bi].lines
+            if lines.is_empty() || runs.is_empty() { continue }
+            let bl = style_border_left(p_st)
+            let br = style_border_right(p_st)
+            let content_x = p_rect.x + bl + f32_max(p_st.padding.left, 0.0)
+            let max_w = f32_max(p_rect.width - bl - br - f32_max(p_st.padding.left, 0.0) - f32_max(p_st.padding.right, 0.0), 0.0)
+            let base_style = TextMeasureStyle {
+                font_size: p_st.font_size
+                bold: p_st.font_weight == .Bold || is_bold_tag(doc.blocks[bi].tag)
+                monospace: p_st.monospace
+                ahem: p_st.ahem
+            }
+            let marker_prefix_w: f32 = match list_marker {
+                .Some(m) => measure_text_width("$m ", base_style, FontMetricsSpec {})
+                .None => 0.0
+            }
+            let inline_bounds: Map<u32, (f32, f32, f32, f32)> = Map.new()
+            let inline_order: Vec<u32> = []
+            for run in runs {
+                let .Some(rdid) = run.dom_id else { continue }
+                let walk: Option<html.NodeId> = .Some(rdid)
+                let wg: u32 = 0
+                while walk is .Some(wn) && wg < 16 {
+                    wg += 1
+                    let wi = wn.index()
+                    if wi >= n || wn == p_dom { break }
+                    if out[wi].is_none() && dom.nodes[wi].kind is .Element(_) {
+                        for li in 0..lines.len() {
+                            let line = lines[li]
+                            let ov_s = std.num.max(line.start, run.start)
+                            let ov_e = std.num.min(line.end, run.end)
+                            if ov_s < ov_e && text.is_char_boundary(ov_s) && text.is_char_boundary(ov_e) {
+                                let line_x = match p_st.text_align {
+                                    .Left => content_x
+                                    .Center => content_x + f32_max((max_w - line.width) * 0.5, 0.0)
+                                    .Right => content_x + f32_max(max_w - line.width, 0.0)
+                                }
+                                let lead_w = if li == 0 { marker_prefix_w } else { 0.0 }
+                                let pref_w = lead_w + measure_runs_range_width(text, runs, line.start, ov_s, base_style, FontMetricsSpec {})
+                                let seg_w = measure_runs_range_width(text, runs, ov_s, ov_e, base_style, FontMetricsSpec {})
+                                let rx0 = line_x + pref_w
+                                let ry0 = line.y
+                                let rx1 = rx0 + seg_w
+                                let ry1 = ry0 + line.height
+                                if inline_bounds.lookup(wn.raw) is .Some((b0, b1, b2, b3)) {
+                                    inline_bounds.insert(wn.raw, (f32_min(b0, rx0), f32_min(b1, ry0), f32_max(b2, rx1), f32_max(b3, ry1)))
+                                } else {
+                                    inline_bounds.insert(wn.raw, (rx0, ry0, rx1, ry1))
+                                    inline_order.push(wn.raw)
+                                }
+                            }
+                        }
+                    }
+                    walk = dom.nodes[wi].parent
+                }
+            }
+            for raw_id in inline_order {
+                let di = raw_id.to_u64()
+                if di >= n || out[di].is_some() { continue }
+                let .Some((x0, y0, x1, y1)) = inline_bounds.lookup(raw_id) else { continue }
+                let iw = f32_max(x1 - x0, 0.0)
+                let ih = f32_max(y1 - y0, 0.0)
+                let est = styles.styles[di]
+                let origin_x: f32 = 0.0
+                let origin_y: f32 = 0.0
+                if est.position != .Fixed && any_offset_parent {
+                    let walk = dom.nodes[di].parent
+                    let guard: u32 = 0
+                    while walk is .Some(pid) && guard < 128 {
+                        let pi = pid.index()
+                        if pi >= n { break }
+                        if dom.nodes[pi].kind is .Element(pel) {
+                            let ppos = styles.styles[pi].position
+                            if pel.tag == "body" {
+                                if ppos != .Static {
+                                    if block_for_dom[pi] is .Some(pbid) {
+                                        let pbi = pbid.index()
+                                        origin_x = doc.blocks[pbi].rect.x + style_border_left(doc.blocks[pbi].style)
+                                        origin_y = doc.blocks[pbi].rect.y + style_border_top(doc.blocks[pbi].style)
+                                    }
+                                }
+                                break
+                            }
+                            let is_pos = ppos != .Static
+                            let is_table_op = est.position == .Static && (pel.tag == "td" || pel.tag == "th" || pel.tag == "table")
+                            if is_pos || is_table_op {
+                                if block_for_dom[pi] is .Some(pbid) {
+                                    let pbi = pbid.index()
+                                    origin_x = doc.blocks[pbi].rect.x + style_border_left(doc.blocks[pbi].style)
+                                    origin_y = doc.blocks[pbi].rect.y + style_border_top(doc.blocks[pbi].style)
+                                }
+                                break
+                            }
+                        }
+                        walk = dom.nodes[pi].parent
+                        guard += 1
+                    }
+                }
+                let (anc_sx, anc_sy) = compute_ancestor_scroll_offset(
+                    dom, styles, extras, di, est.position, scroll_offsets, viewport_scroll_x, viewport_scroll_y,
+                )
+                out[di] = .Some(ElementBoxMetrics {
+                    x: x0 - anc_sx
+                    y: y0 - anc_sy
+                    width: iw
+                    height: ih
+                    offset_left: x0 - origin_x
+                    offset_top: y0 - origin_y
+                    offset_width: iw
+                    offset_height: ih
+                    client_left: 0.0
+                    client_top: 0.0
+                    client_width: iw
+                    client_height: ih
+                    scroll_width: iw
+                    scroll_height: ih
+                })
+            }
+        }
     }
 
     out
