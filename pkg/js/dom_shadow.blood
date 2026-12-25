@@ -1,0 +1,2046 @@
+namespace js
+
+// Shadow DOM: Declarative & Imperative Shadow Roots, Slots, Retargeting, Composed Path, getHTML & Adopted StyleSheets
+
+priv fn get_or_init_doc_adopted_sheets(mut vm: Vm, doc_oid: ObjId) -> ArrId {
+    if vm.doc_adopted_sheets.lookup(doc_oid.raw) is .Some(aid) { return aid }
+    let aid = vm.heap.alloc_array()
+    vm.doc_adopted_sheets.insert(doc_oid.raw, aid)
+    aid
+}
+
+priv fn get_or_init_shadow_adopted_sheets(mut vm: Vm, sr_nid: html.NodeId) -> ArrId {
+    if vm.shadow_adopted_sheets.lookup(sr_nid.raw) is .Some(aid) { return aid }
+    let aid = vm.heap.alloc_array()
+    vm.shadow_adopted_sheets.insert(sr_nid.raw, aid)
+    aid
+}
+
+priv fn sync_adopted_style_nodes(
+    mut vm: Vm,
+    mut dom: html.Arena,
+    container_nid: html.NodeId,
+    aid: ArrId,
+) {
+    if container_nid.index() >= dom.nodes.len() { return }
+    if vm.adopted_style_nodes.lookup(container_nid.raw) is .Some(old_nodes) {
+        for onid in old_nodes {
+            if onid.index() < dom.nodes.len() {
+                if dom.nodes[onid.index()].parent is .Some(p) {
+                    let _ = dom.remove_child(p, onid)
+                }
+            }
+        }
+    }
+    let target_parent = if container_nid == html.ROOT_NODE {
+        dom_find_first_tag_in(dom, html.ROOT_NODE, "head") ?? html.ROOT_NODE
+    } else {
+        container_nid
+    }
+    let created: Vec<html.NodeId> = []
+    let n = vm.heap.array_len(aid)
+    for i in 0..n {
+        if vm.heap.array_get(aid, i) is .Object(soid) {
+            if vm.heap.get_own_prop(soid, "disabled") == .Some(.Bool(true)) { continue }
+            if vm.heap.get_own_prop(soid, "\0css_text") is .Some(.Str(tsid)) {
+                let css_txt = vm.heap.get_str(tsid)
+                let style_nid = dom.create_element("style")
+                dom.set_element_attr(style_nid, "data-js-adopted", "1")
+                dom.set_text_content(style_nid, css_txt)
+                dom.append_child(target_parent, style_nid)
+                created.push(style_nid)
+            }
+        }
+    }
+    vm.adopted_style_nodes.insert(container_nid.raw, move created)
+}
+
+priv fn css_stylesheet_sync_text_from_rules(mut vm: Vm, soid: ObjId, rules_aid: ArrId) {
+    let len = vm.heap.array_len(rules_aid)
+    let parts: Vec<str> = Vec.with_capacity(len)
+    for i in 0..len {
+        if vm.heap.array_get(rules_aid, i) is .Object(roid) {
+            let ct = s13_rule_get_css_text(vm, roid)
+            if !ct.is_empty() {
+                parts.push(ct)
+            }
+        }
+    }
+    let joined = std.text.join(parts, "\n")
+    let tsid = vm.heap.alloc_str(joined)
+    vm.heap.set_prop(soid, "\0css_text", .Str(tsid))
+}
+
+priv fn css_stylesheet_sync_rules_from_text(mut vm: Vm, soid: ObjId, text: str) {
+    let rules_aid = match vm.heap.get_own_prop(soid, "cssRules") {
+        .Some(.Array(aid)) => aid
+        _ => {
+            let fresh = vm.heap.alloc_array()
+            vm.heap.set_prop(soid, "cssRules", .Array(fresh))
+            vm.heap.set_prop(soid, "rules", .Array(fresh))
+            fresh
+        }
+    }
+    let aidx = rules_aid.raw.to_u64()
+    if aidx >= vm.heap.arrays.len() || !vm.heap.arrays[aidx].alive { return }
+    s13_detach_sheet_rules(mut vm, rules_aid)
+    vm.heap.arrays[aidx].items.clear()
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return }
+    let is_constructed = vm.heap.get_own_prop(soid, "\0is_constructed_sheet") == .Some(.Bool(true))
+    let eff_css = if is_constructed {
+        if vm.heap.get_own_prop(soid, "\0base_url") is .Some(.Str(bs)) {
+            let b_str = vm.heap.get_str(bs)
+            if !b_str.is_empty() && trimmed.contains("url(") {
+                s13_resolve_css_urls_with_base(mut vm, trimmed, b_str)
+            } else { trimmed.clone() }
+        } else { trimmed.clone() }
+    } else { trimmed.clone() }
+    let rs_proto = vm.css_rule_style_proto
+    let parsed = css_build_cssom_rules_ex(mut vm, eff_css, html.ROOT_NODE, rs_proto, 0, .Some(soid), .None, false)
+    for r in parsed {
+        if is_constructed && r is .Object(ro) {
+            if vm.heap.get_own_prop(ro, "\0rule_type") == .Some(.Number(3.0)) {
+                vm.heap.set_prop(ro, "\0rule_parent_sheet", .Null)
+                continue
+            }
+        }
+        let _ = vm.heap.array_push(rules_aid, r)
+    }
+    vm.heap.set_prop(soid, "rules", .Array(rules_aid))
+    if is_constructed {
+        css_stylesheet_sync_text_from_rules(mut vm, soid, rules_aid)
+    }
+}
+
+priv fn maybe_resync_adopted_array(
+    mut vm: Vm,
+    mut dom: html.Arena,
+    aid: ArrId,
+    has_dom: bool,
+) {
+    if !has_dom || (vm.doc_adopted_sheets.is_empty() && vm.shadow_adopted_sheets.is_empty()) {
+        return
+    }
+    let doc_hits: Vec<u32> = []
+    vm.doc_adopted_sheets.for_each { k, a => {
+        if a == aid { doc_hits.push(k) }
+    } }
+    for doc_raw in doc_hits {
+        if is_js_document_obj(vm, ObjId { raw: doc_raw }) is .Some(doc_nid) {
+            sync_adopted_style_nodes(mut vm, mut dom, doc_nid, aid)
+            vm.dom_mutation_epoch += 1
+        }
+    }
+    let sr_hits: Vec<u32> = []
+    vm.shadow_adopted_sheets.for_each { k, a => {
+        if a == aid { sr_hits.push(k) }
+    } }
+    for sr_raw in sr_hits {
+        sync_adopted_style_nodes(mut vm, mut dom, html.NodeId { raw: sr_raw }, aid)
+        vm.dom_mutation_epoch += 1
+    }
+}
+
+priv fn resync_all_adopted_sheets(mut vm: Vm, mut dom: html.Arena) {
+    let doc_pairs: Vec<(u32, ArrId)> = []
+    vm.doc_adopted_sheets.for_each { k, a => doc_pairs.push((k, a)) }
+    for (doc_raw, aid) in doc_pairs {
+        if is_js_document_obj(vm, ObjId { raw: doc_raw }) is .Some(doc_nid) {
+            sync_adopted_style_nodes(mut vm, mut dom, doc_nid, aid)
+        }
+    }
+    let sr_pairs: Vec<(u32, ArrId)> = []
+    vm.shadow_adopted_sheets.for_each { k, a => sr_pairs.push((k, a)) }
+    for (sr_raw, aid) in sr_pairs {
+        sync_adopted_style_nodes(mut vm, mut dom, html.NodeId { raw: sr_raw }, aid)
+    }
+}
+
+priv fn set_doc_adopted_sheets(
+    mut vm: Vm,
+    mut dom: html.Arena,
+    doc_oid: ObjId,
+    doc_nid: html.NodeId,
+    val: Value,
+    has_dom: bool,
+) -> () needs { Fetch } fails { ExecError } {
+    let vals = iterable_to_values_v2(mut vm, val, mut dom, has_dom)?
+    for v in vals {
+        let ok = if v is .Object(soid) {
+            (vm.heap.get_own_prop(soid, "\0is_css_stylesheet") ?? .Bool(false)).is_truthy(vm.heap)
+        } else {
+            false
+        }
+        if !ok {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "adoptedStyleSheets elements must be CSSStyleSheet instances"))
+        }
+        if v is .Object(soid) && vm.heap.get_own_prop(soid, "\0is_constructed_sheet") != .Some(.Bool(true)) {
+            fail ExecError.JsThrow(make_dom_exception(mut vm, "NotAllowedError", "Can't adopt non-constructed stylesheets"))
+        }
+    }
+    let aid = vm.heap.alloc_array_with(move vals)
+    vm.doc_adopted_sheets.insert(doc_oid.raw, aid)
+    if has_dom {
+        sync_adopted_style_nodes(mut vm, mut dom, doc_nid, aid)
+    }
+    vm.dom_mutation_epoch += 1
+}
+
+priv fn set_shadow_adopted_sheets(
+    mut vm: Vm,
+    mut dom: html.Arena,
+    sr_nid: html.NodeId,
+    val: Value,
+    has_dom: bool,
+) -> () needs { Fetch } fails { ExecError } {
+    let vals = iterable_to_values_v2(mut vm, val, mut dom, has_dom)?
+    for v in vals {
+        let ok = if v is .Object(soid) {
+            (vm.heap.get_own_prop(soid, "\0is_css_stylesheet") ?? .Bool(false)).is_truthy(vm.heap)
+        } else {
+            false
+        }
+        if !ok {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "adoptedStyleSheets elements must be CSSStyleSheet instances"))
+        }
+        if v is .Object(soid) && vm.heap.get_own_prop(soid, "\0is_constructed_sheet") != .Some(.Bool(true)) {
+            fail ExecError.JsThrow(make_dom_exception(mut vm, "NotAllowedError", "Can't adopt non-constructed stylesheets"))
+        }
+    }
+    let aid = vm.heap.alloc_array_with(move vals)
+    vm.shadow_adopted_sheets.insert(sr_nid.raw, aid)
+    if has_dom {
+        sync_adopted_style_nodes(mut vm, mut dom, sr_nid, aid)
+    }
+    vm.dom_mutation_epoch += 1
+}
+
+priv fn dom_maybe_clone_clonable_shadow(
+    mut vm: Vm,
+    mut dom: html.Arena,
+    src_host: html.NodeId,
+    dst_host: html.NodeId,
+    target_doc: ObjId,
+) {
+    let sr_opt: Option<html.NodeId> = match dom.shadow_root(src_host) {
+        .Some(s) => .Some(s)
+        .None => vm.shadow_roots.lookup(src_host.raw)
+    }
+    let .Some(src_sr) = sr_opt else { return }
+    let is_clonable = dom.nodes[src_sr.index()].shadow_clonable
+        || (vm.heap.get_own_prop(vm.global_obj, "\0sr_clonable_${src_sr.raw}") ?? .Bool(false)).is_truthy(vm.heap)
+    if !is_clonable {
+        return
+    }
+    let mode = vm.shadow_root_modes.lookup(src_sr.raw) ?? (if dom.nodes[src_sr.index()].shadow_open { "open" } else { "closed" })
+    let .Some(dst_sr) = dom.attach_shadow(dst_host, mode == "open") else { return }
+    dom.nodes[dst_sr.index()].shadow_clonable = true
+    dom.nodes[dst_sr.index()].shadow_delegates_focus = dom.nodes[src_sr.index()].shadow_delegates_focus
+    dom.nodes[dst_sr.index()].shadow_serializable = dom.nodes[src_sr.index()].shadow_serializable
+    dom.nodes[dst_sr.index()].shadow_slot_manual = dom.nodes[src_sr.index()].shadow_slot_manual
+    dom.nodes[dst_sr.index()].shadow_custom_element_registry_null = dom.nodes[src_sr.index()].shadow_custom_element_registry_null
+    vm.node_owner_doc.insert(dst_sr.raw, target_doc)
+    vm.shadow_roots.insert(dst_host.raw, dst_sr)
+    vm.shadow_root_hosts.insert(dst_sr.raw, dst_host)
+    vm.shadow_root_modes.insert(dst_sr.raw, mode)
+    vm.heap.set_prop(vm.global_obj, "\0sr_clonable_${dst_sr.raw}", .Bool(true))
+    if dom.nodes[src_sr.index()].shadow_slot_manual || (vm.heap.get_own_prop(vm.global_obj, "\0sr_manual_${src_sr.raw}") ?? .Bool(false)).is_truthy(vm.heap) {
+        vm.heap.set_prop(vm.global_obj, "\0sr_manual_${dst_sr.raw}", .Bool(true))
+    }
+    let src_sr_cer = s13_node_effective_cer(vm, dom, src_sr)
+    let src_tracks_global = match src_sr_cer {
+        .Some(c) => !s13_cer_is_scoped(vm, c)
+        .None => match vm.node_extra_props.lookup(src_sr.raw) {
+            .Some(sep) => (vm.heap.get_own_prop(sep, "\0sr_tracks_global") ?? .Bool(false)).is_truthy(vm.heap)
+            .None => false
+        }
+    }
+    match src_sr_cer {
+        .None => {
+            if src_tracks_global {
+                let td_cer = s13_doc_effective_cer(vm, target_doc)
+                let use_cer: Option<ObjId> = match td_cer {
+                    .Some(tc) if !s13_cer_is_scoped(vm, tc) => .Some(tc)
+                    _ => .None
+                }
+                dom.nodes[dst_sr.index()].shadow_custom_element_registry_null = use_cer.is_none()
+                s13_set_node_cer(mut vm, dst_sr, use_cer)
+                let dep = ce_ensure_extra_props(mut vm, dst_sr)
+                vm.heap.set_prop(dep, "\0sr_tracks_global", .Bool(true))
+            } else {
+                dom.nodes[dst_sr.index()].shadow_custom_element_registry_null = true
+                s13_set_node_cer(mut vm, dst_sr, .None)
+            }
+        }
+        .Some(c) => {
+            if s13_cer_is_scoped(vm, c) {
+                s13_set_node_cer(mut vm, dst_sr, .Some(c))
+                s13_cer_track_root(mut vm, c, dst_sr)
+            } else {
+                let td_cer = s13_doc_effective_cer(vm, target_doc)
+                let use_cer: Option<ObjId> = match td_cer {
+                    .Some(tc) if !s13_cer_is_scoped(vm, tc) => .Some(tc)
+                    _ => .None
+                }
+                dom.nodes[dst_sr.index()].shadow_custom_element_registry_null = use_cer.is_none()
+                s13_set_node_cer(mut vm, dst_sr, use_cer)
+                let dep = ce_ensure_extra_props(mut vm, dst_sr)
+                vm.heap.set_prop(dep, "\0sr_tracks_global", .Bool(true))
+            }
+        }
+    }
+    let dst_sr_cer = s13_node_effective_cer(vm, dom, dst_sr)
+    let dst_sr_null = dst_sr_cer.is_none()
+    for k in dom.children_ids(src_sr) {
+        let ck = dom_clone_node_full(mut vm, mut dom, k, true, target_doc)
+        dom.append_child(dst_sr, ck)
+        if dst_sr_null {
+            s13_mark_parsed_registries(mut vm, dom, ck, .None, true)
+        }
+    }
+}
+
+// =========================================================================
+// Sprint 12B: Shadow DOM (getHTML, setHTMLUnsafe, parseHTMLUnsafe, slots,
+// slotchange, ShadowRoot APIs, shadow event retargeting), innerText/outerText,
+// IntersectionObserver, ResizeObserver v2, Custom Elements v1, ElementInternals,
+// ParentNode.moveBefore, DOM NS/Attrs, Event Subclasses, CSSOM & Animations.
+//
+// Native ID range: 3000..3499 (non-overlapping with all other modules).
+// =========================================================================
+
+
+// Wave 1: Shadow DOM & innerText / outerText (3000..3029)
+
+// Wave 2: Event Subclasses, DOMRect, IntersectionObserver, ResizeObserver v2, Scroll (3021..3099)
+
+// Wave 3: Custom Elements v1, ElementInternals, CustomStateSet, ParentNode.moveBefore,
+// Node NS lookups, ProcessingInstruction pseudo-attributes (3068..3119)
+
+// Wave 4: Event Handler IDL attributes, CSSOM (MediaList, StyleSheetList, CSSRuleList,
+// CSSGroupingRule, CSSKeyframesRule, caretRangeFromPoint/caretPositionFromPoint),
+// Web Animations / CSSAnimation / CSSTransition / KeyframeEffect (3120..3160)
+
+priv fn s12_define_iface(
+    mut heap: Heap,
+    global_env: EnvId,
+    global_obj: ObjId,
+    sym_tag: SymId,
+    name: str,
+    nat_id: u32,
+    arity: u32,
+    parent_proto: Option<ObjId>,
+) -> (FnId, ObjId, ObjId) {
+    let proto = match parent_proto {
+        .Some(pp) => heap.alloc_object_with_proto(.Some(pp))
+        .None => heap.alloc_object()
+    }
+    set_to_string_tag(mut heap, proto, sym_tag, name)
+    let ctor = bind_native_global_meta(mut heap, global_env, name, nat_id, arity, true)
+    heap.set_prop(global_obj, name, .Function(ctor))
+    let ctor_props = heap.ensure_fn_props(ctor)
+    heap.set_prop(ctor_props, "prototype", .Object(proto))
+    heap.set_prop_meta(ctor_props, "prototype", PropMeta { writable: false, enumerable: false, configurable: false })
+    heap.set_prop(proto, "constructor", .Function(ctor))
+    heap.set_prop_meta(proto, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
+    heap.set_prop(global_obj, "\0s12_proto_$name", .Object(proto))
+    (ctor, ctor_props, proto)
+}
+
+priv fn install_s12_dom_extensions(mut heap: Heap, sym_tag: SymId, sym_iter: SymId) {
+    if heap.envs.is_empty() { return }
+    let global_env = EnvId { raw: 0 }
+    let .Some(.Object(global_obj)) = heap.env_get(global_env, "window") else { return }
+
+    // Element.prototype extensions
+    if lookup_global_ctor_proto(mut heap, global_env, "Element") is .Some((_, _, el_proto)) {
+        bind_builtin_method(mut heap, el_proto, "getHTML", NAT_S12_GET_HTML, 0)
+        bind_builtin_method(mut heap, el_proto, "setHTMLUnsafe", NAT_S12_SET_HTML_UNSAFE, 1)
+        bind_builtin_method(mut heap, el_proto, "assignedNodes", NAT_S12_SLOT_ASSIGNED_NODES, 0)
+        bind_builtin_method(mut heap, el_proto, "assignedElements", NAT_S12_SLOT_ASSIGNED_ELEMENTS, 0)
+        bind_builtin_getter(mut heap, el_proto, "assignedSlot", NAT_S12_ASSIGNED_SLOT_GET)
+        // Note: scrollTo / scroll / scrollBy are bound by vm.blood (NAT_EL_SCROLL_TO/BY) with full writing-mode & scroll_states support.
+    }
+
+    // HTMLElement.prototype extensions: innerText, outerText
+    if lookup_global_ctor_proto(mut heap, global_env, "HTMLElement") is .Some((_, _, html_el_proto)) {
+        let it_g = heap.alloc_native_fn_meta(NAT_S12_EL_INNER_TEXT_GET, "get innerText", 0, false)
+        let it_s = heap.alloc_native_fn_meta(NAT_S12_EL_INNER_TEXT_SET, "set innerText", 1, false)
+        heap_define_accessor(mut heap, html_el_proto, "innerText", false, .Function(it_g), true)
+        heap_define_accessor(mut heap, html_el_proto, "innerText", true, .Function(it_s), true)
+        let ot_g = heap.alloc_native_fn_meta(NAT_S12_EL_OUTER_TEXT_GET, "get outerText", 0, false)
+        let ot_s = heap.alloc_native_fn_meta(NAT_S12_EL_OUTER_TEXT_SET, "set outerText", 1, false)
+        heap_define_accessor(mut heap, html_el_proto, "outerText", false, .Function(ot_g), true)
+        heap_define_accessor(mut heap, html_el_proto, "outerText", true, .Function(ot_s), true)
+    }
+
+    // Text.prototype: assignedSlot
+    if lookup_global_ctor_proto(mut heap, global_env, "Text") is .Some((_, _, text_proto)) {
+        bind_builtin_getter(mut heap, text_proto, "assignedSlot", NAT_S12_ASSIGNED_SLOT_GET)
+    }
+
+    // ShadowRoot.prototype extensions
+    if lookup_global_ctor_proto(mut heap, global_env, "ShadowRoot") is .Some((_, _, sr_proto)) {
+        bind_builtin_method(mut heap, sr_proto, "getHTML", NAT_S12_GET_HTML, 0)
+        bind_builtin_method(mut heap, sr_proto, "setHTMLUnsafe", NAT_S12_SET_HTML_UNSAFE, 1)
+        bind_builtin_method(mut heap, sr_proto, "elementFromPoint", NAT_S12_SR_ELEMENT_FROM_POINT, 2)
+        bind_builtin_method(mut heap, sr_proto, "elementsFromPoint", NAT_S12_SR_ELEMENTS_FROM_POINT, 2)
+        bind_builtin_method(mut heap, sr_proto, "getAnimations", NAT_S12_SR_GET_ANIMATIONS, 0)
+        bind_builtin_getter(mut heap, sr_proto, "styleSheets", NAT_S12_SR_STYLE_SHEETS_GET)
+        bind_builtin_getter(mut heap, sr_proto, "activeElement", NAT_S12_SR_ACTIVE_ELEMENT_GET)
+        bind_builtin_getter(mut heap, sr_proto, "delegatesFocus", NAT_S12_SR_DELEGATES_FOCUS_GET)
+        bind_builtin_getter(mut heap, sr_proto, "clonable", NAT_S12_SR_CLONABLE_GET)
+        bind_builtin_getter(mut heap, sr_proto, "serializable", NAT_S12_SR_SERIALIZABLE_GET)
+        bind_builtin_getter(mut heap, sr_proto, "slotAssignment", NAT_S12_SR_SLOT_ASSIGNMENT_GET)
+    }
+
+    // Document static & prototype extensions
+    if lookup_global_ctor_proto(mut heap, global_env, "Document") is .Some((_, doc_ctor_props, doc_proto)) {
+        bind_builtin_method(mut heap, doc_ctor_props, "parseHTMLUnsafe", NAT_S12_DOC_PARSE_HTML_UNSAFE, 1)
+        bind_builtin_method(mut heap, doc_proto, "elementsFromPoint", NAT_S12_SR_ELEMENTS_FROM_POINT, 2)
+    }
+
+    // DOMRectReadOnly & DOMRect
+    let (_, drro_props, drro_proto) = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "DOMRectReadOnly", NAT_S12_DOM_RECT_RO_CTOR, 0, .None)
+    bind_builtin_method(mut heap, drro_props, "fromRect", NAT_S12_DOM_RECT_FROM_RECT, 0)
+    bind_builtin_method(mut heap, drro_proto, "toJSON", NAT_S12_DOM_RECT_TO_JSON, 0)
+    let (_, dr_props, _dr_proto) = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "DOMRect", NAT_S12_DOM_RECT_CTOR, 0, .Some(drro_proto))
+    bind_builtin_method(mut heap, dr_props, "fromRect", NAT_S12_DOM_RECT_FROM_RECT, 0)
+
+    // Event Subclasses (UIEvent, MouseEvent, PointerEvent, WheelEvent, FocusEvent, KeyboardEvent, InputEvent,
+    // CompositionEvent, DragEvent, TouchEvent, AnimationEvent, TransitionEvent, ErrorEvent, ProgressEvent, etc.)
+    let ev_proto_opt: Option<ObjId> = match lookup_global_ctor_proto(mut heap, global_env, "Event") {
+        .Some((_, _, p)) => .Some(p)
+        .None => .None
+    }
+    let (_, _, ui_proto) = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "UIEvent", NAT_S12_UI_EVENT_CTOR, 1, ev_proto_opt)
+    bind_builtin_method(mut heap, ui_proto, "initUIEvent", NAT_S12_EV_INIT_UI, 1)
+
+    let (_, _, mouse_proto) = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "MouseEvent", NAT_S12_MOUSE_EVENT_CTOR, 1, .Some(ui_proto))
+    bind_builtin_method(mut heap, mouse_proto, "initMouseEvent", NAT_S12_EV_INIT_MOUSE, 1)
+    bind_builtin_method(mut heap, mouse_proto, "getModifierState", NAT_S12_EV_GET_MODIFIER_STATE, 1)
+
+    let (_, _, ptr_proto) = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "PointerEvent", NAT_S12_POINTER_EVENT_CTOR, 1, .Some(mouse_proto))
+    bind_builtin_method(mut heap, ptr_proto, "getCoalescedEvents", NAT_S12_EV_EMPTY_LIST, 0)
+    bind_builtin_method(mut heap, ptr_proto, "getPredictedEvents", NAT_S12_EV_EMPTY_LIST, 0)
+
+    let (_, wh_props, wh_proto) = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "WheelEvent", NAT_S12_WHEEL_EVENT_CTOR, 1, .Some(mouse_proto))
+    heap.set_prop(wh_props, "DOM_DELTA_PIXEL", .Number(0.0))
+    heap.set_prop(wh_props, "DOM_DELTA_LINE", .Number(1.0))
+    heap.set_prop(wh_props, "DOM_DELTA_PAGE", .Number(2.0))
+    heap.set_prop(wh_proto, "DOM_DELTA_PIXEL", .Number(0.0))
+    heap.set_prop(wh_proto, "DOM_DELTA_LINE", .Number(1.0))
+    heap.set_prop(wh_proto, "DOM_DELTA_PAGE", .Number(2.0))
+
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "FocusEvent", NAT_S12_FOCUS_EVENT_CTOR, 1, .Some(ui_proto))
+
+    let (_, kb_props, kb_proto) = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "KeyboardEvent", NAT_S12_KEYBOARD_EVENT_CTOR, 1, .Some(ui_proto))
+    bind_builtin_method(mut heap, kb_proto, "getModifierState", NAT_S12_EV_GET_MODIFIER_STATE, 1)
+    heap.set_prop(kb_props, "DOM_KEY_LOCATION_STANDARD", .Number(0.0))
+    heap.set_prop(kb_props, "DOM_KEY_LOCATION_LEFT", .Number(1.0))
+    heap.set_prop(kb_props, "DOM_KEY_LOCATION_RIGHT", .Number(2.0))
+    heap.set_prop(kb_props, "DOM_KEY_LOCATION_NUMPAD", .Number(3.0))
+    heap.set_prop(kb_proto, "DOM_KEY_LOCATION_STANDARD", .Number(0.0))
+    heap.set_prop(kb_proto, "DOM_KEY_LOCATION_LEFT", .Number(1.0))
+    heap.set_prop(kb_proto, "DOM_KEY_LOCATION_RIGHT", .Number(2.0))
+    heap.set_prop(kb_proto, "DOM_KEY_LOCATION_NUMPAD", .Number(3.0))
+
+    let (_, _, inp_proto) = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "InputEvent", NAT_S12_INPUT_EVENT_CTOR, 1, .Some(ui_proto))
+    bind_builtin_method(mut heap, inp_proto, "getTargetRanges", NAT_S12_EV_EMPTY_LIST, 0)
+
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "CompositionEvent", NAT_S12_COMPOSITION_EVENT_CTOR, 1, .Some(ui_proto))
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "DragEvent", NAT_S12_DRAG_EVENT_CTOR, 1, .Some(mouse_proto))
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "TouchEvent", NAT_S12_TOUCH_EVENT_CTOR, 1, .Some(ui_proto))
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "AnimationEvent", NAT_S12_ANIMATION_EVENT_CTOR, 1, ev_proto_opt)
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "TransitionEvent", NAT_S12_TRANSITION_EVENT_CTOR, 1, ev_proto_opt)
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "ProgressEvent", NAT_S12_PROGRESS_EVENT_CTOR, 1, ev_proto_opt)
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "PopStateEvent", NAT_S12_POPSTATE_EVENT_CTOR, 1, ev_proto_opt)
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "HashChangeEvent", NAT_S12_HASHCHANGE_EVENT_CTOR, 1, ev_proto_opt)
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "PageTransitionEvent", NAT_S12_PAGETRANSITION_EVENT_CTOR, 1, ev_proto_opt)
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "StorageEvent", NAT_S12_STORAGE_EVENT_CTOR, 1, ev_proto_opt)
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "PromiseRejectionEvent", NAT_S12_PROMISEREJ_EVENT_CTOR, 2, ev_proto_opt)
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "SubmitEvent", NAT_S12_SUBMIT_EVENT_CTOR, 1, ev_proto_opt)
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "FormDataEvent", NAT_S12_FORMDATA_EVENT_CTOR, 2, ev_proto_opt)
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "ToggleEvent", NAT_S12_TOGGLE_EVENT_CTOR, 1, ev_proto_opt)
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "BeforeUnloadEvent", NAT_S12_GENERIC_EVENT_SUB_CTOR, 1, ev_proto_opt)
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "ClipboardEvent", NAT_S12_GENERIC_EVENT_SUB_CTOR, 1, ev_proto_opt)
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "SecurityPolicyViolationEvent", NAT_S12_GENERIC_EVENT_SUB_CTOR, 1, ev_proto_opt)
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "CommandEvent", NAT_S12_GENERIC_EVENT_SUB_CTOR, 1, ev_proto_opt)
+
+    // IntersectionObserver & IntersectionObserverEntry
+    let (_, _, io_proto) = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "IntersectionObserver", NAT_S12_IO_CTOR, 1, .None)
+    bind_builtin_method(mut heap, io_proto, "observe", NAT_S12_IO_OBSERVE, 1)
+    bind_builtin_method(mut heap, io_proto, "unobserve", NAT_S12_IO_UNOBSERVE, 1)
+    bind_builtin_method(mut heap, io_proto, "disconnect", NAT_S12_IO_DISCONNECT, 0)
+    bind_builtin_method(mut heap, io_proto, "takeRecords", NAT_S12_IO_TAKE_RECORDS, 0)
+    bind_builtin_getter(mut heap, io_proto, "root", NAT_S12_IO_ROOT_GET)
+    bind_builtin_getter(mut heap, io_proto, "rootMargin", NAT_S12_IO_ROOT_MARGIN_GET)
+    bind_builtin_getter(mut heap, io_proto, "scrollMargin", NAT_S12_IO_SCROLL_MARGIN_GET)
+    bind_builtin_getter(mut heap, io_proto, "thresholds", NAT_S12_IO_THRESHOLDS_GET)
+    bind_builtin_getter(mut heap, io_proto, "delay", NAT_S12_IO_DELAY_GET)
+    bind_builtin_getter(mut heap, io_proto, "trackVisibility", NAT_S12_IO_TRACK_VIS_GET)
+    let (_, _, ioe_proto) = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "IntersectionObserverEntry", NAT_S12_IO_ENTRY_CTOR, 1, .None)
+    for ioe_prop in [
+        "time", "rootBounds", "boundingClientRect", "intersectionRect",
+        "isIntersecting", "isVisible", "intersectionRatio", "target",
+    ] {
+        let g = heap.alloc_native_fn_meta(NAT_S12_IO_ENTRY_GET, "get $ioe_prop", 0, false)
+        let gp = heap.ensure_fn_props(g)
+        heap.set_prop(gp, "\0io_prop", .Str(heap.alloc_str(ioe_prop)))
+        heap_define_accessor(mut heap, ioe_proto, ioe_prop, false, .Function(g), true)
+    }
+
+    // ResizeObserverEntry & ResizeObserverSize
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "ResizeObserverEntry", NAT_S12_RO_ENTRY_CTOR, 0, .None)
+    let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "ResizeObserverSize", NAT_S12_RO_SIZE_CTOR, 0, .None)
+
+    // Wave 3: HTMLElement.prototype.attachInternals, ElementInternals, CustomStateSet
+    if lookup_global_ctor_proto(mut heap, global_env, "HTMLElement") is .Some((_, _, html_el_proto)) {
+        bind_builtin_method(mut heap, html_el_proto, "attachInternals", NAT_S12_EL_ATTACH_INTERNALS, 0)
+    }
+    let (_, _, ei_proto) = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "ElementInternals", NAT_S12_EI_CTOR, 0, .None)
+    bind_builtin_getter(mut heap, ei_proto, "shadowRoot", NAT_S12_EI_SHADOW_ROOT_GET)
+    bind_builtin_getter(mut heap, ei_proto, "form", NAT_S12_EI_FORM_GET)
+    bind_builtin_getter(mut heap, ei_proto, "labels", NAT_S12_EI_LABELS_GET)
+    bind_builtin_getter(mut heap, ei_proto, "states", NAT_S12_EI_STATES_GET)
+    bind_builtin_getter(mut heap, ei_proto, "willValidate", NAT_S12_EI_WILL_VALIDATE_GET)
+    bind_builtin_getter(mut heap, ei_proto, "validity", NAT_S12_EI_VALIDITY_GET)
+    bind_builtin_getter(mut heap, ei_proto, "validationMessage", NAT_S12_EI_VALIDATION_MSG_GET)
+    bind_builtin_method(mut heap, ei_proto, "setFormValue", NAT_S12_EI_SET_FORM_VALUE, 1)
+    bind_builtin_method(mut heap, ei_proto, "setValidity", NAT_S12_EI_SET_VALIDITY, 0)
+    bind_builtin_method(mut heap, ei_proto, "checkValidity", NAT_S12_EI_CHECK_VALIDITY, 0)
+    bind_builtin_method(mut heap, ei_proto, "reportValidity", NAT_S12_EI_REPORT_VALIDITY, 0)
+    for aria_prop in [
+        "role", "ariaActiveDescendantElement", "ariaAtomic", "ariaAutoComplete",
+        "ariaBrailleLabel", "ariaBrailleRoleDescription", "ariaBusy", "ariaChecked",
+        "ariaColCount", "ariaColIndex", "ariaColIndexText", "ariaColSpan",
+        "ariaControlsElements", "ariaCurrent", "ariaDescribedByElements",
+        "ariaDescription", "ariaDetailsElements", "ariaDisabled",
+        "ariaErrorMessageElements", "ariaExpanded", "ariaFlowToElements",
+        "ariaHasPopup", "ariaHidden", "ariaInvalid", "ariaKeyShortcuts",
+        "ariaLabel", "ariaLabelledByElements", "ariaLevel", "ariaLive",
+        "ariaModal", "ariaMultiLine", "ariaMultiSelectable", "ariaOrientation",
+        "ariaOwnsElements", "ariaPlaceholder", "ariaPosInSet", "ariaPressed",
+        "ariaReadOnly", "ariaRelevant", "ariaRequired", "ariaRoleDescription",
+        "ariaRowCount", "ariaRowIndex", "ariaRowIndexText", "ariaRowSpan",
+        "ariaSelected", "ariaSetSize", "ariaSort", "ariaValueMax",
+        "ariaValueMin", "ariaValueNow", "ariaValueText",
+    ] {
+        let g = heap.alloc_native_fn_meta(NAT_S12_EI_ARIA_GET, "get $aria_prop", 0, false)
+        let gp = heap.ensure_fn_props(g)
+        heap.set_prop(gp, "\0aria_key", .Str(heap.alloc_str(aria_prop)))
+        let s = heap.alloc_native_fn_meta(NAT_S12_EI_ARIA_SET, "set $aria_prop", 1, false)
+        let sp = heap.ensure_fn_props(s)
+        heap.set_prop(sp, "\0aria_key", .Str(heap.alloc_str(aria_prop)))
+        heap_define_accessor(mut heap, ei_proto, aria_prop, false, .Function(g), true)
+        heap_define_accessor(mut heap, ei_proto, aria_prop, true, .Function(s), true)
+    }
+
+    let (_, _, css_proto) = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "CustomStateSet", NAT_S12_CSS_CTOR, 0, .None)
+    bind_builtin_method(mut heap, css_proto, "add", NAT_S12_CSS_ADD, 1)
+    bind_builtin_method(mut heap, css_proto, "delete", NAT_S12_CSS_DELETE, 1)
+    bind_builtin_method(mut heap, css_proto, "has", NAT_S12_CSS_HAS, 1)
+    bind_builtin_method(mut heap, css_proto, "clear", NAT_S12_CSS_CLEAR, 0)
+    bind_builtin_getter(mut heap, css_proto, "size", NAT_S12_CSS_SIZE_GET)
+    bind_builtin_method(mut heap, css_proto, "forEach", NAT_S12_CSS_FOREACH, 1)
+    bind_builtin_method(mut heap, css_proto, "entries", NAT_S12_CSS_ENTRIES, 0)
+    bind_builtin_method(mut heap, css_proto, "keys", NAT_S12_CSS_KEYS, 0)
+    bind_builtin_method(mut heap, css_proto, "values", NAT_S12_CSS_VALUES, 0)
+    let css_vals = heap.get_own_prop(css_proto, "values") ?? .Undefined
+    heap.set_prop(css_proto, "\0sym:${sym_iter.raw}", css_vals)
+    heap.set_prop_meta(css_proto, "\0sym:${sym_iter.raw}", PropMeta { writable: true, enumerable: false, configurable: true })
+
+    // CustomElementRegistry.prototype.getName & main window registry linkage
+    if lookup_global_ctor_proto(mut heap, global_env, "CustomElementRegistry") is .Some((_, _, cer_proto)) {
+        bind_builtin_method(mut heap, cer_proto, "getName", NAT_S12_CE_GET_NAME, 1)
+        heap.set_prop(global_obj, "\0s12_proto_CustomElementRegistry", .Object(cer_proto))
+    }
+    if heap.get_own_prop(global_obj, "customElements") is .Some(.Object(main_cer)) {
+        let reg_map = match heap.get_own_prop(global_obj, "\0ce_registry") {
+            .Some(.Object(o)) => o
+            _ => {
+                let o = heap.alloc_object_with_proto(.None)
+                heap.set_prop(global_obj, "\0ce_registry", .Object(o))
+                o
+            }
+        }
+        let defs_map = heap.alloc_object_with_proto(.None)
+        heap.set_prop(global_obj, "\0ce_defs", .Object(defs_map))
+        let prom_map = match heap.get_own_prop(global_obj, "\0ce_promises") {
+            .Some(.Object(o)) => o
+            _ => {
+                let o = heap.alloc_object_with_proto(.None)
+                heap.set_prop(global_obj, "\0ce_promises", .Object(o))
+                o
+            }
+        }
+        heap.set_prop(main_cer, "\0ce_registry", .Object(reg_map))
+        heap.set_prop(main_cer, "\0ce_defs", .Object(defs_map))
+        heap.set_prop(main_cer, "\0ce_promises", .Object(prom_map))
+        heap.set_prop(main_cer, "\0ce_doc_nid", .Number(html.ROOT_NODE.raw.to_f64()))
+        heap.set_prop(global_obj, "\0main_ce_registry", .Object(main_cer))
+        if heap.get_own_prop(global_obj, "document") is .Some(.Object(main_doc)) {
+            heap.set_prop(main_cer, "\0ce_doc_oid", .Object(main_doc))
+            heap.set_prop(main_doc, "customElementRegistry", .Object(main_cer))
+        }
+    }
+
+    // URL.createObjectURL / URL.revokeObjectURL (Blob & File are registered by init_s12_web_apis)
+    if lookup_global_ctor_proto(mut heap, global_env, "URL") is .Some((_, url_ctor_props, _)) {
+        bind_builtin_method(mut heap, url_ctor_props, "createObjectURL", NAT_S12_URL_CREATE_OBJECT_URL, 1)
+        bind_builtin_method(mut heap, url_ctor_props, "revokeObjectURL", NAT_S12_URL_REVOKE_OBJECT_URL, 1)
+    }
+
+    // Node.prototype: lookupNamespaceURI, lookupPrefix, isDefaultNamespace
+    if lookup_global_ctor_proto(mut heap, global_env, "Node") is .Some((_, _, node_proto)) {
+        bind_builtin_method(mut heap, node_proto, "lookupNamespaceURI", NAT_S12_NODE_LOOKUP_NS, 1)
+        bind_builtin_method(mut heap, node_proto, "lookupPrefix", NAT_S12_NODE_LOOKUP_PREFIX, 1)
+        bind_builtin_method(mut heap, node_proto, "isDefaultNamespace", NAT_S12_NODE_IS_DEFAULT_NS, 1)
+    }
+
+    // ParentNode.prototype.moveBefore (Element, Document, DocumentFragment — NOT DocumentType/Text/Comment/PI)
+    for pn_name in ["Element", "Document", "DocumentFragment"] {
+        if lookup_global_ctor_proto(mut heap, global_env, pn_name) is .Some((_, _, pn_proto)) {
+            bind_builtin_method(mut heap, pn_proto, "moveBefore", NAT_S12_PARENT_MOVE_BEFORE, 2)
+        }
+    }
+
+    // ProcessingInstruction.prototype pseudo-attributes
+    if lookup_global_ctor_proto(mut heap, global_env, "ProcessingInstruction") is .Some((_, _, pi_proto)) {
+        bind_builtin_method(mut heap, pi_proto, "hasAttributes", NAT_S12_PI_HAS_ATTRS, 0)
+        bind_builtin_method(mut heap, pi_proto, "getAttributeNames", NAT_S12_PI_GET_ATTR_NAMES, 0)
+        bind_builtin_method(mut heap, pi_proto, "getAttribute", NAT_S12_PI_GET_ATTR, 1)
+        bind_builtin_method(mut heap, pi_proto, "hasAttribute", NAT_S12_PI_HAS_ATTR, 1)
+        bind_builtin_method(mut heap, pi_proto, "setAttribute", NAT_S12_PI_SET_ATTR, 2)
+        bind_builtin_method(mut heap, pi_proto, "removeAttribute", NAT_S12_PI_REMOVE_ATTR, 1)
+        bind_builtin_method(mut heap, pi_proto, "toggleAttribute", NAT_S12_PI_TOGGLE_ATTR, 1)
+    }
+
+    // Wave 4: Event Handler IDL Attributes (GlobalEventHandlers & WindowEventHandlers)
+    let global_evhs: Vec<str> = [
+        "onabort", "onanimationcancel", "onanimationend", "onanimationiteration", "onanimationstart",
+        "onauxclick", "onbeforeinput", "onbeforetoggle", "onblur", "oncancel", "oncanplay",
+        "oncanplaythrough", "onchange", "onclick", "onclose", "oncontextmenu", "oncopy",
+        "oncuechange", "oncut", "ondblclick", "ondrag", "ondragend", "ondragenter", "ondragleave",
+        "ondragover", "ondragstart", "ondrop", "ondurationchange", "onemptied", "onended",
+        "onerror", "onfocus", "onformdata", "ongotpointercapture", "oninput", "oninvalid",
+        "onkeydown", "onkeypress", "onkeyup", "onload", "onloadeddata", "onloadedmetadata",
+        "onloadstart", "onlostpointercapture", "onmousedown", "onmouseenter", "onmouseleave",
+        "onmousemove", "onmouseout", "onmouseover", "onmouseup", "onpaste", "onpause", "onplay",
+        "onplaying", "onpointercancel", "onpointerdown", "onpointerenter", "onpointerleave",
+        "onpointermove", "onpointerout", "onpointerover", "onpointerup", "onprogress",
+        "onratechange", "onreset", "onresize", "onscroll", "onscrollend",
+        "onsecuritypolicyviolation", "onseeked", "onseeking", "onselect", "onslotchange",
+        "onstalled", "onsubmit", "onsuspend", "ontimeupdate", "ontoggle", "ontransitioncancel",
+        "ontransitionend", "ontransitionrun", "ontransitionstart", "onvolumechange", "onwaiting",
+        "onwebkitanimationend", "onwebkitanimationiteration", "onwebkitanimationstart",
+        "onwebkittransitionend", "onwheel",
+    ]
+    let win_evhs: Vec<str> = [
+        "onafterprint", "onbeforeprint", "onbeforeunload", "onhashchange", "onlanguagechange",
+        "onmessage", "onmessageerror", "onoffline", "ononline", "onpagehide", "onpageshow",
+        "onpopstate", "onrejectionhandled", "onstorage", "onunhandledrejection", "onunload",
+    ]
+    let body_fwd_evhs: Vec<str> = [
+        "onblur", "onerror", "onfocus", "onload", "onresize", "onscroll",
+        "onafterprint", "onbeforeprint", "onbeforeunload", "onhashchange", "onlanguagechange",
+        "onmessage", "onmessageerror", "onoffline", "ononline", "onpagehide", "onpageshow",
+        "onpopstate", "onrejectionhandled", "onstorage", "onunhandledrejection", "onunload",
+    ]
+    let html_el_p_opt: Option<ObjId> = match lookup_global_ctor_proto(mut heap, global_env, "HTMLElement") {
+        .Some((_, _, p)) => .Some(p)
+        .None => .None
+    }
+    let doc_p_opt: Option<ObjId> = match lookup_global_ctor_proto(mut heap, global_env, "Document") {
+        .Some((_, _, p)) => .Some(p)
+        .None => .None
+    }
+    let svg_p_opt: Option<ObjId> = match lookup_global_ctor_proto(mut heap, global_env, "SVGElement") {
+        .Some((_, _, p)) => .Some(p)
+        .None => .None
+    }
+    for hname in global_evhs {
+        let g = heap.alloc_native_fn_meta(NAT_S12_EVH_GET, "get $hname", 0, false)
+        let gp = heap.ensure_fn_props(g)
+        heap.set_prop(gp, "\0evh_name", .Str(heap.alloc_str(hname)))
+        let s = heap.alloc_native_fn_meta(NAT_S12_EVH_SET, "set $hname", 1, false)
+        let sp = heap.ensure_fn_props(s)
+        heap.set_prop(sp, "\0evh_name", .Str(heap.alloc_str(hname)))
+        if html_el_p_opt is .Some(p) {
+            heap_define_accessor(mut heap, p, hname, false, .Function(g), true)
+            heap_define_accessor(mut heap, p, hname, true, .Function(s), true)
+        }
+        if doc_p_opt is .Some(p) {
+            heap_define_accessor(mut heap, p, hname, false, .Function(g), true)
+            heap_define_accessor(mut heap, p, hname, true, .Function(s), true)
+        }
+        if svg_p_opt is .Some(p) {
+            heap_define_accessor(mut heap, p, hname, false, .Function(g), true)
+            heap_define_accessor(mut heap, p, hname, true, .Function(s), true)
+        }
+        heap_define_accessor(mut heap, global_obj, hname, false, .Function(g), true)
+        heap_define_accessor(mut heap, global_obj, hname, true, .Function(s), true)
+    }
+    for hname in win_evhs {
+        let g = heap.alloc_native_fn_meta(NAT_S12_EVH_GET, "get $hname", 0, false)
+        let gp = heap.ensure_fn_props(g)
+        heap.set_prop(gp, "\0evh_name", .Str(heap.alloc_str(hname)))
+        let s = heap.alloc_native_fn_meta(NAT_S12_EVH_SET, "set $hname", 1, false)
+        let sp = heap.ensure_fn_props(s)
+        heap.set_prop(sp, "\0evh_name", .Str(heap.alloc_str(hname)))
+        heap_define_accessor(mut heap, global_obj, hname, false, .Function(g), true)
+        heap_define_accessor(mut heap, global_obj, hname, true, .Function(s), true)
+    }
+    for body_cls in ["HTMLBodyElement", "HTMLFrameSetElement"] {
+        if lookup_global_ctor_proto(mut heap, global_env, body_cls) is .Some((_, _, bp)) {
+            for hname in body_fwd_evhs {
+                let g = heap.alloc_native_fn_meta(NAT_S12_EVH_GET, "get $hname", 0, false)
+                let gp = heap.ensure_fn_props(g)
+                heap.set_prop(gp, "\0evh_name", .Str(heap.alloc_str(hname)))
+                heap.set_prop(gp, "\0evh_fwd_win", .Bool(true))
+                let s = heap.alloc_native_fn_meta(NAT_S12_EVH_SET, "set $hname", 1, false)
+                let sp = heap.ensure_fn_props(s)
+                heap.set_prop(sp, "\0evh_name", .Str(heap.alloc_str(hname)))
+                heap.set_prop(sp, "\0evh_fwd_win", .Bool(true))
+                heap_define_accessor(mut heap, bp, hname, false, .Function(g), true)
+                heap_define_accessor(mut heap, bp, hname, true, .Function(s), true)
+            }
+        }
+    }
+
+    // Wave 4: CSSOM (MediaList, Document.caretRangeFromPoint/caretPositionFromPoint, CSSRule types)
+    let (_, _, ml_proto) = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "MediaList", NAT_S12_MEDIA_CTOR, 0, .None)
+    let mt_g = heap.alloc_native_fn_meta(NAT_S12_MEDIA_TEXT_GET, "get mediaText", 0, false)
+    let mt_s = heap.alloc_native_fn_meta(NAT_S12_MEDIA_TEXT_SET, "set mediaText", 1, false)
+    heap_define_accessor(mut heap, ml_proto, "mediaText", false, .Function(mt_g), true)
+    heap_define_accessor(mut heap, ml_proto, "mediaText", true, .Function(mt_s), true)
+    bind_builtin_getter(mut heap, ml_proto, "length", NAT_S12_MEDIA_LENGTH_GET)
+    bind_builtin_method(mut heap, ml_proto, "item", NAT_S12_MEDIA_ITEM, 1)
+    bind_builtin_method(mut heap, ml_proto, "appendMedium", NAT_S12_MEDIA_APPEND, 1)
+    bind_builtin_method(mut heap, ml_proto, "deleteMedium", NAT_S12_MEDIA_DELETE, 1)
+    bind_builtin_method(mut heap, ml_proto, "toString", NAT_S12_MEDIA_TEXT_GET, 0)
+
+    if doc_p_opt is .Some(dp) {
+        bind_builtin_method(mut heap, dp, "caretRangeFromPoint", NAT_S12_DOC_CARET_RANGE, 2)
+        bind_builtin_method(mut heap, dp, "caretPositionFromPoint", NAT_S12_DOC_CARET_POS, 2)
+    }
+
+    // Wave 4: Web Animations, CSSAnimation, CSSTransition, KeyframeEffect, DocumentTimeline
+    if heap.get_own_prop(global_obj, "\0wa_kfe_proto") is .Some(.Object(kfe_proto)) {
+        bind_builtin_method(mut heap, kfe_proto, "getTiming", NAT_S12_KFE_GET_TIMING, 0)
+        bind_builtin_method(mut heap, kfe_proto, "getComputedTiming", NAT_S12_KFE_GET_COMPUTED_TIMING, 0)
+        bind_builtin_method(mut heap, kfe_proto, "updateTiming", NAT_S12_KFE_UPDATE_TIMING, 0)
+        bind_builtin_method(mut heap, kfe_proto, "getKeyframes", NAT_S12_KFE_GET_KEYFRAMES, 0)
+        bind_builtin_method(mut heap, kfe_proto, "setKeyframes", NAT_S12_KFE_SET_KEYFRAMES, 1)
+    }
+    if heap.get_own_prop(global_obj, "\0wa_anim_proto") is .Some(.Object(wa_proto)) {
+        let ef_g = heap.alloc_native_fn_meta(NAT_S12_ANIM_EFFECT_GET, "get effect", 0, false)
+        let ef_s = heap.alloc_native_fn_meta(NAT_S12_ANIM_EFFECT_SET, "set effect", 1, false)
+        heap_define_accessor(mut heap, wa_proto, "effect", false, .Function(ef_g), true)
+        heap_define_accessor(mut heap, wa_proto, "effect", true, .Function(ef_s), true)
+        bind_builtin_getter(mut heap, wa_proto, "pending", NAT_S12_ANIM_PENDING_GET)
+        bind_builtin_method(mut heap, wa_proto, "reverse", NAT_S12_ANIM_REVERSE, 0)
+        bind_builtin_method(mut heap, wa_proto, "updatePlaybackRate", NAT_S12_ANIM_UPDATE_RATE, 1)
+        bind_builtin_method(mut heap, wa_proto, "commitStyles", NAT_S12_ANIM_NOOP, 0)
+        bind_builtin_method(mut heap, wa_proto, "persist", NAT_S12_ANIM_NOOP, 0)
+        let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "CSSAnimation", NAT_S12_CSS_ANIM_CTOR, 0, .Some(wa_proto))
+        let _ = s12_define_iface(mut heap, global_env, global_obj, sym_tag, "CSSTransition", NAT_S12_CSS_TRANS_CTOR, 0, .Some(wa_proto))
+    }
+}
+
+// =========================================================================
+// Shadow DOM Helpers: Declarative & Imperative Shadow Roots, getHTML,
+// setHTMLUnsafe, parseHTMLUnsafe, Slots, slotchange, Event Retargeting
+// =========================================================================
+
+priv fn s12_sr_mode(vm: Vm, dom: html.Arena, sr: html.NodeId) -> str {
+    if vm.shadow_root_modes.lookup(sr.raw) is .Some(m) {
+        return m
+    }
+    if sr.index() < dom.nodes.len() && dom.nodes[sr.index()].shadow_open {
+        "open"
+    } else {
+        "closed"
+    }
+}
+
+priv fn s12_sr_delegates_focus(dom: html.Arena, sr: html.NodeId) -> bool {
+    sr.index() < dom.nodes.len() && dom.nodes[sr.index()].shadow_delegates_focus
+}
+
+priv fn s12_sr_clonable(vm: Vm, dom: html.Arena, sr: html.NodeId) -> bool {
+    if sr.index() < dom.nodes.len() && dom.nodes[sr.index()].shadow_clonable {
+        return true
+    }
+    vm.heap.get_own_prop(vm.global_obj, "\0sr_clonable_${sr.raw}") is .Some(.Bool(true))
+}
+
+priv fn s12_sr_serializable(dom: html.Arena, sr: html.NodeId) -> bool {
+    sr.index() < dom.nodes.len() && dom.nodes[sr.index()].shadow_serializable
+}
+
+priv fn s12_sr_slot_assignment(vm: Vm, dom: html.Arena, sr: html.NodeId) -> str {
+    if (sr.index() < dom.nodes.len() && dom.nodes[sr.index()].shadow_slot_manual)
+        || vm.heap.get_own_prop(vm.global_obj, "\0sr_manual_${sr.raw}") is .Some(.Bool(true))
+    {
+        "manual"
+    } else {
+        "named"
+    }
+}
+
+priv fn s12_detach_all_children(mut dom: html.Arena, parent: html.NodeId) -> Vec<html.NodeId> {
+    if parent.index() >= dom.nodes.len() { return [] }
+    let removed = dom.children_ids(parent)
+    let cur = dom.nodes[parent.index()].first_child
+    while cur is .Some(cid) {
+        let next = dom.nodes[cid.index()].next_sibling
+        dom.nodes[cid.index()].parent = .None
+        dom.nodes[cid.index()].prev_sibling = .None
+        dom.nodes[cid.index()].next_sibling = .None
+        cur = next
+    }
+    dom.nodes[parent.index()].first_child = .None
+    dom.nodes[parent.index()].last_child = .None
+    removed
+}
+
+priv fn s12_attach_shadow(
+    mut vm: Vm,
+    nid: html.NodeId,
+    args: Vec<Value>,
+    mut dom: html.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    if !has_dom || nid.index() >= dom.nodes.len() {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
+    }
+    if args.is_empty() || !(args[0] is .Object(_)) {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "attachShadow requires an init object"))
+    }
+    let .Object(opts_oid) = args[0] else {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "attachShadow requires an init object"))
+    }
+    let mode_val = get_member(mut vm, .Object(opts_oid), "mode", mut dom, has_dom)?
+    if mode_val is .Undefined {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "attachShadow requires a mode"))
+    }
+    let mode = to_string_vm(mut vm, mode_val, mut dom, has_dom)?
+    if mode != "open" && mode != "closed" {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Invalid shadow root mode '$mode'"))
+    }
+    let sa_val = get_member(mut vm, .Object(opts_oid), "slotAssignment", mut dom, has_dom)?
+    let slot_assignment = if sa_val is .Undefined {
+        "named"
+    } else {
+        to_string_vm(mut vm, sa_val, mut dom, has_dom)?
+    }
+    if slot_assignment != "named" && slot_assignment != "manual" {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Invalid slotAssignment '$slot_assignment'"))
+    }
+    let delegates_focus = (get_member(mut vm, .Object(opts_oid), "delegatesFocus", mut dom, has_dom)?).is_truthy(vm.heap)
+    let clonable = (get_member(mut vm, .Object(opts_oid), "clonable", mut dom, has_dom)?).is_truthy(vm.heap)
+    let serializable = (get_member(mut vm, .Object(opts_oid), "serializable", mut dom, has_dom)?).is_truthy(vm.heap)
+    let rt_val = get_member(mut vm, .Object(opts_oid), "referenceTarget", mut dom, has_dom)?
+    let ref_target_opt: Option<str> = if rt_val is .Undefined || rt_val is .Null {
+        .None
+    } else {
+        .Some(to_string_vm(mut vm, rt_val, mut dom, has_dom)?)
+    }
+    let cer_init_v = get_member(mut vm, .Object(opts_oid), "customElementRegistry", mut dom, has_dom)?
+    let has_explicit_cer = !(cer_init_v is .Undefined)
+    let explicit_cer_opt: Option<ObjId> = if !has_explicit_cer {
+        .None
+    } else if cer_init_v is .Null {
+        .None
+    } else if s13_is_ce_registry_obj(vm, cer_init_v) is .Some(cer_o) {
+        s14_validate_cer_for_doc(mut vm, cer_o, dom_owner_doc_oid(vm, nid))?
+        .Some(cer_o)
+    } else {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "customElementRegistry must be a CustomElementRegistry or null"))
+    }
+
+    // Check custom element disabledFeatures: ["shadow"]
+    if s12_ce_tag_for_node(vm, dom, nid) is .Some(ce_name) {
+        if s12_ce_def_obj_for_node(vm, dom, nid, ce_name) is .Some(def_oid) {
+            if vm.heap.get_own_prop(def_oid, "disabledFeatures") is .Some(.Array(df_aid)) {
+                let n = vm.heap.array_len(df_aid)
+                for i in 0..n {
+                    if vm.heap.array_get(df_aid, i).to_display(vm.heap) == "shadow" {
+                        fail ExecError.JsThrow(make_dom_exception(mut vm, "NotSupportedError", "Shadow root attachment is disabled for this custom element."))
+                    }
+                }
+            }
+        }
+    }
+
+    // Check if host already has a shadow root (declarative vs imperative).
+    let existing_opt = dom_shadow_root_of_host(vm, dom, nid)
+    if existing_opt is .Some(existing_sr) {
+        if existing_sr.index() < dom.nodes.len() && dom.nodes[existing_sr.index()].shadow_declarative {
+            let existing_mode = s12_sr_mode(vm, dom, existing_sr)
+            if existing_mode != mode {
+                fail ExecError.JsThrow(make_dom_exception(mut vm, "NotSupportedError", "Shadow root mode mismatch with declarative shadow root."))
+            }
+            // WHATWG DOM attachShadow step 10.3: clear children, unset declarative flag, return existing shadow root.
+            let removed = s12_detach_all_children(mut dom, existing_sr)
+            dom.nodes[existing_sr.index()].shadow_declarative = false
+            vm.node_owner_doc.insert(existing_sr.raw, dom_owner_doc_oid(vm, nid))
+            vm.shadow_roots.insert(nid.raw, existing_sr)
+            vm.shadow_root_hosts.insert(existing_sr.raw, nid)
+            vm.shadow_root_modes.insert(existing_sr.raw, existing_mode)
+            if dom.nodes[existing_sr.index()].shadow_clonable {
+                vm.heap.set_prop(vm.global_obj, "\0sr_clonable_${existing_sr.raw}", .Bool(true))
+            }
+            vm.dom_mutation_epoch += 1
+            if !removed.is_empty() {
+                notify_mutation_full(mut vm, dom, "childList", existing_sr, [], removed, .None, .None, .None, .None, .None)
+            }
+            return .DomNode(existing_sr)
+        }
+        fail ExecError.JsThrow(make_dom_exception(mut vm, "NotSupportedError", "Shadow root cannot be created on a host which already hosts a shadow tree."))
+    }
+
+    let .Some(sr) = dom.attach_shadow(nid, mode == "open") else {
+        fail ExecError.JsThrow(make_dom_exception(mut vm, "NotSupportedError", "Shadow root cannot be attached to this element."))
+    }
+    dom.nodes[sr.index()].shadow_delegates_focus = delegates_focus
+    dom.nodes[sr.index()].shadow_clonable = clonable
+    dom.nodes[sr.index()].shadow_serializable = serializable
+    dom.nodes[sr.index()].shadow_declarative = false
+    dom.nodes[sr.index()].shadow_reference_target = move ref_target_opt
+    vm.node_owner_doc.insert(sr.raw, dom_owner_doc_oid(vm, nid))
+    vm.shadow_roots.insert(nid.raw, sr)
+    vm.shadow_root_hosts.insert(sr.raw, nid)
+    vm.shadow_root_modes.insert(sr.raw, mode)
+    if clonable {
+        vm.heap.set_prop(vm.global_obj, "\0sr_clonable_${sr.raw}", .Bool(true))
+    }
+    if slot_assignment == "manual" {
+        vm.heap.set_prop(vm.global_obj, "\0sr_manual_${sr.raw}", .Bool(true))
+    }
+    // WHATWG DOM: attachShadow sets availableToElementInternals=false if host is NOT yet custom/constructing
+    let in_ce_ctor = match vm.heap.get_own_prop(vm.global_obj, "\0ce_constructing_stack") {
+        .Some(.Array(cstk)) => {
+            let clen = vm.heap.array_len(cstk)
+            for ci in 0..clen {
+                if vm.heap.array_get(cstk, ci) is .Number(nf) && nf.to_u32() == nid.raw {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+    let avail_ei = in_ce_ctor || (nid.index() < dom.nodes.len() && match dom.nodes[nid.index()].kind {
+        .Element(hel) => hel.ce_state == 2
+        _ => true
+    })
+    if !avail_ei {
+        vm.heap.set_prop(vm.global_obj, "\0sr_ei_hidden_${sr.raw}", .Bool(true))
+    }
+    if has_explicit_cer {
+        match explicit_cer_opt {
+            .Some(cer_o) => {
+                s13_set_node_cer(mut vm, sr, .Some(cer_o))
+                s13_cer_track_root(mut vm, cer_o, sr)
+            }
+            .None => {
+                dom.nodes[sr.index()].shadow_custom_element_registry_null = true
+                s13_set_node_cer(mut vm, sr, .None)
+            }
+        }
+    } else {
+        let host_doc_cer = s13_doc_effective_cer(vm, dom_owner_doc_oid(vm, nid))
+        match host_doc_cer {
+            .Some(cer_o) => {
+                s13_set_node_cer(mut vm, sr, .Some(cer_o))
+                if s13_cer_is_scoped(vm, cer_o) {
+                    s13_cer_track_root(mut vm, cer_o, sr)
+                }
+            }
+            .None => {
+                dom.nodes[sr.index()].shadow_custom_element_registry_null = true
+                s13_set_node_cer(mut vm, sr, .None)
+            }
+        }
+    }
+    vm.dom_mutation_epoch += 1
+    .DomNode(sr)
+}
+
+/// Deep-clone a subtree from a parsed fragment `src` arena into `dst` arena,
+/// preserving `template_content` and (when `copy_shadows` is true) declarative shadow roots.
+priv fn s12_import_subtree_from_arena(
+    mut vm: Vm,
+    mut dst: html.Arena,
+    src: html.Arena,
+    src_root: html.NodeId,
+    doc_oid: ObjId,
+    copy_shadows: bool,
+) -> Vec<html.NodeId> {
+    let top_kids = src.children_ids(src_root)
+    let imported: Vec<html.NodeId> = Vec.with_capacity(top_kids.len())
+    let stack: Vec<(html.NodeId, html.NodeId)> = []
+
+    for top_src in top_kids {
+        let top_new = dst.alloc(src.nodes[top_src.index()].kind.clone())
+        vm.node_owner_doc.insert(top_new.raw, doc_oid)
+        dst.nodes[top_new.index()].parsed_ce_registry_null = src.nodes[top_src.index()].parsed_ce_registry_null
+        if src.nodes[top_src.index()].is_doctype {
+            dst.nodes[top_new.index()].is_doctype = true
+            dst.nodes[top_new.index()].doctype_public_id = src.nodes[top_src.index()].doctype_public_id.clone()
+            dst.nodes[top_new.index()].doctype_system_id = src.nodes[top_src.index()].doctype_system_id.clone()
+        }
+        imported.push(top_new)
+        stack.push((top_src, top_new))
+    }
+
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let (s_id, d_id) = stack[last]
+        stack.truncate(last)
+
+        // Clone template_content if present
+        if src.nodes[s_id.index()].template_content is .Some(src_tc) {
+            let dst_tc = dst.create_document_fragment()
+            vm.node_owner_doc.insert(dst_tc.raw, doc_oid)
+            dst.nodes[d_id.index()].template_content = .Some(dst_tc)
+            stack.push((src_tc, dst_tc))
+        }
+
+        // Clone declarative shadow root if present and requested
+        if copy_shadows {
+            if src.nodes[s_id.index()].shadow_root is .Some(src_sr) {
+                let dst_sr = dst.create_document_fragment()
+                let is_open = src.nodes[src_sr.index()].shadow_open
+                let del_focus = src.nodes[src_sr.index()].shadow_delegates_focus
+                let clon = src.nodes[src_sr.index()].shadow_clonable
+                let ser = src.nodes[src_sr.index()].shadow_serializable
+                let decl = src.nodes[src_sr.index()].shadow_declarative
+                let slot_man = src.nodes[src_sr.index()].shadow_slot_manual
+                let cer_null = src.nodes[src_sr.index()].shadow_custom_element_registry_null
+                dst.nodes[dst_sr.index()].shadow_host = .Some(d_id)
+                dst.nodes[dst_sr.index()].shadow_open = is_open
+                dst.nodes[dst_sr.index()].shadow_delegates_focus = del_focus
+                dst.nodes[dst_sr.index()].shadow_clonable = clon
+                dst.nodes[dst_sr.index()].shadow_serializable = ser
+                dst.nodes[dst_sr.index()].shadow_declarative = decl
+                dst.nodes[dst_sr.index()].shadow_slot_manual = slot_man
+                dst.nodes[dst_sr.index()].shadow_custom_element_registry_null = cer_null
+                dst.nodes[d_id.index()].shadow_root = .Some(dst_sr)
+                dst.nodes[d_id.index()].shadow_open = is_open
+                vm.node_owner_doc.insert(dst_sr.raw, doc_oid)
+                vm.shadow_roots.insert(d_id.raw, dst_sr)
+                vm.shadow_root_hosts.insert(dst_sr.raw, d_id)
+                vm.shadow_root_modes.insert(dst_sr.raw, if is_open { "open" } else { "closed" })
+                if clon {
+                    vm.heap.set_prop(vm.global_obj, "\0sr_clonable_${dst_sr.raw}", .Bool(true))
+                }
+                if slot_man {
+                    vm.heap.set_prop(vm.global_obj, "\0sr_manual_${dst_sr.raw}", .Bool(true))
+                }
+                if cer_null {
+                    s13_set_node_cer(mut vm, dst_sr, .None)
+                }
+                stack.push((src_sr, dst_sr))
+            }
+        }
+
+        // Clone children in forward order
+        let sub_kids = src.children_ids(s_id)
+        let child_pairs: Vec<(html.NodeId, html.NodeId)> = Vec.with_capacity(sub_kids.len())
+        for sk in sub_kids {
+            let dk = dst.alloc(src.nodes[sk.index()].kind.clone())
+            vm.node_owner_doc.insert(dk.raw, doc_oid)
+            dst.nodes[dk.index()].parsed_ce_registry_null = src.nodes[sk.index()].parsed_ce_registry_null
+            if src.nodes[sk.index()].is_doctype {
+                dst.nodes[dk.index()].is_doctype = true
+                dst.nodes[dk.index()].doctype_public_id = src.nodes[sk.index()].doctype_public_id.clone()
+                dst.nodes[dk.index()].doctype_system_id = src.nodes[sk.index()].doctype_system_id.clone()
+            }
+            dst.append_child(d_id, dk)
+            child_pairs.push((sk, dk))
+        }
+        loop (i: u64 = child_pairs.len()) {
+            if i == 0 { break }
+            let k = i - 1
+            stack.push(child_pairs[k])
+            continue(k)
+        }
+    }
+    imported
+}
+
+priv fn s12_set_html_unsafe(
+    mut vm: Vm,
+    nid: html.NodeId,
+    markup: str,
+    mut dom: html.Arena,
+) {
+    if nid.index() >= dom.nodes.len() { return }
+    let doc_oid = dom_owner_doc_oid(vm, nid)
+    let target_nid = nid
+    let ctx_tag = "div"
+    let ctx_ns = "http://www.w3.org/1999/xhtml"
+
+    if dom_is_shadow_root_in(vm, dom, nid) {
+        if dom_shadow_host_of(vm, dom, nid) is .Some(host_nid) {
+            if host_nid.index() < dom.nodes.len() {
+                if dom.nodes[host_nid.index()].kind is .Element(hel) {
+                    ctx_tag = hel.tag.clone()
+                    if !hel.r#namespace.is_empty() { ctx_ns = hel.r#namespace.clone() }
+                }
+            }
+        }
+    } else if dom.nodes[nid.index()].kind is .Element(el) {
+        ctx_tag = el.tag.clone()
+        if !el.r#namespace.is_empty() { ctx_ns = el.r#namespace.clone() }
+        if std.text.ascii_lower_str(el.tag) == "template" && hc_element_is_html(dom, nid) {
+            let frag = match dom.nodes[nid.index()].template_content {
+                .Some(f) => f
+                .None => {
+                    let f = dom.create_document_fragment()
+                    vm.node_owner_doc.insert(f.raw, doc_oid)
+                    dom.nodes[nid.index()].template_content = .Some(f)
+                    f
+                }
+            }
+            target_nid = frag
+            ctx_tag = "template"
+        }
+    }
+
+    let removed = s12_detach_all_children(mut dom, target_nid)
+    let imported: Vec<html.NodeId> = if markup.is_empty() {
+        []
+    } else {
+        let frag = html.parse_html_fragment_with_context(markup, ctx_tag, ctx_ns)
+        s12_import_subtree_from_arena(mut vm, mut dom, frag, html.ROOT_NODE, doc_oid, true)
+    }
+    let parent_cer = s13_node_effective_cer(vm, dom, target_nid)
+    let parent_null = parent_cer.is_none()
+    for n in imported {
+        dom.append_child(target_nid, n)
+        s13_mark_parsed_registries(mut vm, dom, n, parent_cer, parent_null)
+    }
+    vm.dom_mutation_epoch += 1
+    if !imported.is_empty() || !removed.is_empty() {
+        notify_mutation_full(mut vm, dom, "childList", target_nid, imported, removed, .None, .None, .None, .None, .None)
+    }
+}
+
+priv fn s12_is_void_html_tag(tag: str) -> bool {
+    tag == "area" || tag == "base" || tag == "basefont" || tag == "bgsound"
+        || tag == "br" || tag == "col" || tag == "embed" || tag == "frame"
+        || tag == "hr" || tag == "img" || tag == "input" || tag == "keygen"
+        || tag == "link" || tag == "meta" || tag == "param" || tag == "source"
+        || tag == "track" || tag == "wbr"
+}
+
+priv fn s12_is_raw_text_tag(tag: str) -> bool {
+    tag == "style" || tag == "script" || tag == "xmp" || tag == "iframe"
+        || tag == "noembed" || tag == "noframes" || tag == "plaintext" || tag == "noscript"
+}
+
+priv fn s12_escape_html_text(s: str, mut out: std.bytes.Bytes) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == 0xC2u8 && i + 1 < n && s.byte(i + 1) == 0xA0u8 {
+            out.push_str("&nbsp;")
+            i += 2
+            continue
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+}
+
+priv fn s12_escape_html_attr(s: str, mut out: std.bytes.Bytes) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == 0xC2u8 && i + 1 < n && s.byte(i + 1) == 0xA0u8 {
+            out.push_str("&nbsp;")
+            i += 2
+            continue
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+}
+
+priv fn s12_serialize_children_with_shadows(
+    vm: Vm,
+    dom: html.Arena,
+    parent: html.NodeId,
+    serializable_shadows: bool,
+    shadow_roots: Vec<html.NodeId>,
+    raw_text: bool,
+    depth: u32,
+    mut out: std.bytes.Bytes,
+) {
+    if depth >= 128 || parent.index() >= dom.nodes.len() { return }
+    let kids = dom.children_ids(parent)
+    for cid in kids {
+        if cid.index() >= dom.nodes.len() { continue }
+        match dom.nodes[cid.index()].kind {
+            .Text(t) => {
+                if raw_text {
+                    out.push_str(t)
+                } else {
+                    s12_escape_html_text(t, mut out)
+                }
+            }
+            .Comment(c) => {
+                out.push_str("<!--")
+                out.push_str(c)
+                out.push_str("-->")
+            }
+            .Element(el) => {
+                out.push_byte('<')
+                out.push_str(el.tag)
+                let has_cer_attr = false
+                for a in el.attrs {
+                    if a.name == "customelementregistry" { has_cer_attr = true }
+                    out.push_byte(' ')
+                    out.push_str(a.name)
+                    out.push_str("=\"")
+                    s12_escape_html_attr(a.value, mut out)
+                    out.push_byte('"')
+                }
+                if el.is_html_namespace() && !has_cer_attr && s13_node_effective_cer(vm, dom, cid).is_none() {
+                    if s13_node_effective_cer(vm, dom, parent).is_some() {
+                        out.push_str(" customelementregistry=\"\"")
+                    }
+                }
+                out.push_byte('>')
+                let is_html = el.is_html_namespace()
+                if is_html && s12_is_void_html_tag(el.tag) {
+                    continue
+                }
+                // Check if element has a shadow root to serialize
+                if dom_shadow_root_of_host(vm, dom, cid) is .Some(sr) {
+                    let include_sr = (serializable_shadows && s12_sr_serializable(dom, sr))
+                        || shadow_roots.contains(sr)
+                    if include_sr {
+                        let mode = s12_sr_mode(vm, dom, sr)
+                        out.push_str("<template shadowrootmode=\"")
+                        out.push_str(mode)
+                        out.push_byte('"')
+                        if s12_sr_delegates_focus(dom, sr) {
+                            out.push_str(" shadowrootdelegatesfocus=\"\"")
+                        }
+                        if s12_sr_serializable(dom, sr) {
+                            out.push_str(" shadowrootserializable=\"\"")
+                        }
+                        if s12_sr_slot_assignment(vm, dom, sr) == "manual" {
+                            out.push_str(" shadowrootslotassignment=\"manual\"")
+                        }
+                        if s12_sr_clonable(vm, dom, sr) {
+                            out.push_str(" shadowrootclonable=\"\"")
+                        }
+                        if s14_sr_reference_target(vm, dom, sr) is .Some(rt) {
+                            out.push_str(" shadowrootreferencetarget=\"")
+                            s12_escape_html_attr(rt, mut out)
+                            out.push_byte('"')
+                        }
+                        let sr_cer = s13_node_effective_cer(vm, dom, sr)
+                        let sr_has_scoped_or_null_cer = match sr_cer {
+                            .None => true
+                            .Some(c) => s13_cer_is_scoped(vm, c)
+                        }
+                        if sr_has_scoped_or_null_cer {
+                            out.push_str(" shadowrootcustomelementregistry=\"\"")
+                        }
+                        out.push_byte('>')
+                        s12_serialize_children_with_shadows(
+                            vm, dom, sr, serializable_shadows, shadow_roots, false, depth + 1, mut out
+                        )
+                        out.push_str("</template>")
+                    }
+                }
+                // Serialize children (or template.content for HTML <template>)
+                if is_html && el.tag == "template" {
+                    if dom.nodes[cid.index()].template_content is .Some(tc) {
+                        s12_serialize_children_with_shadows(
+                            vm, dom, tc, serializable_shadows, shadow_roots, false, depth + 1, mut out
+                        )
+                    }
+                } else {
+                    let child_raw = is_html && s12_is_raw_text_tag(el.tag)
+                    s12_serialize_children_with_shadows(
+                        vm, dom, cid, serializable_shadows, shadow_roots, child_raw, depth + 1, mut out
+                    )
+                }
+                out.push_str("</")
+                out.push_str(el.tag)
+                out.push_byte('>')
+            }
+            .Document => {}
+        }
+    }
+}
+
+priv fn s12_get_html(
+    mut vm: Vm,
+    nid: html.NodeId,
+    args: Vec<Value>,
+    mut dom: html.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    if !has_dom || nid.index() >= dom.nodes.len() {
+        return .Str(vm.heap.alloc_str(""))
+    }
+    let serializable_shadows = false
+    let shadow_roots: Vec<html.NodeId> = []
+    if !args.is_empty() && args[0] is .Object(opts_oid) {
+        let ssr_v = get_member(mut vm, .Object(opts_oid), "serializableShadowRoots", mut dom, has_dom)?
+        serializable_shadows = ssr_v.is_truthy(vm.heap)
+        let srs_v = get_member(mut vm, .Object(opts_oid), "shadowRoots", mut dom, has_dom)?
+        if srs_v is .Array(aid) {
+            let n = vm.heap.array_len(aid)
+            for i in 0..n {
+                if js_value_to_dom_node(vm, vm.heap.array_get(aid, i)) is .Some(sr_nid) {
+                    if dom_is_shadow_root_in(vm, dom, sr_nid) {
+                        shadow_roots.push(sr_nid)
+                    }
+                }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    // For <template> element itself, serialize its template_content; otherwise its children.
+    let target = if dom.nodes[nid.index()].kind is .Element(el)
+        && el.is_html_namespace()
+        && el.tag == "template"
+    {
+        match dom.nodes[nid.index()].template_content {
+            .Some(tc) => tc
+            .None => nid
+        }
+    } else {
+        nid
+    }
+    // Check if receiver itself is a host with a shadow root to emit (per spec: `host.getHTML({serializableShadowRoots: true})`)
+    if !dom_is_shadow_root_in(vm, dom, nid) {
+        if dom_shadow_root_of_host(vm, dom, nid) is .Some(sr) {
+            let include_sr = (serializable_shadows && s12_sr_serializable(dom, sr))
+                || shadow_roots.contains(sr)
+            if include_sr {
+                let mode = s12_sr_mode(vm, dom, sr)
+                out.push_str("<template shadowrootmode=\"")
+                out.push_str(mode)
+                out.push_byte('"')
+                if s12_sr_delegates_focus(dom, sr) {
+                    out.push_str(" shadowrootdelegatesfocus=\"\"")
+                }
+                if s12_sr_serializable(dom, sr) {
+                    out.push_str(" shadowrootserializable=\"\"")
+                }
+                if s12_sr_slot_assignment(vm, dom, sr) == "manual" {
+                    out.push_str(" shadowrootslotassignment=\"manual\"")
+                }
+                if s12_sr_clonable(vm, dom, sr) {
+                    out.push_str(" shadowrootclonable=\"\"")
+                }
+                if s14_sr_reference_target(vm, dom, sr) is .Some(rt) {
+                    out.push_str(" shadowrootreferencetarget=\"")
+                    s12_escape_html_attr(rt, mut out)
+                    out.push_byte('"')
+                }
+                let sr_cer = s13_node_effective_cer(vm, dom, sr)
+                let sr_has_scoped_or_null_cer = match sr_cer {
+                    .None => true
+                    .Some(c) => s13_cer_is_scoped(vm, c)
+                }
+                if sr_has_scoped_or_null_cer {
+                    out.push_str(" shadowrootcustomelementregistry=\"\"")
+                }
+                out.push_byte('>')
+                s12_serialize_children_with_shadows(
+                    vm, dom, sr, serializable_shadows, shadow_roots, false, 1, mut out
+                )
+                out.push_str("</template>")
+            }
+        }
+    }
+    s12_serialize_children_with_shadows(
+        vm, dom, target, serializable_shadows, shadow_roots, false, 0, mut out
+    )
+    let res = out.to_str() ?? ""
+    .Str(vm.heap.alloc_str(res))
+}
+
+// --- Slots & slotchange ---
+
+priv fn s12_is_html_slot(dom: html.Arena, nid: html.NodeId) -> bool {
+    if nid.index() >= dom.nodes.len() { return false }
+    if dom.nodes[nid.index()].kind is .Element(el) {
+        return std.text.ascii_lower_str(el.tag) == "slot" && hc_element_is_html(dom, nid)
+    }
+    false
+}
+
+priv fn s12_assigned_slot_public(vm: Vm, dom: html.Arena, nid: html.NodeId) -> Value {
+    let .Some(slot_nid) = dom_assigned_slot_for(vm, dom, nid) else { return .Null }
+    let .Some(sr) = dom_find_shadow_root_of(vm, dom, slot_nid) else { return .Null }
+    if s12_sr_mode(vm, dom, sr) != "open" {
+        return .Null
+    }
+    .DomNode(slot_nid)
+}
+
+priv fn s12_slot_flattened_nodes(
+    vm: Vm,
+    dom: html.Arena,
+    slot_nid: html.NodeId,
+    flatten: bool,
+    depth: u32,
+) -> Vec<html.NodeId> {
+    if depth >= 64 || !s12_is_html_slot(dom, slot_nid) { return [] }
+    // WHATWG DOM: "If slot's root is not a shadow root, then return the empty list."
+    if dom_find_shadow_root_of(vm, dom, slot_nid).is_none() {
+        return []
+    }
+    let assigned = dom_slot_assigned_nodes(vm, dom, slot_nid)
+    if !flatten {
+        return assigned
+    }
+    let source = if assigned.is_empty() {
+        dom.children_ids(slot_nid)
+    } else {
+        assigned
+    }
+    let out: Vec<html.NodeId> = []
+    for n in source {
+        if s12_is_html_slot(dom, n) && dom_find_shadow_root_of(vm, dom, n).is_some() {
+            let sub = s12_slot_flattened_nodes(vm, dom, n, true, depth + 1)
+            for sn in sub { out.push(sn) }
+        } else {
+            out.push(n)
+        }
+    }
+    out
+}
+
+priv fn s12_slot_sig(nodes: Vec<html.NodeId>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..nodes.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_u64(nodes[i].raw.to_u64())
+    }
+    out.to_str() ?? ""
+}
+
+priv fn s12_signal_slot_change(mut vm: Vm, slot_nid: html.NodeId) {
+    for mt in vm.microtasks {
+        if mt is .DeliverSlotChange(existing) && existing == slot_nid.raw {
+            return
+        }
+    }
+    vm.microtasks.push(.DeliverSlotChange(slot_nid.raw))
+}
+
+priv fn s12_check_slots_in_shadow_root(mut vm: Vm, dom: html.Arena, sr: html.NodeId) {
+    let stack: Vec<html.NodeId> = []
+    let kids = dom.children_ids(sr)
+    loop (i: u64 = kids.len()) {
+        if i == 0 { break }
+        let k = i - 1
+        stack.push(kids[k])
+        continue(k)
+    }
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let cid = stack[last]
+        stack.truncate(last)
+        if cid.index() >= dom.nodes.len() { continue }
+        if s12_is_html_slot(dom, cid) {
+            let cur_nodes = dom_slot_assigned_nodes(vm, dom, cid)
+            let cur_sig = s12_slot_sig(cur_nodes)
+            let key = "\0slot_sig_${cid.raw}"
+            let prev_sig = match vm.heap.get_own_prop(vm.global_obj, key) {
+                .Some(v) => v.to_display(vm.heap)
+                .None => ""
+            }
+            if cur_sig != prev_sig {
+                vm.heap.set_prop(vm.global_obj, key, .Str(vm.heap.alloc_str(cur_sig)))
+                s12_signal_slot_change(mut vm, cid)
+            }
+        }
+        let sub = dom.children_ids(cid)
+        loop (i: u64 = sub.len()) {
+            if i == 0 { break }
+            let k = i - 1
+            stack.push(sub[k])
+            continue(k)
+        }
+    }
+}
+
+priv fn s12_check_slot_changes(mut vm: Vm, dom: html.Arena, target: html.NodeId) {
+    if target.index() >= dom.nodes.len() { return }
+    // Case 1: target is a shadow host (its light DOM children changed)
+    if dom_shadow_root_of_host(vm, dom, target) is .Some(sr) {
+        s12_check_slots_in_shadow_root(mut vm, dom, sr)
+    }
+    // Case 2: target's parent is a shadow host (e.g. slot attribute changed on target)
+    if dom.nodes[target.index()].parent is .Some(p) {
+        if dom_shadow_root_of_host(vm, dom, p) is .Some(sr) {
+            s12_check_slots_in_shadow_root(mut vm, dom, sr)
+        }
+    }
+    // Case 3: target is inside a shadow root (or IS a shadow root) — e.g. slot added/removed or slot.name changed
+    if dom_find_shadow_root_of(vm, dom, target) is .Some(sr) {
+        s12_check_slots_in_shadow_root(mut vm, dom, sr)
+    }
+}
+
+priv fn s12_deliver_slot_change(
+    mut vm: Vm,
+    slot_raw: u32,
+    mut dom: html.Arena,
+    has_dom: bool,
+) -> () needs { Fetch } fails { ExecError } {
+    if !has_dom { return }
+    let slot_nid = html.NodeId { raw: slot_raw }
+    if slot_nid.index() >= dom.nodes.len() { return }
+    let ev_oid = make_event_object(mut vm, "slotchange", true, false, false, false, .Undefined, true)
+    // Per WHATWG DOM: slotchange is an Event (not MouseEvent), so relatedTarget must not be set.
+    let _ = vm.heap.delete_prop(ev_oid, "relatedTarget")
+    let _ = dom_dispatch_event(mut vm, slot_nid, [.Object(ev_oid)], mut dom, has_dom)?
+}
+
+// --- Shadow DOM Event Propagation Path & Retargeting ---
+
+@derive(Copy)
+priv struct EventPathEntry {
+    node: html.NodeId
+    target: html.NodeId
+    in_closed_shadow: bool
+}
+
+priv fn s12_retarget_against(
+    vm: Vm,
+    dom: html.Arena,
+    target: html.NodeId,
+    against: html.NodeId,
+) -> html.NodeId {
+    let cur = target
+    let guard: u32 = 0
+    while guard < 64 {
+        guard += 1
+        let cur_root = dom_get_root_node(vm, dom, cur, false)
+        if !dom_is_shadow_root_in(vm, dom, cur_root) {
+            return cur
+        }
+        // Check if cur_root is a shadow-including ancestor of `against`
+        if s12_is_shadow_including_ancestor(vm, dom, cur_root, against) {
+            return cur
+        }
+        let .Some(host) = dom_shadow_host_of(vm, dom, cur_root) else {
+            return cur
+        }
+        cur = host
+    }
+    cur
+}
+
+priv fn s12_is_shadow_including_ancestor(
+    vm: Vm,
+    dom: html.Arena,
+    ancestor: html.NodeId,
+    node: html.NodeId,
+) -> bool {
+    let cur: Option<html.NodeId> = .Some(node)
+    let guard: u32 = 0
+    while cur is .Some(cn) && guard < 256 {
+        guard += 1
+        if cn == ancestor { return true }
+        if cn.index() >= dom.nodes.len() { break }
+        if dom.nodes[cn.index()].parent is .Some(p) {
+            cur = .Some(p)
+        } else if dom_is_shadow_root_in(vm, dom, cn) {
+            cur = dom_shadow_host_of(vm, dom, cn)
+        } else {
+            cur = .None
+        }
+    }
+    false
+}
+
+priv fn s12_build_event_path(
+    vm: Vm,
+    dom: html.Arena,
+    target: html.NodeId,
+    composed: bool,
+    has_dom: bool,
+) -> Vec<EventPathEntry> {
+    if !has_dom || target.index() >= dom.nodes.len() {
+        return [EventPathEntry { node: target, target, in_closed_shadow: false }]
+    }
+    let out: Vec<EventPathEntry> = []
+    let target_root = dom_get_root_node(vm, dom, target, false)
+    let cur: Option<html.NodeId> = .Some(target)
+    let guard: u32 = 0
+    while cur is .Some(id) && guard < 512 {
+        guard += 1
+        let eff_target = s12_retarget_against(vm, dom, target, id)
+        let id_root = dom_get_root_node(vm, dom, id, false)
+        let in_closed = dom_is_shadow_root_in(vm, dom, id_root) && s12_sr_mode(vm, dom, id_root) != "open"
+        out.push(EventPathEntry { node: id, target: eff_target, in_closed_shadow: in_closed })
+        if id.index() >= dom.nodes.len() { break }
+        // Step 1: If `id` is assigned to a `<slot>`, jump to that slot!
+        if dom_assigned_slot_for(vm, dom, id) is .Some(slot_nid) {
+            cur = .Some(slot_nid)
+            continue
+        }
+        // Step 2: Normal parent
+        if dom.nodes[id.index()].parent is .Some(p) {
+            cur = .Some(p)
+            continue
+        }
+        // Step 3: ShadowRoot -> host (if composed, or if target is NOT inside this shadow tree)
+        if dom_is_shadow_root_in(vm, dom, id) {
+            let target_in_this_sr = id == target_root || s12_is_shadow_including_ancestor(vm, dom, id, target_root)
+            if !composed && target_in_this_sr {
+                break
+            }
+            cur = dom_shadow_host_of(vm, dom, id)
+            continue
+        }
+        cur = .None
+    }
+    out
+}
+
+priv fn s12_build_composed_path_for(
+    mut vm: Vm,
+    dom: html.Arena,
+    entries: Vec<EventPathEntry>,
+    include_window: bool,
+    current_node_opt: Option<html.NodeId>,
+) -> ArrId {
+    let vals: Vec<Value> = []
+    for e in entries {
+        let hidden = false
+        let walk_root = dom_get_root_node(vm, dom, e.node, false)
+        let wg: u32 = 0
+        while dom_is_shadow_root_in(vm, dom, walk_root) && wg < 64 {
+            wg += 1
+            if s12_sr_mode(vm, dom, walk_root) == "closed" {
+                let visible = match current_node_opt {
+                    .Some(cn) => s12_is_shadow_including_ancestor(vm, dom, walk_root, cn)
+                    .None => false
+                }
+                if !visible {
+                    hidden = true
+                    break
+                }
+            }
+            let .Some(host) = dom_shadow_host_of(vm, dom, walk_root) else { break }
+            walk_root = dom_get_root_node(vm, dom, host, false)
+        }
+        if hidden { continue }
+        vals.push(dom_node_to_js_value(vm, e.node))
+    }
+    if include_window {
+        vals.push(.Object(vm.global_obj))
+    }
+    vm.heap.alloc_array_with(move vals)
+}
+
+// --- ShadowRoot.elementFromPoint & elementsFromPoint ---
+
+priv fn s12_element_from_point_for_root(
+    mut vm: Vm,
+    dom: html.Arena,
+    root_nid: html.NodeId,
+    x: f64,
+    y: f64,
+) -> Value {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || x < 0.0 || y < 0.0 || x >= vm.viewport_width || y >= vm.viewport_height {
+        return .Null
+    }
+    let hit = dom_element_from_point(mut vm, dom, x, y)
+    if hit is .DomNode(hit_nid) {
+        // Retarget hit element against the context root (Document or ShadowRoot)
+        let retargeted = s12_retarget_against(vm, dom, hit_nid, root_nid)
+        return .DomNode(retargeted)
+    }
+    hit
+}
+
+// =========================================================================
+// Sprint 12B Native Dispatcher (3000..3499)
+// =========================================================================
+
+priv fn call_s12_dom_native(
+    mut vm: Vm,
+    fid: FnId,
+    native_id: u32,
+    receiver: Value,
+    args: Vec<Value>,
+    mut dom: html.Arena,
+    has_dom: bool,
+) -> Option<Value> needs { Fetch } fails { ExecError } {
+    if native_id == NAT_S12_GET_HTML {
+        let .Some(nid) = js_value_to_dom_node(vm, receiver) else {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on getHTML"))
+        }
+        return .Some(s12_get_html(mut vm, nid, args, mut dom, has_dom)?)
+    }
+    if native_id == NAT_S12_SET_HTML_UNSAFE {
+        let .Some(nid) = js_value_to_dom_node(vm, receiver) else {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on setHTMLUnsafe"))
+        }
+        if args.is_empty() {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "setHTMLUnsafe requires 1 argument"))
+        }
+        let html_str = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+        if has_dom {
+            s12_set_html_unsafe(mut vm, nid, html_str, mut dom)
+            let is_conn = dom_is_shadow_connected(vm, dom, nid)
+            for c in dom.children_ids(nid) {
+                ce_upgrade_subtree(mut vm, mut dom, c, is_conn)?
+            }
+        }
+        return .Some(.Undefined)
+    }
+    if native_id == NAT_S12_DOC_PARSE_HTML_UNSAFE {
+        if args.is_empty() {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Document.parseHTMLUnsafe requires 1 argument"))
+        }
+        let html_str = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+        let (doc_oid, doc_nid) = alloc_sub_document(mut vm, mut dom, false, "text/html", "about:blank")
+        if has_dom {
+            let parsed = html.parse_html(html_str)
+            let top = s12_import_subtree_from_arena(mut vm, mut dom, parsed, html.ROOT_NODE, doc_oid, true)
+            for n in top {
+                dom.append_child(doc_nid, n)
+            }
+        }
+        return .Some(.Object(doc_oid))
+    }
+    if native_id == NAT_S12_SLOT_ASSIGNED_NODES || native_id == NAT_S12_SLOT_ASSIGNED_ELEMENTS {
+        if !has_dom { return .Some(.Array(vm.heap.alloc_array())) }
+        let .Some(nid) = js_value_to_dom_node(vm, receiver) else {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on HTMLSlotElement"))
+        }
+        let flatten = if !args.is_empty() && args[0] is .Object(opts_oid) {
+            (get_member(mut vm, .Object(opts_oid), "flatten", mut dom, has_dom)?).is_truthy(vm.heap)
+        } else {
+            false
+        }
+        let nodes = s12_slot_flattened_nodes(vm, dom, nid, flatten, 0)
+        let items: Vec<Value> = []
+        for n in nodes {
+            if native_id == NAT_S12_SLOT_ASSIGNED_ELEMENTS {
+                if n.index() < dom.nodes.len() && dom.nodes[n.index()].kind is .Element(_) {
+                    items.push(.DomNode(n))
+                }
+            } else {
+                items.push(.DomNode(n))
+            }
+        }
+        return .Some(.Array(vm.heap.alloc_array_with(move items)))
+    }
+    if native_id == NAT_S12_ASSIGNED_SLOT_GET {
+        if !has_dom { return .Some(.Null) }
+        let .Some(nid) = js_value_to_dom_node(vm, receiver) else { return .Some(.Null) }
+        return .Some(s12_assigned_slot_public(vm, dom, nid))
+    }
+    if native_id == NAT_S12_SR_ELEMENT_FROM_POINT {
+        if !has_dom { return .Some(.Null) }
+        let .Some(root_nid) = js_value_to_dom_node(vm, receiver) else {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on elementFromPoint"))
+        }
+        let x = if args.is_empty() { 0.0 } else { to_number_vm(mut vm, args[0], mut dom, has_dom)? }
+        let y = if args.len() < 2 { 0.0 } else { to_number_vm(mut vm, args[1], mut dom, has_dom)? }
+        return .Some(s12_element_from_point_for_root(mut vm, dom, root_nid, x, y))
+    }
+    if native_id == NAT_S12_SR_ELEMENTS_FROM_POINT {
+        if !has_dom { return .Some(.Array(vm.heap.alloc_array())) }
+        let .Some(root_nid) = js_value_to_dom_node(vm, receiver) else {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on elementsFromPoint"))
+        }
+        let x = if args.is_empty() { 0.0 } else { to_number_vm(mut vm, args[0], mut dom, has_dom)? }
+        let y = if args.len() < 2 { 0.0 } else { to_number_vm(mut vm, args[1], mut dom, has_dom)? }
+        let hit = s12_element_from_point_for_root(mut vm, dom, root_nid, x, y)
+        let items: Vec<Value> = []
+        if hit is .DomNode(mut_cur) {
+            let cur: Option<html.NodeId> = .Some(mut_cur)
+            let guard: u32 = 0
+            while cur is .Some(cn) && guard < 128 {
+                guard += 1
+                if cn.index() < dom.nodes.len() && dom.nodes[cn.index()].kind is .Element(_) {
+                    items.push(.DomNode(cn))
+                }
+                if cn.index() < dom.nodes.len() { cur = dom.nodes[cn.index()].parent } else { break }
+            }
+        }
+        return .Some(.Array(vm.heap.alloc_array_with(move items)))
+    }
+    if native_id == NAT_S12_SR_GET_ANIMATIONS {
+        if !has_dom { return .Some(.Array(vm.heap.alloc_array())) }
+        let .Some(sr_nid) = js_value_to_dom_node(vm, receiver) else {
+            return .Some(.Array(vm.heap.alloc_array()))
+        }
+        let all_items: Vec<Value> = []
+        let stack: Vec<html.NodeId> = dom.children_ids(sr_nid)
+        while !stack.is_empty() {
+            let last = stack.len() - 1
+            let cid = stack[last]
+            stack.truncate(last)
+            if cid.index() >= dom.nodes.len() { continue }
+            if dom.nodes[cid.index()].kind is .Element(_) {
+                for av in wa_collect_el_animations(mut vm, dom, cid) {
+                    all_items.push(av)
+                }
+            }
+            for sc in dom.children_ids(cid) { stack.push(sc) }
+        }
+        return .Some(.Array(vm.heap.alloc_array_with(move all_items)))
+    }
+    if native_id == NAT_S12_SR_STYLE_SHEETS_GET {
+        let sheets: Vec<Value> = []
+        if has_dom {
+            if js_value_to_dom_node(vm, receiver) is .Some(sr_nid) && dom_is_shadow_connected(vm, dom, sr_nid) {
+                let rs_proto = vm.css_rule_style_proto
+                for snid in dom_collect_style_elements_from(dom, sr_nid) {
+                    if dom.get_element_attr(snid, "data-js-adopted").is_some() { continue }
+                    if s13_is_stylesheet_link(dom, snid) && dom.get_element_attr(snid, "disabled").is_some() { continue }
+                    let sheet_obj = css_make_style_element_sheet(mut vm, dom, snid, rs_proto)
+                    sheets.push(.Object(sheet_obj))
+                }
+            }
+        }
+        return .Some(s12_attach_list_item(mut vm, vm.heap.alloc_array_with(move sheets)))
+    }
+    if native_id == NAT_S12_SR_ACTIVE_ELEMENT_GET {
+        if !has_dom { return .Some(.Null) }
+        let .Some(sr_nid) = js_value_to_dom_node(vm, receiver) else { return .Some(.Null) }
+        if !dom_is_shadow_connected(vm, dom, sr_nid) { return .Some(.Null) }
+        if vm.active_el_nid is .Some(nf) {
+            let ae = html.NodeId { raw: nf }
+            if dom_is_shadow_connected(vm, dom, ae) && s12_is_shadow_including_ancestor(vm, dom, sr_nid, ae) && ae != sr_nid {
+                return .Some(.DomNode(s12_retarget_against(vm, dom, ae, sr_nid)))
+            }
+        }
+        return .Some(.Null)
+    }
+    if native_id == NAT_S12_SR_DELEGATES_FOCUS_GET {
+        if !has_dom { return .Some(.Bool(false)) }
+        let .Some(sr_nid) = js_value_to_dom_node(vm, receiver) else { return .Some(.Bool(false)) }
+        return .Some(.Bool(s12_sr_delegates_focus(dom, sr_nid)))
+    }
+    if native_id == NAT_S12_SR_CLONABLE_GET {
+        if !has_dom { return .Some(.Bool(false)) }
+        let .Some(sr_nid) = js_value_to_dom_node(vm, receiver) else { return .Some(.Bool(false)) }
+        return .Some(.Bool(s12_sr_clonable(vm, dom, sr_nid)))
+    }
+    if native_id == NAT_S12_SR_SERIALIZABLE_GET {
+        if !has_dom { return .Some(.Bool(false)) }
+        let .Some(sr_nid) = js_value_to_dom_node(vm, receiver) else { return .Some(.Bool(false)) }
+        return .Some(.Bool(s12_sr_serializable(dom, sr_nid)))
+    }
+    if native_id == NAT_S12_SR_SLOT_ASSIGNMENT_GET {
+        if !has_dom { return .Some(.Str(vm.heap.alloc_str("named"))) }
+        let .Some(sr_nid) = js_value_to_dom_node(vm, receiver) else { return .Some(.Str(vm.heap.alloc_str("named"))) }
+        return .Some(.Str(vm.heap.alloc_str(s12_sr_slot_assignment(vm, dom, sr_nid))))
+    }
+    if native_id == NAT_S12_EL_INNER_TEXT_GET || native_id == NAT_S12_EL_OUTER_TEXT_GET {
+        if !has_dom { return .Some(.Str(vm.heap.alloc_str(""))) }
+        let .Some(nid) = js_value_to_dom_node(vm, receiver) else {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
+        }
+        if !dom_node_is_html_el(dom, nid) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
+        }
+        return .Some(.Str(vm.heap.alloc_str(s12_get_inner_text(vm, dom, nid))))
+    }
+    if native_id == NAT_S12_EL_INNER_TEXT_SET {
+        if !has_dom { return .Some(.Undefined) }
+        let .Some(nid) = js_value_to_dom_node(vm, receiver) else {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
+        }
+        if !dom_node_is_html_el(dom, nid) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
+        }
+        let val = if args.is_empty() { Value.Undefined } else { args[0] }
+        let s = if val is .Null { "" } else { to_string_vm(mut vm, val, mut dom, has_dom)? }
+        s12_set_inner_text(mut vm, mut dom, nid, s)
+        return .Some(.Undefined)
+    }
+    if native_id == NAT_S12_EL_OUTER_TEXT_SET {
+        if !has_dom { return .Some(.Undefined) }
+        let .Some(nid) = js_value_to_dom_node(vm, receiver) else {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
+        }
+        if !dom_node_is_html_el(dom, nid) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
+        }
+        let val = if args.is_empty() { Value.Undefined } else { args[0] }
+        let s = if val is .Null { "" } else { to_string_vm(mut vm, val, mut dom, has_dom)? }
+        s12_set_outer_text(mut vm, mut dom, nid, s)?
+        return .Some(.Undefined)
+    }
+    if native_id == NAT_S12_SLOT_NAME_GET {
+        if !has_dom { return .Some(.Str(vm.heap.alloc_str(""))) }
+        let .Some(nid) = js_value_to_dom_node(vm, receiver) else { return .Some(.Str(vm.heap.alloc_str(""))) }
+        return .Some(.Str(vm.heap.alloc_str(dom.get_element_attr(nid, "name") ?? "")))
+    }
+    if native_id == NAT_S12_SLOT_NAME_SET {
+        if !has_dom { return .Some(.Undefined) }
+        let .Some(nid) = js_value_to_dom_node(vm, receiver) else { return .Some(.Undefined) }
+        let s = if args.is_empty() { "" } else { to_string_vm(mut vm, args[0], mut dom, has_dom)? }
+        dom_attrs_set_simple(mut vm, mut dom, nid, "name", s)
+        s12_check_slot_changes(mut vm, dom, nid)
+        return .Some(.Undefined)
+    }
+    // Wave 2 & 3 dispatch
+    if native_id >= NAT_S12_DOM_RECT_RO_CTOR && native_id <= NAT_S12_MAX {
+        return call_s12_wave2_native(mut vm, fid, native_id, receiver, args, mut dom, has_dom)?
+    }
+    .None
+}
+
+priv fn s12_slot_assign(
+    mut vm: Vm,
+    dom: html.Arena,
+    slot_nid: html.NodeId,
+    args: Vec<Value>,
+) -> () fails { ExecError } {
+    if !s12_is_html_slot(dom, slot_nid) {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on HTMLSlotElement"))
+    }
+    let validated: Vec<html.NodeId> = []
+    for a in args {
+        let .Some(anid) = js_value_to_dom_node(vm, a) else {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "HTMLSlotElement.assign arguments must be Element or Text nodes"))
+        }
+        let nt = dom_node_type(vm, dom, anid)
+        if nt != 1 && nt != 3 {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "HTMLSlotElement.assign arguments must be Element or Text nodes"))
+        }
+        let dup = for prev in validated {
+            if prev == anid { break true }
+        } else { false }
+        if !dup { validated.push(anid) }
+    }
+    // Remove stolen nodes from any previous manual slot (even across shadow roots!) and notify slotchange
+    for vn in validated {
+        let own_key = "\0slot_manual_owner_${vn.raw}"
+        if vm.heap.get_own_prop(vm.global_obj, own_key) is .Some(.Number(prev_f)) {
+            let prev_slot = html.NodeId { raw: prev_f.to_u32() }
+            if prev_slot != slot_nid {
+                let pkey = "\0slot_manual_${prev_slot.raw}"
+                if vm.heap.get_own_prop(vm.global_obj, pkey) is .Some(.Array(old_aid)) {
+                    let kept: Vec<Value> = []
+                    let changed = false
+                    for i in 0..vm.heap.array_len(old_aid) {
+                        if vm.heap.array_get(old_aid, i) is .Number(nf) {
+                            if nf.to_u32() == vn.raw { changed = true } else { kept.push(.Number(nf)) }
+                        }
+                    }
+                    if changed {
+                        let new_aid = vm.heap.alloc_array_with(move kept)
+                        vm.heap.set_prop(vm.global_obj, pkey, .Array(new_aid))
+                        s12_check_slot_changes(mut vm, dom, prev_slot)
+                    }
+                }
+            }
+        }
+        vm.heap.set_prop(vm.global_obj, own_key, .Number(slot_nid.raw.to_f64()))
+    }
+    if dom_find_shadow_root_of(vm, dom, slot_nid) is .Some(sr) {
+        let stack: Vec<html.NodeId> = dom.children_ids(sr)
+        while !stack.is_empty() {
+            let last = stack.len() - 1
+            let cid = stack[last]
+            stack.truncate(last)
+            if cid.index() >= dom.nodes.len() { continue }
+            if cid != slot_nid && s12_is_html_slot(dom, cid) {
+                let key = "\0slot_manual_${cid.raw}"
+                if vm.heap.get_own_prop(vm.global_obj, key) is .Some(.Array(old_aid)) {
+                    let kept: Vec<Value> = []
+                    let changed = false
+                    for i in 0..vm.heap.array_len(old_aid) {
+                        if vm.heap.array_get(old_aid, i) is .Number(nf) {
+                            let old_nid = html.NodeId { raw: nf.to_u32() }
+                            let stolen = for vn in validated { if vn == old_nid { break true } } else { false }
+                            if stolen { changed = true } else { kept.push(.Number(nf)) }
+                        }
+                    }
+                    if changed {
+                        let new_aid = vm.heap.alloc_array_with(move kept)
+                        vm.heap.set_prop(vm.global_obj, key, .Array(new_aid))
+                    }
+                }
+            }
+            for sc in dom.children_ids(cid) { stack.push(sc) }
+        }
+    }
+    let prev_manual_sig = match vm.heap.get_own_prop(vm.global_obj, "\0slot_manual_sig_${slot_nid.raw}") {
+        .Some(v) => v.to_display(vm.heap)
+        .None => ""
+    }
+    let new_manual_sig = s12_slot_sig(validated)
+    let items: Vec<Value> = Vec.with_capacity(validated.len())
+    for vn in validated { items.push(.Number(vn.raw.to_f64())) }
+    let aid = vm.heap.alloc_array_with(move items)
+    vm.heap.set_prop(vm.global_obj, "\0slot_manual_${slot_nid.raw}", .Array(aid))
+    vm.heap.set_prop(vm.global_obj, "\0slot_manual_sig_${slot_nid.raw}", .Str(vm.heap.alloc_str(new_manual_sig)))
+    vm.dom_mutation_epoch += 1
+    s12_check_slot_changes(mut vm, dom, slot_nid)
+    if new_manual_sig != prev_manual_sig {
+        s12_signal_slot_change(mut vm, slot_nid)
+    }
+}
+
+// =========================================================================
+// Sprint 14B Wave 1: Dynamic <script> post-connection steps, :focus/:focus-within/
+// :modal/:popover-open, autofocus, legacy animation/transition events,
+// not-fully-active iframe tracking, ShadowRoot.referenceTarget.
+// =========================================================================
+
+priv fn s14_sr_reference_target(vm: Vm, dom: html.Arena, sr_nid: html.NodeId) -> Option<str> {
+    if vm.node_extra_props.lookup(sr_nid.raw) is .Some(ep) {
+        if vm.heap.get_own_prop(ep, "\0sr_reference_target") is .Some(v) {
+            if v is .Str(sid) { return .Some(vm.heap.get_str(sid)) }
+            if v is .Null { return .None }
+        }
+    }
+    if sr_nid.index() < dom.nodes.len() {
+        if dom.nodes[sr_nid.index()].shadow_reference_target is .Some(rt) {
+            return .Some(rt.clone())
+        }
+        if dom.get_element_attr(sr_nid, "shadowrootreferencetarget") is .Some(rt) {
+            return .Some(rt)
+        }
+    }
+    .None
+}
+

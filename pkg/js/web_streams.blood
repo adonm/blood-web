@@ -11,13 +11,6 @@ namespace js
 //   - pipeTo, pipeThrough, tee (default & byte), values / [Symbol.asyncIterator], ReadableStream.from
 // =========================================================================
 
-priv const NAT_STREAM_DETACH_AB: u32 = 2500
-priv const NAT_STREAM_IS_DETACHED: u32 = 2501
-priv const NAT_STREAM_IS_NON_TRANSFERABLE: u32 = 2502
-priv const NAT_STREAM_SET_BRAND: u32 = 2503
-priv const NAT_STREAM_IS_ABORT_SIGNAL: u32 = 2504
-priv const NAT_STREAM_COPY_BYTES: u32 = 2505
-priv const NAT_STREAM_SET_WS_BRAND: u32 = 2506
 
 priv fn init_web_streams_helpers(
     mut heap: Heap,
@@ -3304,3 +3297,555 @@ priv const STREAMS_BOOTSTRAP_JS: str = """
   return installStreams;
 })()
 """
+
+// --- ReadableStream / WritableStream / Pipe Helpers ---
+priv fn rs_get_state(vm: Vm, rs_oid: ObjId) -> str {
+    match vm.heap.get_own_prop(rs_oid, "\0rs_state") {
+        .Some(.Str(sid)) => vm.heap.get_str(sid)
+        _ => ""
+    }
+}
+
+priv fn rs_try_enqueue_chunk(mut vm: Vm, rs_oid: ObjId, chunk: Value) -> bool {
+    let st = rs_get_state(vm, rs_oid)
+    if st != "readable" {
+        return false
+    }
+    if vm.heap.get_own_prop(rs_oid, "\0rs_pending") is .Some(.Array(paid)) {
+        if vm.heap.array_len(paid) > 0 {
+            let first = vm.heap.array_get(paid, 0)
+            // Shift array left by 1
+            let plen = vm.heap.array_len(paid)
+            let next_p: Vec<Value> = []
+            for i in 1..plen { next_p.push(vm.heap.array_get(paid, i)) }
+            let new_paid = vm.heap.alloc_array_with(move next_p)
+            vm.heap.set_prop(rs_oid, "\0rs_pending", .Array(new_paid))
+            if first is .Promise(pid) {
+                let ir = make_iter_result(mut vm.heap, chunk, false)
+                fulfill_promise(mut vm, pid, ir)
+                return true
+            }
+        }
+    }
+    if vm.heap.get_own_prop(rs_oid, "\0rs_queue") is .Some(.Array(qaid)) {
+        let _ = vm.heap.array_push(qaid, chunk)
+    }
+    true
+}
+
+priv fn rs_enqueue_chunk(mut vm: Vm, rs_oid: ObjId, chunk: Value) -> () fails { ExecError } {
+    if !rs_try_enqueue_chunk(mut vm, rs_oid, chunk) {
+        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot enqueue into a non-readable ReadableStream"))
+    }
+}
+
+priv fn rs_close_stream(mut vm: Vm, rs_oid: ObjId) {
+    let st = rs_get_state(vm, rs_oid)
+    if st != "readable" { return }
+    let closed_s = vm.heap.alloc_str("closed")
+    vm.heap.set_prop(rs_oid, "\0rs_state", .Str(closed_s))
+    if vm.heap.get_own_prop(rs_oid, "\0rs_pending") is .Some(.Array(paid)) {
+        let plen = vm.heap.array_len(paid)
+        for i in 0..plen {
+            if vm.heap.array_get(paid, i) is .Promise(pid) {
+                let ir = make_iter_result(mut vm.heap, .Undefined, true)
+                fulfill_promise(mut vm, pid, ir)
+            }
+        }
+        vm.heap.array_set_len(paid, 0)
+    }
+    // Fulfill reader.closed if queue is now empty
+    let qempty = match vm.heap.get_own_prop(rs_oid, "\0rs_queue") {
+        .Some(.Array(qaid)) => vm.heap.array_len(qaid) == 0
+        _ => true
+    }
+    if qempty {
+        if vm.heap.get_own_prop(rs_oid, "\0rs_closed_p") is .Some(.Promise(cpid)) {
+            fulfill_promise(mut vm, cpid, .Undefined)
+        }
+    }
+}
+
+priv fn rs_error_stream(mut vm: Vm, rs_oid: ObjId, err: Value) {
+    let st = rs_get_state(vm, rs_oid)
+    if st != "readable" { return }
+    let err_s = vm.heap.alloc_str("errored")
+    vm.heap.set_prop(rs_oid, "\0rs_state", .Str(err_s))
+    vm.heap.set_prop(rs_oid, "\0rs_err", err)
+    if vm.heap.get_own_prop(rs_oid, "\0rs_queue") is .Some(.Array(qaid)) {
+        vm.heap.array_set_len(qaid, 0)
+    }
+    if vm.heap.get_own_prop(rs_oid, "\0rs_pending") is .Some(.Array(paid)) {
+        let plen = vm.heap.array_len(paid)
+        for i in 0..plen {
+            if vm.heap.array_get(paid, i) is .Promise(pid) {
+                reject_promise(mut vm, pid, err)
+            }
+        }
+        vm.heap.array_set_len(paid, 0)
+    }
+    if vm.heap.get_own_prop(rs_oid, "\0rs_closed_p") is .Some(.Promise(cpid)) {
+        reject_promise(mut vm, cpid, err)
+    }
+}
+
+priv fn alloc_readable_stream_internal(
+    mut vm: Vm,
+    pull_fn: Value,
+    cancel_fn: Value,
+    hwm: f64,
+) -> (ObjId, ObjId) {
+    let rs_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.global_obj, "\0rs_proto") {
+        .Some(.Object(p)) => .Some(p)
+        _ => .None
+    }
+    let ctrl_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.global_obj, "\0rs_ctrl_proto") {
+        .Some(.Object(p)) => .Some(p)
+        _ => .None
+    }
+    let rs = vm.heap.alloc_object_with_proto(rs_proto)
+    let ctrl = vm.heap.alloc_object_with_proto(ctrl_proto)
+    let qaid = vm.heap.alloc_array()
+    let paid = vm.heap.alloc_array()
+    let closed_pid = vm.heap.alloc_promise()
+    let st_s = vm.heap.alloc_str("readable")
+    vm.heap.set_prop(rs, "\0rs_state", .Str(st_s))
+    vm.heap.set_prop(rs, "\0rs_err", .Undefined)
+    vm.heap.set_prop(rs, "\0rs_locked", .Bool(false))
+    vm.heap.set_prop(rs, "\0rs_queue", .Array(qaid))
+    vm.heap.set_prop(rs, "\0rs_pending", .Array(paid))
+    vm.heap.set_prop(rs, "\0rs_closed_p", .Promise(closed_pid))
+    vm.heap.set_prop(rs, "\0rs_pull", pull_fn)
+    vm.heap.set_prop(rs, "\0rs_cancel", cancel_fn)
+    vm.heap.set_prop(rs, "\0rs_ctrl", .Object(ctrl))
+    vm.heap.set_prop(rs, "\0rs_hwm", .Number(hwm))
+    vm.heap.set_prop(ctrl, "\0rs_owner", .Object(rs))
+    (rs, ctrl)
+}
+
+priv fn ws_get_state(vm: Vm, ws_oid: ObjId) -> str {
+    match vm.heap.get_own_prop(ws_oid, "\0ws_state") {
+        .Some(.Str(sid)) => vm.heap.get_str(sid)
+        _ => ""
+    }
+}
+
+priv fn ws_error_stream(mut vm: Vm, ws_oid: ObjId, err: Value) {
+    let st = ws_get_state(vm, ws_oid)
+    if st != "writable" { return }
+    let es = vm.heap.alloc_str("errored")
+    vm.heap.set_prop(ws_oid, "\0ws_state", .Str(es))
+    vm.heap.set_prop(ws_oid, "\0ws_err", err)
+    if vm.heap.get_own_prop(ws_oid, "\0ws_bp_queue") is .Some(.Array(bpaid)) {
+        let blen = vm.heap.array_len(bpaid)
+        for bi in 0..blen {
+            if vm.heap.array_get(bpaid, bi) is .Array(eaid) {
+                if vm.heap.array_get(eaid, 1) is .Promise(wpid) {
+                    reject_promise(mut vm, wpid, err)
+                }
+            }
+        }
+        vm.heap.array_set_len(bpaid, 0)
+    }
+    if vm.heap.get_own_prop(ws_oid, "\0ws_bp_close_p") is .Some(.Promise(bcpid)) {
+        vm.heap.set_prop(ws_oid, "\0ws_bp_close_p", .Undefined)
+        reject_promise(mut vm, bcpid, err)
+    }
+    if vm.heap.get_own_prop(ws_oid, "\0ws_closed_p") is .Some(.Promise(cpid)) {
+        reject_promise(mut vm, cpid, err)
+    }
+    if vm.heap.get_own_prop(ws_oid, "\0ws_linked_rs") is .Some(.Object(rs_oid)) {
+        rs_error_stream(mut vm, rs_oid, err)
+    }
+}
+
+priv fn alloc_writable_stream_internal(
+    mut vm: Vm,
+    write_fn: Value,
+    close_fn: Value,
+    abort_fn: Value,
+    sink_this: Value,
+    hwm: f64,
+) -> (ObjId, ObjId) {
+    let ws_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.global_obj, "\0ws_proto") {
+        .Some(.Object(p)) => .Some(p)
+        _ => .None
+    }
+    let ctrl_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.global_obj, "\0ws_ctrl_proto") {
+        .Some(.Object(p)) => .Some(p)
+        _ => .None
+    }
+    let ws = vm.heap.alloc_object_with_proto(ws_proto)
+    let ctrl = vm.heap.alloc_object_with_proto(ctrl_proto)
+    let closed_pid = vm.heap.alloc_promise()
+    let st_s = vm.heap.alloc_str("writable")
+    vm.heap.set_prop(ws, "\0ws_state", .Str(st_s))
+    vm.heap.set_prop(ws, "\0ws_err", .Undefined)
+    vm.heap.set_prop(ws, "\0ws_locked", .Bool(false))
+    vm.heap.set_prop(ws, "\0ws_write", write_fn)
+    vm.heap.set_prop(ws, "\0ws_close", close_fn)
+    vm.heap.set_prop(ws, "\0ws_abort", abort_fn)
+    vm.heap.set_prop(ws, "\0ws_sink", sink_this)
+    vm.heap.set_prop(ws, "\0ws_ctrl", .Object(ctrl))
+    vm.heap.set_prop(ws, "\0ws_hwm", .Number(hwm))
+    vm.heap.set_prop(ws, "\0ws_closed_p", .Promise(closed_pid))
+    vm.heap.set_prop(ctrl, "\0ws_owner", .Object(ws))
+    (ws, ctrl)
+}
+
+priv fn rs_read_one(
+    mut vm: Vm,
+    rs_oid: ObjId,
+    mut dom: html.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    vm.heap.set_prop(rs_oid, "\0rs_disturbed", .Bool(true))
+    if vm.heap.get_own_prop(rs_oid, "\0rs_queue") is .Some(.Array(qaid)) {
+        let qlen = vm.heap.array_len(qaid)
+        if qlen > 0 {
+            let chunk = vm.heap.array_get(qaid, 0)
+            let next_q: Vec<Value> = []
+            for i in 1..qlen { next_q.push(vm.heap.array_get(qaid, i)) }
+            let is_now_empty = next_q.is_empty()
+            let new_qaid = vm.heap.alloc_array_with(move next_q)
+            vm.heap.set_prop(rs_oid, "\0rs_queue", .Array(new_qaid))
+            if is_now_empty && rs_get_state(vm, rs_oid) == "closed" {
+                if vm.heap.get_own_prop(rs_oid, "\0rs_closed_p") is .Some(.Promise(cpid)) {
+                    fulfill_promise(mut vm, cpid, .Undefined)
+                }
+            }
+            let ir = make_iter_result(mut vm.heap, chunk, false)
+            return make_fulfilled_promise(mut vm, ir)
+        }
+    }
+    let st = rs_get_state(vm, rs_oid)
+    if st == "closed" {
+        if vm.heap.get_own_prop(rs_oid, "\0rs_closed_p") is .Some(.Promise(cpid)) {
+            fulfill_promise(mut vm, cpid, .Undefined)
+        }
+        let ir = make_iter_result(mut vm.heap, .Undefined, true)
+        return make_fulfilled_promise(mut vm, ir)
+    }
+    if st == "errored" {
+        let err = vm.heap.get_own_prop(rs_oid, "\0rs_err") ?? .Undefined
+        return make_rejected_promise(mut vm, err)
+    }
+    // Backpressure-coupled WritableStream: pull next pending write when reader reads!
+    if vm.heap.get_own_prop(rs_oid, "\0rs_bp_ws") is .Some(.Object(bp_ws)) {
+        while vm.heap.get_own_prop(bp_ws, "\0ws_bp_queue") is .Some(.Array(bpaid)) {
+            let blen = vm.heap.array_len(bpaid)
+            if blen == 0 { break }
+            let entry = vm.heap.array_get(bpaid, 0)
+            let next_bp: Vec<Value> = []
+            for bi in 1..blen { next_bp.push(vm.heap.array_get(bpaid, bi)) }
+            let new_bpaid = vm.heap.alloc_array_with(move next_bp)
+            vm.heap.set_prop(bp_ws, "\0ws_bp_queue", .Array(new_bpaid))
+            if entry is .Array(eaid) {
+                let wchunk = vm.heap.array_get(eaid, 0)
+                let wp_val = vm.heap.array_get(eaid, 1)
+                let write_fn = vm.heap.get_own_prop(bp_ws, "\0ws_write") ?? .Undefined
+                let ctrl = vm.heap.get_own_prop(bp_ws, "\0ws_ctrl") ?? .Undefined
+                let sink_this = vm.heap.get_own_prop(bp_ws, "\0ws_sink") ?? .Undefined
+                if is_callable_value(vm, write_fn) {
+                    let wr = try invoke_value(mut vm, write_fn, sink_this, [wchunk, ctrl], mut dom, has_dom)
+                    match move wr {
+                        .Ok(_) => {}
+                        .Err(.JsThrow(e)) => {
+                            if wp_val is .Promise(wpid) { reject_promise(mut vm, wpid, e) }
+                            ws_error_stream(mut vm, bp_ws, e)
+                            return make_rejected_promise(mut vm, e)
+                        }
+                        .Err(.VmError(ve)) => fail ExecError.VmError(ve)
+                    }
+                }
+                // Check if write produced an output chunk in rs_queue
+                if vm.heap.get_own_prop(rs_oid, "\0rs_queue") is .Some(.Array(qaid_bp)) {
+                    let qlen_bp = vm.heap.array_len(qaid_bp)
+                    if qlen_bp > 0 {
+                        let chunk = vm.heap.array_get(qaid_bp, 0)
+                        let next_q: Vec<Value> = []
+                        for qi in 1..qlen_bp { next_q.push(vm.heap.array_get(qaid_bp, qi)) }
+                        let new_qaid = vm.heap.alloc_array_with(move next_q)
+                        vm.heap.set_prop(rs_oid, "\0rs_queue", .Array(new_qaid))
+                        let ir = make_iter_result(mut vm.heap, chunk, false)
+                        let read_p = make_fulfilled_promise(mut vm, ir)
+                        // Schedule write fulfillment after read microtask so reader.read().then runs before writer.write().then
+                        if wp_val is .Promise(_) {
+                            let holder = vm.heap.alloc_object()
+                            vm.heap.set_prop(holder, "\0wp", wp_val)
+                            let cb = vm.heap.alloc_bound_native_fn(NAT_STREAM_BP_FULFILL, "", .Some(.Object(holder)))
+                            let trig = make_fulfilled_promise(mut vm, .Undefined)
+                            let then_fn = get_member(mut vm, trig, "then", mut dom, has_dom)?
+                            let _ = invoke_value(mut vm, then_fn, trig, [.Function(cb)], mut dom, has_dom)?
+                        }
+                        // If bp_queue is now empty and a close was pending, flush & fulfill close now!
+                        let bp_now_empty = match vm.heap.get_own_prop(bp_ws, "\0ws_bp_queue") {
+                            .Some(.Array(rem_bp)) => vm.heap.array_len(rem_bp) == 0
+                            _ => true
+                        }
+                        if bp_now_empty {
+                            if vm.heap.get_own_prop(bp_ws, "\0ws_bp_close_p") is .Some(.Promise(bcpid)) {
+                                vm.heap.set_prop(bp_ws, "\0ws_bp_close_p", .Undefined)
+                                let close_fn = vm.heap.get_own_prop(bp_ws, "\0ws_close") ?? .Undefined
+                                let ctrl = vm.heap.get_own_prop(bp_ws, "\0ws_ctrl") ?? .Undefined
+                                let sink_this = vm.heap.get_own_prop(bp_ws, "\0ws_sink") ?? .Undefined
+                                if is_callable_value(vm, close_fn) {
+                                    let cr = try invoke_value(mut vm, close_fn, sink_this, [ctrl], mut dom, has_dom)
+                                    match move cr {
+                                        .Ok(_) => {
+                                            let cs = vm.heap.alloc_str("closed")
+                                            vm.heap.set_prop(bp_ws, "\0ws_state", .Str(cs))
+                                            fulfill_promise(mut vm, bcpid, .Undefined)
+                                            if vm.heap.get_own_prop(bp_ws, "\0ws_closed_p") is .Some(.Promise(cpid)) {
+                                                fulfill_promise(mut vm, cpid, .Undefined)
+                                            }
+                                        }
+                                        .Err(.JsThrow(e)) => {
+                                            reject_promise(mut vm, bcpid, e)
+                                            ws_error_stream(mut vm, bp_ws, e)
+                                        }
+                                        .Err(.VmError(ve)) => fail ExecError.VmError(ve)
+                                    }
+                                }
+                            }
+                        }
+                        return read_p
+                    }
+                }
+                if wp_val is .Promise(wpid) {
+                    fulfill_promise(mut vm, wpid, .Undefined)
+                }
+            }
+        }
+        // If bp_queue is now empty and a close was pending, run close now!
+        if vm.heap.get_own_prop(bp_ws, "\0ws_bp_close_p") is .Some(.Promise(bcpid)) {
+            vm.heap.set_prop(bp_ws, "\0ws_bp_close_p", .Undefined)
+            let close_fn = vm.heap.get_own_prop(bp_ws, "\0ws_close") ?? .Undefined
+            let ctrl = vm.heap.get_own_prop(bp_ws, "\0ws_ctrl") ?? .Undefined
+            let sink_this = vm.heap.get_own_prop(bp_ws, "\0ws_sink") ?? .Undefined
+            if is_callable_value(vm, close_fn) {
+                let cr = try invoke_value(mut vm, close_fn, sink_this, [ctrl], mut dom, has_dom)
+                match move cr {
+                    .Ok(_) => {
+                        let cs = vm.heap.alloc_str("closed")
+                        vm.heap.set_prop(bp_ws, "\0ws_state", .Str(cs))
+                        fulfill_promise(mut vm, bcpid, .Undefined)
+                        if vm.heap.get_own_prop(bp_ws, "\0ws_closed_p") is .Some(.Promise(cpid)) {
+                            fulfill_promise(mut vm, cpid, .Undefined)
+                        }
+                    }
+                    .Err(.JsThrow(e)) => {
+                        reject_promise(mut vm, bcpid, e)
+                        ws_error_stream(mut vm, bp_ws, e)
+                        return make_rejected_promise(mut vm, e)
+                    }
+                    .Err(.VmError(ve)) => fail ExecError.VmError(ve)
+                }
+            }
+            if vm.heap.get_own_prop(rs_oid, "\0rs_queue") is .Some(.Array(qaid_cl)) {
+                let qlen_cl = vm.heap.array_len(qaid_cl)
+                if qlen_cl > 0 {
+                    let chunk = vm.heap.array_get(qaid_cl, 0)
+                    let next_q: Vec<Value> = []
+                    for qi in 1..qlen_cl { next_q.push(vm.heap.array_get(qaid_cl, qi)) }
+                    let is_now_empty = next_q.is_empty()
+                    let new_qaid = vm.heap.alloc_array_with(move next_q)
+                    vm.heap.set_prop(rs_oid, "\0rs_queue", .Array(new_qaid))
+                    if is_now_empty && rs_get_state(vm, rs_oid) == "closed" {
+                        if vm.heap.get_own_prop(rs_oid, "\0rs_closed_p") is .Some(.Promise(cpid)) {
+                            fulfill_promise(mut vm, cpid, .Undefined)
+                        }
+                    }
+                    let ir = make_iter_result(mut vm.heap, chunk, false)
+                    return make_fulfilled_promise(mut vm, ir)
+                }
+            }
+            if rs_get_state(vm, rs_oid) == "closed" {
+                let ir = make_iter_result(mut vm.heap, .Undefined, true)
+                return make_fulfilled_promise(mut vm, ir)
+            }
+        }
+    }
+    // Invoke pull(controller) if present
+    let pull_fn = vm.heap.get_own_prop(rs_oid, "\0rs_pull") ?? .Undefined
+    if is_callable_value(vm, pull_fn) {
+        let ctrl = vm.heap.get_own_prop(rs_oid, "\0rs_ctrl") ?? .Undefined
+        let src_this = vm.heap.get_own_prop(rs_oid, "\0rs_src") ?? .Undefined
+        let pr = try invoke_value(mut vm, pull_fn, src_this, [ctrl], mut dom, has_dom)
+        match move pr {
+            .Ok(_) => {}
+            .Err(.JsThrow(e)) => {
+                rs_error_stream(mut vm, rs_oid, e)
+                return make_rejected_promise(mut vm, e)
+            }
+            .Err(.VmError(ve)) => fail ExecError.VmError(ve)
+        }
+        // Check if pull synchronously enqueued or closed/errored
+        if vm.heap.get_own_prop(rs_oid, "\0rs_queue") is .Some(.Array(qaid2)) {
+            let qlen2 = vm.heap.array_len(qaid2)
+            if qlen2 > 0 {
+                let chunk = vm.heap.array_get(qaid2, 0)
+                let next_q: Vec<Value> = []
+                for i in 1..qlen2 { next_q.push(vm.heap.array_get(qaid2, i)) }
+                let new_qaid = vm.heap.alloc_array_with(move next_q)
+                vm.heap.set_prop(rs_oid, "\0rs_queue", .Array(new_qaid))
+                let ir = make_iter_result(mut vm.heap, chunk, false)
+                return make_fulfilled_promise(mut vm, ir)
+            }
+        }
+        let st2 = rs_get_state(vm, rs_oid)
+        if st2 == "closed" {
+            let ir = make_iter_result(mut vm.heap, .Undefined, true)
+            return make_fulfilled_promise(mut vm, ir)
+        }
+        if st2 == "errored" {
+            let err = vm.heap.get_own_prop(rs_oid, "\0rs_err") ?? .Undefined
+            return make_rejected_promise(mut vm, err)
+        }
+    }
+    let pend_pid = vm.heap.alloc_promise()
+    if vm.heap.get_own_prop(rs_oid, "\0rs_pending") is .Some(.Array(paid)) {
+        let _ = vm.heap.array_push(paid, .Promise(pend_pid))
+    }
+    .Promise(pend_pid)
+}
+
+priv fn ws_write_one(
+    mut vm: Vm,
+    ws_oid: ObjId,
+    chunk: Value,
+    mut dom: html.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    let st = ws_get_state(vm, ws_oid)
+    if st == "errored" {
+        let err = vm.heap.get_own_prop(ws_oid, "\0ws_err") ?? .Undefined
+        return make_rejected_promise(mut vm, err)
+    }
+    if st != "writable" {
+        let err = make_js_error(mut vm.heap, "TypeError", "Cannot write to a closed WritableStream")
+        return make_rejected_promise(mut vm, err)
+    }
+    // Backpressure: if coupled to a readable stream with 0 HWM and no pending reader, pause write until read()!
+    if (vm.heap.get_own_prop(ws_oid, "\0ws_backpressure") ?? .Bool(false)).is_truthy(vm.heap) {
+        let has_pending_read = match vm.heap.get_own_prop(ws_oid, "\0ws_linked_rs") {
+            .Some(.Object(lrs)) => match vm.heap.get_own_prop(lrs, "\0rs_pending") {
+                .Some(.Array(paid)) => vm.heap.array_len(paid) > 0
+                _ => false
+            }
+            _ => false
+        }
+        let has_bp_queued = match vm.heap.get_own_prop(ws_oid, "\0ws_bp_queue") {
+            .Some(.Array(bpaid)) => vm.heap.array_len(bpaid) > 0
+            _ => false
+        }
+        if !has_pending_read || has_bp_queued {
+            let wp_pid = vm.heap.alloc_promise()
+            let entry = vm.heap.alloc_array_with([chunk, .Promise(wp_pid)])
+            if vm.heap.get_own_prop(ws_oid, "\0ws_bp_queue") is .Some(.Array(bpaid)) {
+                let _ = vm.heap.array_push(bpaid, .Array(entry))
+            } else {
+                let bpaid = vm.heap.alloc_array_with([.Array(entry)])
+                vm.heap.set_prop(ws_oid, "\0ws_bp_queue", .Array(bpaid))
+            }
+            return .Promise(wp_pid)
+        }
+    }
+    let write_fn = vm.heap.get_own_prop(ws_oid, "\0ws_write") ?? .Undefined
+    if !is_callable_value(vm, write_fn) {
+        return make_fulfilled_promise(mut vm, .Undefined)
+    }
+    let ctrl = vm.heap.get_own_prop(ws_oid, "\0ws_ctrl") ?? .Undefined
+    let sink_this = vm.heap.get_own_prop(ws_oid, "\0ws_sink") ?? .Undefined
+    let res = try invoke_value(mut vm, write_fn, sink_this, [chunk, ctrl], mut dom, has_dom)
+    match move res {
+        .Ok(v) => {
+            if v is .Promise(_) {
+                // Propagate rejection to stream error state via Promise.then
+                let out_pid = vm.heap.alloc_promise()
+                let st_obj = vm.heap.alloc_object()
+                vm.heap.set_prop(st_obj, "\0ws", .Object(ws_oid))
+                vm.heap.set_prop(st_obj, "\0out_p", .Promise(out_pid))
+                let ok_fn = vm.heap.alloc_bound_native_fn(NAT_STREAM_PIPE_DONE, "", .Some(.Object(st_obj)))
+                let err_fn = vm.heap.alloc_bound_native_fn(NAT_STREAM_PIPE_ERR, "", .Some(.Object(st_obj)))
+                let then_fn = get_member(mut vm, v, "then", mut dom, has_dom)?
+                let _ = invoke_value(mut vm, then_fn, v, [.Function(ok_fn), .Function(err_fn)], mut dom, has_dom)?
+                .Promise(out_pid)
+            } else {
+                make_fulfilled_promise(mut vm, .Undefined)
+            }
+        }
+        .Err(.JsThrow(e)) => {
+            ws_error_stream(mut vm, ws_oid, e)
+            make_rejected_promise(mut vm, e)
+        }
+        .Err(.VmError(ve)) => fail ExecError.VmError(ve)
+    }
+}
+
+priv fn ws_close_one(
+    mut vm: Vm,
+    ws_oid: ObjId,
+    mut dom: html.Arena,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
+    let st = ws_get_state(vm, ws_oid)
+    if st == "errored" {
+        let err = vm.heap.get_own_prop(ws_oid, "\0ws_err") ?? .Undefined
+        return make_rejected_promise(mut vm, err)
+    }
+    if st == "closed" {
+        return make_fulfilled_promise(mut vm, .Undefined)
+    }
+    if (vm.heap.get_own_prop(ws_oid, "\0ws_backpressure") ?? .Bool(false)).is_truthy(vm.heap) {
+        let has_bp_queued = match vm.heap.get_own_prop(ws_oid, "\0ws_bp_queue") {
+            .Some(.Array(bpaid)) => vm.heap.array_len(bpaid) > 0
+            _ => false
+        }
+        if has_bp_queued {
+            let cp_pid = vm.heap.alloc_promise()
+            vm.heap.set_prop(ws_oid, "\0ws_bp_close_p", .Promise(cp_pid))
+            return .Promise(cp_pid)
+        }
+    }
+    let close_fn = vm.heap.get_own_prop(ws_oid, "\0ws_close") ?? .Undefined
+    if is_callable_value(vm, close_fn) {
+        let ctrl = vm.heap.get_own_prop(ws_oid, "\0ws_ctrl") ?? .Undefined
+        let sink_this = vm.heap.get_own_prop(ws_oid, "\0ws_sink") ?? .Undefined
+        let res = try invoke_value(mut vm, close_fn, sink_this, [ctrl], mut dom, has_dom)
+        match move res {
+            .Ok(_) => {}
+            .Err(.JsThrow(e)) => {
+                ws_error_stream(mut vm, ws_oid, e)
+                return make_rejected_promise(mut vm, e)
+            }
+            .Err(.VmError(ve)) => fail ExecError.VmError(ve)
+        }
+    }
+    if ws_get_state(vm, ws_oid) == "writable" {
+        let cs = vm.heap.alloc_str("closed")
+        vm.heap.set_prop(ws_oid, "\0ws_state", .Str(cs))
+        if vm.heap.get_own_prop(ws_oid, "\0ws_closed_p") is .Some(.Promise(cpid)) {
+            fulfill_promise(mut vm, cpid, .Undefined)
+        }
+    }
+    make_fulfilled_promise(mut vm, .Undefined)
+}
+
+priv fn stream_pipe_pump(
+    mut vm: Vm,
+    state_oid: ObjId,
+    mut dom: html.Arena,
+    has_dom: bool,
+) -> () needs { Fetch } fails { ExecError } {
+    let .Some(.Object(rs_oid)) = vm.heap.get_own_prop(state_oid, "\0rs") else { return }
+    let .Some(.Object(ws_oid)) = vm.heap.get_own_prop(state_oid, "\0ws") else { return }
+    let .Some(.Promise(out_pid)) = vm.heap.get_own_prop(state_oid, "\0out_p") else { return }
+    let read_p = rs_read_one(mut vm, rs_oid, mut dom, has_dom)?
+    let step_fn = vm.heap.alloc_bound_native_fn(NAT_STREAM_PIPE_STEP, "", .Some(.Object(state_oid)))
+    let err_fn = vm.heap.alloc_bound_native_fn(NAT_STREAM_PIPE_ERR, "", .Some(.Object(state_oid)))
+    let _ = (ws_oid, out_pid)
+    let then_fn = get_member(mut vm, read_p, "then", mut dom, has_dom)?
+    let _ = invoke_value(mut vm, then_fn, read_p, [.Function(step_fn), .Function(err_fn)], mut dom, has_dom)?
+}
+
