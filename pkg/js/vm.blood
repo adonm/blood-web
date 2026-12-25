@@ -3001,13 +3001,15 @@ pub fn Vm.run_document_scripts(mut vm: Vm, mut dom: html.Arena) -> Report {
         if is_mod {
             let spec = "<inline-module-$mod_idx>"
             mod_idx += 1
-            let res = try {
-                let ns = vm.eval_module(spec, body, mut dom)?
-                Value.Object(ns)
-            } catch {
-                e => {
-                    errors.push(e.message())
-                    Value.Undefined
+            let res = provide { Fetch.Offline } {
+                try {
+                    let ns = vm.eval_module(spec, body, mut dom)?
+                    Value.Object(ns)
+                } catch {
+                    e => {
+                        errors.push(e.message())
+                        Value.Undefined
+                    }
                 }
             }
             last = res
@@ -3045,18 +3047,16 @@ pub fn Vm.eval_module(
     specifier: str,
     source: str,
     mut dom: html.Arena,
-) -> ObjId fails { Error } {
+) -> ObjId needs { Fetch } fails { Error } {
     vm.register_module(specifier, source)
-    provide { Fetch.Offline } {
-        let res = try load_or_eval_module(mut vm, specifier, mut dom, true)
-        let ns = match move res {
-            .Ok(oid) => oid
-            .Err(.VmError(e)) => fail e
-            .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
-        }
-        drain_event_loop(mut vm, mut dom, true)?
-        ns
+    let res = try load_or_eval_module(mut vm, specifier, mut dom, true)
+    let ns = match move res {
+        .Ok(oid) => oid
+        .Err(.VmError(e)) => fail e
+        .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
     }
+    drain_event_loop(mut vm, mut dom, true)?
+    ns
 }
 
 /// Create an isolated JS Realm global object with distinct intrinsic constructors & prototypes.
@@ -3304,6 +3304,7 @@ pub fn Vm.has_pending_post_load_frame(vm: Vm) -> bool {
             if !rec.has_reported { return true }
         }
     }
+    if s14_has_pending_anim_or_transition(vm) { return true }
     false
 }
 
@@ -12740,6 +12741,16 @@ priv fn get_member(
                     }
                 }
             }
+            if has_dom && vm.heap.get_own_prop(id, "\0ssl_root_nid") is .Some(.Number(srn)) {
+                let root_nid = html.NodeId { raw: srn.to_u32() }
+                if prop == "length" {
+                    return .Number(s14_collect_live_stylesheets(mut vm, dom, root_nid).len().to_f64())
+                }
+                if to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(idx) {
+                    let sheets = s14_collect_live_stylesheets(mut vm, dom, root_nid)
+                    return if idx < sheets.len() { sheets[idx] } else { .Undefined }
+                }
+            }
             if !vm.heap.has_prop(id, prop) {
                 if has_dom && vm.heap.get_own_prop(id, "\0owner_iframe_raw").is_some() {
                     if vm.heap.get_own_prop(id, "document") is .Some(.Object(if_doc_oid)) {
@@ -12766,7 +12777,13 @@ priv fn get_member(
                     psteps += 1
                 }
             }
-            lookup_object_prop_with_accessors(mut vm, id, obj, prop, mut dom, has_dom)?
+            let res_v = lookup_object_prop_with_accessors(mut vm, id, obj, prop, mut dom, has_dom)?
+            if res_v is .Undefined && vm.heap.get_own_prop(id, "\0own_decls") == .Some(.Bool(true)) {
+                if s14_own_decls_get_css_prop(vm, id, prop) is .Some(css_v) {
+                    return .Str(vm.heap.alloc_str(css_v))
+                }
+            }
+            res_v
         }
         .Proxy(pid) => {
             proxy_get_prop(mut vm, pid, prop, obj, mut dom, has_dom)?
@@ -13454,11 +13471,11 @@ priv fn get_member(
             if !has_dom { return .Undefined }
             if prop == "length" {
                 let raw = dom.get_element_attr(nid, "style") ?? ""
-                return .Number(parse_inline_style(raw).len().to_f64())
+                return .Number(s14_dom_style_indexed_names(raw).len().to_f64())
             }
             if to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(idx) {
-                let decls = parse_inline_style(dom.get_element_attr(nid, "style") ?? "")
-                return if idx < decls.len() { .Str(vm.heap.alloc_str(decls[idx].name.clone())) } else { .Undefined }
+                let names = s14_dom_style_indexed_names(dom.get_element_attr(nid, "style") ?? "")
+                return if idx < names.len() { .Str(vm.heap.alloc_str(names[idx].clone())) } else { .Undefined }
             }
             let proto_v = lookup_object_prop_with_accessors(mut vm, vm.css_style_proto, obj, prop, mut dom, has_dom)?
             if !(proto_v is .Undefined) { return proto_v }
@@ -14028,6 +14045,7 @@ priv fn set_member(
                     vm.dom_mutation_epoch += 1
                     let added = dom.children_ids(nid)
                     if !added.is_empty() || !removed.is_empty() {
+                        s14_invalidate_style_sheet_mutation(mut vm, nid)
                         notify_mutation_full(mut vm, dom, "childList", nid, added, removed, .None, .None, .None, .None, .None)
                     }
                     if was_conn {
@@ -14063,6 +14081,7 @@ priv fn set_member(
                 }
                 vm.dom_mutation_epoch += 1
                 if !added.is_empty() || !removed.is_empty() {
+                    s14_invalidate_style_sheet_mutation(mut vm, nid)
                     notify_mutation_full(mut vm, dom, "childList", nid, added, removed, .None, .None, .None, .None, .None)
                 }
                 if was_conn {
@@ -14143,6 +14162,10 @@ priv fn set_member(
                     s12_ce_notify_attr_changed(mut vm, mut dom, nid, battr, old_a, .Some(""), .None)?
                 } else {
                     dom_attrs_remove_by_name(mut vm, mut dom, nid, battr, true)
+                    if battr == "disabled" {
+                        let ep = ce_ensure_extra_props(mut vm, nid)
+                        vm.heap.set_prop(ep, "\0explicitly_enabled", .Bool(true))
+                    }
                     if old_a.is_some() {
                         s12_ce_notify_attr_changed(mut vm, mut dom, nid, battr, old_a, .None, .None)?
                     }
@@ -14324,7 +14347,8 @@ priv fn set_member(
         .DomStyle(nid) => {
             if !has_dom { return true }
             let old = dom.get_element_attr(nid, "style")
-            dom_style_set(mut dom, nid, prop, val.to_display(vm.heap))
+            let s_val = if val is .Null { "" } else { to_string_vm(mut vm, val, mut dom, has_dom)? }
+            dom_style_set(mut dom, nid, prop, s_val)
             vm.dom_mutation_epoch += 1
             let fresh_opt = dom.get_element_attr(nid, "style")
             if vm.node_attrs.contains(nid.raw) {
