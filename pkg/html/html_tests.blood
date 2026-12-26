@@ -2622,3 +2622,448 @@ pub fn bench_html_script_style(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+priv fn arenas_bit_exact(a: Arena, b: Arena) -> bool {
+    a.doctype_name == b.doctype_name
+        && a.quirks_mode == b.quirks_mode
+        && a.nodes == b.nodes
+}
+
+priv fn stream_parse_by_bytes(src: str, chunk_size: u64) -> Arena {
+    let raw: [u8] = src
+    let sp = StreamingParser.new()
+    let i: u64 = 0
+    while i < raw.len {
+        let end = std.num.min(i + chunk_size, raw.len)
+        sp.push_bytes(raw[i..end])
+        i = end
+    }
+    sp.finish()
+}
+
+priv fn stream_parse_by_chunks(src: str, target_bytes: u64) -> Arena {
+    let sp = StreamingParser.new()
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let raw_end = std.num.min(i + target_bytes, n)
+        let end = src.floor_char_boundary(raw_end)
+        if end <= i {
+            let next_c = i + 1
+            while next_c < n && !src.is_char_boundary(next_c) {
+                next_c += 1
+            }
+            end = next_c
+        }
+        let slice_v: view str = src[i..end]
+        sp.push_chunk(slice_v.to_owned())
+        i = end
+    }
+    sp.finish()
+}
+
+priv fn repeat_ascii(ch: u8, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count)
+    for _ in 0..count {
+        out.push_byte(ch)
+    }
+    out.to_str() ?? ""
+}
+
+test "streaming parser matches parse bit-exact across 1, 3, 17, and 64 byte chunks" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("<!-- lead --!>\r\n<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\r\n")
+    buf.push_str("<html lang=\"en\">\r\n<head><title>Stream &amp; &NotEqualTilde; &#x2192; &#41; &notit; &notin;</title>")
+    buf.push_str("<style>/* </stylex> */ body > p { content: \"a &amp; b\"; }</style></head>\r\n")
+    buf.push_str("<body>\r\n")
+    buf.push_str("<pre>\r\nkept-second-line\rthird\r\nfourth</pre>")
+    buf.push_str("<textarea>\r\n&lt;b&gt;rcdata&mdash;ok&#x2192;</textarea>")
+    buf.push_str("<div id=\"host\" data-u=val&amp;1 title=\"quoted &quot;x>y&quot; &copy;\" single='a&mdash;b'>")
+    buf.push_str("<template shadowrootmode=\"open\" shadowrootdelegatesfocus shadowrootclonable shadowrootserializable>")
+    buf.push_str("<p>Shadow 日本語 🦀 → café</p>")
+    buf.push_str("<div id=\"inner\"><template shadowrootmode=\"closed\"><span>deep</span></template></div>")
+    buf.push_str("</template>")
+    buf.push_str("<template id=\"inert\"><p>regular template</p></template>")
+    buf.push_str("<p class=\"light\">Light text with <b>nested <i>adoption</b> agency</i> &amp; trailing &copy</p>")
+    buf.push_str("</div>")
+    buf.push_str("<table>foster<!-- keep --><tr><td>cell1<td>cell2</table>")
+    buf.push_str("<svg viewBox=\"0 0 10 10\"><![CDATA[raw <cdata> &amp; ok]]><rect width=\"5\"/></svg>")
+    buf.push_str("<script>let s = \"<!-- <script>nested</script> -->\"; if (a < b && c > d) { /* </scriptx> */ }</script >")
+    buf.push_str("<!--> <!---> <!----> <?pi bogus> </#bogus> </> trailing &not &copy; &#x1F980;")
+    buf.push_str("</body></html>")
+    let doc = buf.to_str() ?? ""
+
+    let expected = parse(doc)
+    assert verify_dom_invariants(expected)
+
+    let sizes: Vec<u64> = [1, 3, 17, 64]
+    for sz in sizes {
+        let by_bytes = stream_parse_by_bytes(doc, sz)
+        assert verify_dom_invariants(by_bytes)
+        assert arenas_bit_exact(by_bytes, expected)
+
+        let by_chunks = stream_parse_by_chunks(doc, sz)
+        assert verify_dom_invariants(by_chunks)
+        assert arenas_bit_exact(by_chunks, expected)
+    }
+
+    // Embedded NUL bytes + EOF-truncated constructs under 1-byte and 3-byte splits
+    let edge_cases: Vec<str> = [
+        "",
+        "<",
+        "</",
+        "<!",
+        "<!-",
+        "<!--",
+        "<!-- unclosed",
+        "<div a=\"unclosed",
+        "<div a=\"x>y\">ok</div>",
+        "<p>a\0b\0c</p>",
+        "<script>unclosed <!-- <script>x</scr",
+        "<style>body { color: red; }</sty",
+        "<title>hi &amp",
+        "<pre>\r\nfirst\r\rsecond\r</pre>",
+        "<div data-long=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&amp;end\">🦀→日本語</div>",
+    ]
+    for src in edge_cases {
+        let exp = parse(src)
+        assert arenas_bit_exact(stream_parse_by_bytes(src, 1), exp)
+        assert arenas_bit_exact(stream_parse_by_bytes(src, 3), exp)
+        assert arenas_bit_exact(stream_parse_by_chunks(src, 1), exp)
+        assert arenas_bit_exact(stream_parse_by_chunks(src, 17), exp)
+    }
+
+    // Fragment streaming parser parity
+    let frag_src = "<tr><td>&amp; 🦀</td><!-- c --><td>ok</td></tr>"
+    let exp_frag = parse_html_fragment_with_context(frag_src, "tbody", HTML_NS)
+    let sp_frag = StreamingParser.new_fragment("tbody", HTML_NS)
+    let fb: [u8] = frag_src
+    for i in 0..fb.len {
+        sp_frag.push_bytes(fb[i..(i + 1)])
+    }
+    let got_frag = sp_frag.finish()
+    assert arenas_bit_exact(got_frag, exp_frag)
+}
+
+test "verify streaming parser bit-exact parity across random chunk splits and fuzzed html" {
+    verify.property(name: "streaming_chunk_parity", seed: 4204, trials: 120) { mut t =>
+        let input = match t.pick(3) {
+            0 => gen_malformed_html(mut t)
+            1 => gen_deep_nested_html(mut t)
+            _ => gen_punct_fuzz_html(mut t)
+        }
+        t.show("input", input)
+        let expected = parse(input)
+        let raw: [u8] = input
+        let sp = StreamingParser.new()
+        let pos: u64 = 0
+        while pos < raw.len {
+            let step = match t.pick(5) {
+                0 => 1
+                1 => 2
+                2 => 3
+                3 => 7
+                _ => 17
+            }
+            let end = std.num.min(pos + step, raw.len)
+            sp.push_bytes(raw[pos..end])
+            pos = end
+        }
+        let actual = sp.finish()
+        arenas_bit_exact(actual, expected)
+    }
+}
+
+test "simd tokenizer handles 31 32 33 63 64 byte boundaries, NUL, CRLF, UTF-8, rawtext, and attr entities" {
+    let lens: Vec<u64> = [0, 1, 7, 8, 9, 31, 32, 33, 63, 64, 65]
+    for len in lens {
+        let pad = repeat_ascii('a', len)
+        let ws_pad = repeat_ascii(' ', len)
+        let tag_pad = "x-${repeat_ascii('z', len)}"
+        let attr_pad = "data_${repeat_ascii('k', len)}"
+
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("<${tag_pad} ${ws_pad}${attr_pad}=\"${pad}&amp;→🦀\"")
+        buf.push_str(" single='${pad}&mdash;\0end'")
+        buf.push_str(" unquoted=${pad}&lt;u>")
+        buf.push_str("${pad}&amp;\0\r\n日本語→🦀</${tag_pad}>")
+        buf.push_str("<!--${pad}--${pad}-->")
+        buf.push_str("<style>${pad}/* </stylex> */</style>")
+        buf.push_str("<script>${pad}/* <!-- <script></script> --> */${pad}</script>")
+        let doc = buf.to_str() ?? ""
+
+        let dom = parse(doc)
+        assert verify_dom_invariants(dom)
+
+        let .Some(el) = dom.find_first_tag(tag_pad) else {
+            assert false
+            return
+        }
+        assert dom.get_element_attr(el, attr_pad) == .Some("${pad}&→🦀")
+        assert dom.get_element_attr(el, "single") == .Some("${pad}—\u{FFFD}end")
+        assert dom.get_element_attr(el, "unquoted") == .Some("${pad}<u")
+        // InBody strips NUL and normalizes CRLF to LF
+        assert dom.text_content(el) == "${pad}&\n日本語→🦀"
+
+        let .Some(st) = dom.find_first_tag("style") else {
+            assert false
+            return
+        }
+        assert dom.text_content(st) == "${pad}/* </stylex> */"
+
+        let .Some(sc) = dom.find_first_tag("script") else {
+            assert false
+            return
+        }
+        assert dom.text_content(sc) == "${pad}/* <!-- <script></script> --> */${pad}"
+
+        // Verify streaming parity on every SIMD boundary length too
+        assert arenas_bit_exact(stream_parse_by_bytes(doc, 17), dom)
+    }
+
+    // Multibyte UTF-8 straddling exact 32-byte and 64-byte boundaries
+    let p30 = repeat_ascii('x', 30)
+    let p29 = repeat_ascii('y', 29)
+    let straddle = "<p>${p30}🦀${p29}→</p>"
+    let sdom = parse(straddle)
+    let .Some(p_id) = sdom.find_first_tag("p") else {
+        assert false
+        return
+    }
+    assert sdom.text_content(p_id) == "${p30}🦀${p29}→"
+    assert arenas_bit_exact(stream_parse_by_bytes(straddle, 1), sdom)
+}
+
+test "declarative shadow DOM exposes ShadowRootMode, ShadowRootMeta, nesting, and serialization" {
+    let html_src = """
+        <div id="open-host">
+          <template shadowrootmode="open" shadowrootdelegatesfocus shadowrootclonable shadowrootserializable>
+            <p id="s1">Open shadow</p>
+            <my-widget id="nested-host">
+              <template shadowrootmode="closed" shadowrootserializable shadowrootslotassignment="manual">
+                <span id="s2">Nested closed shadow</span>
+                <template id="inner-inert"><em id="inert-em">stay inert</em></template>
+              </template>
+              <b class="nested-light">widget light</b>
+            </my-widget>
+          </template>
+          <span class="outer-light">host light</span>
+        </div>
+        <div id="closed-no-ser">
+          <template shadowrootmode="closed" shadowrootdelegatesfocus>
+            <i>private non-serializable</i>
+          </template>
+        </div>
+        <div id="invalid-host">
+          <template shadowrootmode="unknown"><p>fallback inert</p></template>
+        </div>
+        """
+    let dom = parse(html_src)
+    assert verify_dom_invariants(dom)
+
+    // 1. Open host metadata (all flags true)
+    let .Some(open_host) = dom.get_element_by_id("open-host") else {
+        assert false
+        return
+    }
+    let .Some(open_sr) = dom.shadow_root(open_host) else {
+        assert false
+        return
+    }
+    assert dom.shadow_root_any(open_host) == .Some(open_sr)
+    let .Some(open_meta) = dom.shadow_root_meta(open_host) else {
+        assert false
+        return
+    }
+    assert open_meta.root == open_sr
+    assert open_meta.host == open_host
+    assert open_meta.mode == .Open
+    assert open_meta.delegates_focus
+    assert open_meta.clonable
+    assert open_meta.serializable
+    assert open_meta.declarative
+    assert !open_meta.slot_assignment_manual
+    assert dom.shadow_root_meta(open_sr) == .Some(open_meta)
+
+    // 2. Nested closed declarative shadow root + regular inert <template> inside it
+    let .Some(nested_host) = dom.get_element_by_id_in(open_sr, "nested-host") else {
+        assert false
+        return
+    }
+    assert dom.shadow_root(nested_host).is_none()
+    let .Some(nested_sr) = dom.shadow_root_any(nested_host) else {
+        assert false
+        return
+    }
+    let .Some(nested_meta) = dom.shadow_root_meta(nested_host) else {
+        assert false
+        return
+    }
+    assert nested_meta.root == nested_sr
+    assert nested_meta.mode == .Closed
+    assert !nested_meta.delegates_focus
+    assert !nested_meta.clonable
+    assert nested_meta.serializable
+    assert nested_meta.declarative
+    assert nested_meta.slot_assignment_manual
+
+    let .Some(inert_tpl) = dom.get_element_by_id_in(nested_sr, "inner-inert") else {
+        assert false
+        return
+    }
+    assert dom.shadow_root_meta(inert_tpl).is_none()
+    let .Some(inert_frag) = dom.template_content_id(inert_tpl) else {
+        assert false
+        return
+    }
+    assert dom.get_element_by_id_in(inert_frag, "inert-em").is_some()
+
+    // 3. Closed non-serializable shadow root
+    let .Some(cns_host) = dom.get_element_by_id("closed-no-ser") else {
+        assert false
+        return
+    }
+    assert dom.shadow_root(cns_host).is_none()
+    let .Some(cns_meta) = dom.shadow_root_meta(cns_host) else {
+        assert false
+        return
+    }
+    assert cns_meta.mode == .Closed
+    assert cns_meta.delegates_focus
+    assert !cns_meta.clonable
+    assert !cns_meta.serializable
+    assert cns_meta.declarative
+
+    // 4. Invalid shadowrootmode falls back to normal <template>
+    let .Some(inv_host) = dom.get_element_by_id("invalid-host") else {
+        assert false
+        return
+    }
+    assert dom.shadow_root_any(inv_host).is_none()
+    assert dom.shadow_root_meta(inv_host).is_none()
+    let inv_kids = dom.children_ids(inv_host)
+    let found_tpl = false
+    for kid in inv_kids {
+        if dom.tag_of(kid) == .Some("template") {
+            assert dom.template_content_id(kid).is_some()
+            found_tpl = true
+        }
+    }
+    assert found_tpl
+
+    // 5. All shadow roots enumerated on Doc
+    let all_srs = dom.shadow_roots()
+    assert all_srs.len() == 3
+
+    // 6. Shadow-aware HTML serialization (`serializable_only` true vs false)
+    let ser_only = dom.serialize_html_with_shadows(ROOT_NODE, true)
+    assert ser_only.contains("<template shadowrootmode=\"open\" shadowrootdelegatesfocus=\"\" shadowrootclonable=\"\" shadowrootserializable=\"\">")
+    assert ser_only.contains("<template shadowrootmode=\"closed\" shadowrootserializable=\"\" shadowrootslotassignment=\"manual\">")
+    assert !ser_only.contains("private non-serializable")
+
+    let ser_all = dom.serialize_html_with_shadows(ROOT_NODE, false)
+    assert ser_all.contains("private non-serializable")
+
+    // 7. Imperative attach_shadow_with_meta
+    let imp_dom = parse("<div id=\"h\"></div>")
+    let .Some(h) = imp_dom.get_element_by_id("h") else {
+        assert false
+        return
+    }
+    let .Some(imp_sr) = imp_dom.attach_shadow_with_meta(
+        h,
+        ShadowRootInit { mode: .Closed, delegates_focus: true, clonable: true, serializable: false },
+    ) else {
+        assert false
+        return
+    }
+    let .Some(imp_meta) = imp_dom.shadow_root_meta(imp_sr) else {
+        assert false
+        return
+    }
+    assert imp_meta.mode == .Closed
+    assert imp_meta.delegates_focus
+    assert imp_meta.clonable
+    assert !imp_meta.serializable
+    assert !imp_meta.declarative
+
+    // 8. Streaming parser produces bit-exact Declarative Shadow DOM
+    assert arenas_bit_exact(stream_parse_by_bytes(html_src, 3), dom)
+}
+
+priv fn make_100kb_html_doc() -> str {
+    let block = """
+    <article class="post card-elevated" id="post-1" data-section="news">
+      <header><h2><a href="/article/1?ref=feed&amp;lang=en">SIMD HTML5 Parsing &amp; Streaming &mdash; Benchmark</a></h2></header>
+      <p>The HTML5 parsing specification defines a deterministic state machine for turning streamed bytes into a DOM tree. Long spans of plain text, inline formatting like <b>bold <i>italic</b> text</i>, and character references such as &copy; 2026 &nbsp; 10 &lt; 20 &gt; 5 are processed at memory speed.</p>
+      <ul><li>First list item with <span class="badge badge-new">new</span><li>Second list item with plain text<li>Third list item</ul>
+      <table border="1"><thead><tr><th>Metric<th>Baseline<th>SIMD<tbody><tr><td>Throughput<td>100 MB/s<td>400 MB/s</table>
+      <style>.post-card { display: grid; gap: 12px; padding: 16px; color: #222; }</style>
+      <script>if (a < b && c > d) { const msg = "<!-- safe -->"; total += a + b; }</script>
+    </article>
+    """
+    build_bench_doc(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>100KB HTML5 Bench</title></head><body><main>",
+        block,
+        "</main></body></html>",
+        115,
+    )
+}
+
+pub fn bench_html_parse_100kb(mut b: std.perf.Bencher) -> u64 {
+    let doc = make_100kb_html_doc()
+    b.set_bytes_per_iter(doc.len())
+    let acc: u64 = 0
+    while b.step() {
+        let dom = parse(doc)
+        acc = acc.wrapping_add(dom.len())
+    }
+    acc
+}
+
+pub fn bench_html_parse_attrs_heavy(mut b: std.perf.Bencher) -> u64 {
+    let block = """
+    <div class="card card-elevated shadow-sm rounded-lg p-4 mb-3" id="card-item" data-component="feed-card" data-track-id="evt_0123456789abcdef0123456789abcdef" role="region" aria-label="Primary Feed Card" tabindex="0">
+      <button type="button" class="btn btn-primary btn-lg active" data-action="submit" data-payload="alpha-beta-gamma-delta-epsilon-zeta-eta" aria-pressed="false" title="Click to submit &amp; continue">Submit</button>
+      <input type="text" name="query" value="default search string for attribute benchmark" placeholder="Search items..." autocomplete="off" spellcheck="false" maxlength="256" data-validator="nonempty">
+      <a href="https://example.com/path/to/resource?page=1&amp;sort=desc&amp;filter=active" target="_blank" rel="noopener noreferrer" class="nav-link external" data-analytics="outbound">Open Resource</a>
+    </div>
+    """
+    let doc = build_bench_doc(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"></head><body>",
+        block,
+        "</body></html>",
+        120,
+    )
+    b.set_bytes_per_iter(doc.len())
+    let acc: u64 = 0
+    while b.step() {
+        let dom = parse(doc)
+        acc = acc.wrapping_add(dom.len())
+    }
+    acc
+}
+
+pub fn bench_html_stream_chunks_100kb(mut b: std.perf.Bencher) -> u64 {
+    let doc = make_100kb_html_doc()
+    let chunks: Vec<str> = []
+    let n = doc.len()
+    let i: u64 = 0
+    while i < n {
+        let end = doc.floor_char_boundary(std.num.min(i + 4096, n))
+        let sv: view str = doc[i..end]
+        chunks.push(sv.to_owned())
+        i = end
+    }
+    b.set_bytes_per_iter(doc.len())
+    let acc: u64 = 0
+    while b.step() {
+        let sp = StreamingParser.new()
+        for c in chunks {
+            sp.push_chunk(c)
+        }
+        let dom = sp.finish()
+        acc = acc.wrapping_add(dom.len())
+    }
+    acc
+}
