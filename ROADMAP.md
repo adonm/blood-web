@@ -1,6 +1,6 @@
 # blood-web Roadmap
 
-`blood-web` is a pure-Blood (**zero `unsafe`**, `9/13` core packages strictly `caps: []`, single audited `dl_loader` FFI boundary in `pkg/js-blood-aot`, **`339k` LoC verified `13/13 PASS` by `blood-web-dev audit-safety`**) web-platform engine workspace.
+`blood-web` is a pure-Blood (**zero `unsafe`**, `9/13` core packages strictly `caps: []`, single audited `dl_loader` FFI boundary in `pkg/js-blood-aot`, **`341k` LoC verified `13/13 PASS` by `blood-web-dev audit-safety`**) web-platform engine workspace.
 
 Our twin north stars:
 1. **Standards Conformance:** 96.5%+ WPT Round 2 (currently **94.7%**, `2,159/2,280`), 99%+ WPT Expanded (currently **98.3%**, `1,126/1,145`, `100.0%` subtests), 99.9%+ TC39 Test262, 100% `html5lib` & WHATWG URL.
@@ -82,16 +82,16 @@ Primary architecture: **Tier 0** (world-class pure-Blood NaN-boxed Register VM +
 - [x] **20D (`30e8d5f`, `e05aea7`):** Pure-Blood headless automation (`pkg/automation`: `SessionPool`, CDP, WebDriver BiDi, 11-tool MCP server, Markdown/A11y/JSON extraction on `HeadlessNoPaint` + `FragmentTree` + incremental relayout).
 - [ ] **20E — Decouple `pkg/js` → `pkg/web-runtime` & Extract Standalone `adonm/blood-js` Repo (Queued right after `s20-wpt-97-push`):**
   - **Step 1 (In-Repo Package Split):** Separate the pure ES2025 JS engine (`pkg/js`, ~30–40k LoC, dep: `regex` only, `caps: []`, zero `unsafe`) + Tier-2 compiler (`pkg/js-blood-aot`) + `tools/js-bench` from the ~140k LoC browser DOM/CSSOM/Web APIs layer (`pkg/web-runtime`), connecting via a clean `HostBridge` / `NativeRegistry` + `pkg/webidl` codegen boundary (cuts native rebuild & VM test times **4–5×** and removes all `html`/`css`/`layout` deps from `pkg/js`).
-  - **Step 2 (CSSOM Unification & Standalone `adonm/blood-js`):** Delegate `pkg/web-runtime` CSSOM/shorthands/`@property` onto `pkg/css/cssom_api.blood` & `property_registry.blood`; extract `pkg/js` + `pkg/js-blood-aot` + `pkg/wasm` + `tools/js-bench` + Test262 into standalone **`adonm/blood-js`**.
+  - **Step 2 (CSSOM Unification, Standalone `adonm/blood-js` & Zero-Import `wasm32` Target):** Delegate `pkg/web-runtime` CSSOM/shorthands/`@property` onto `pkg/css/cssom_api.blood` & `property_registry.blood`; extract `pkg/js` + `pkg/js-blood-aot` + `pkg/wasm` + `tools/js-bench` + Test262 into standalone **`adonm/blood-js`** with a clean `SandboxHost` boundary (`maxSteps`, `maxMemoryBytes`, `deadline_ms`, `determinism: { nowMs, seed }`) and a zero-import `wasm32-unknown-unknown` `cdylib` target (`-z stack-size=8388608` + `wasm-opt -Os --all-features`) for npm/Workers embedding.
 
 ---
 
-## Sprint 21 — Agent-Native Automation, Standalone Headless CLI, VM-First PBT & OS Sandboxing
+## Sprint 21 — Agent-Native Automation, Standalone Headless CLI, VM-First PBT, JS Tier-0.5/Snapshots & OS Sandboxing
 
-Incorporating Blood-native property testing and high-leverage architectural ideas (agent-native diff UX, drop-in Playwright BiDi binary, kernel-sealed per-document process isolation):
+Incorporating Blood-native property testing and high-leverage architectural ideas (agent-native diff UX, drop-in Playwright BiDi binary, `bloodjs`-inspired pure-interpreter/AOT/snapshot upgrades, kernel-sealed per-document process isolation):
 
 - [x] **21-PBT-Core (`e510efc`, `674fe5e`, `4ef4ac8`):** VM-first `blood-web-dev test-changed` & `blood-web-dev pbt` CLI (`--engine vm --tag pbt`, 7 pure non-JS packages in **22s** warm, `pbt` in **4s**) + **29 Blood-native `@tag("pbt")` `(seed: u64, mut t: std.Tape)` VM-lane oracle suites** across `html`, `css`, `layout`, `paint`, `web-cap`, `wasm`, `webidl`, `browser-ipc`, and `web-storage` (`9,568+` `--fuzz 3s` trials, already caught & fixed a real CSSOM `var()` longhand collapse bug in `17beedb`).
-- [ ] **21-PBT-JS (In Flight — `s20-pbt-js-vm`):** Blood-native `--engine vm` `@tag("pbt")` differential suite for `pkg/js` (RegVM vs StackVM parity, ASCII/rope vs UTF-16 equivalence, flat inline-slot heap & sticky GC, `SecureMap` `Map`/`Set`, parser panic-freedom — zero subprocess overhead).
+- [x] **21-PBT-JS (`e239be5`):** **5 Blood-native `--engine vm` `@tag("pbt")` differential suites** in `pkg/js/pbt_tests.blood` (`34` total workspace-wide: RegVM vs StackVM parity, ASCII/rope vs UTF-16 equivalence, flat inline-slot heap + transition IC + sticky minor GC, `SecureMap` `Map`/`Set` + dense `Array`, and lexer/parser/VM crash-freedom; `140` `--fuzz 3s` cases / `34,859` edges, `0` lint).
 - [ ] **21A (In Flight — `s20-agent-diff-audit`) — Agent-Native Diff Snapshots, Monotonic Refs, Occlusion Refusal & Visual `browser_audit` (`pkg/automation`):**
   - Token-minimal semantic diffs (`+` added, `-` removed, `~` mutated, `!` console/network/focus/overflow warnings) returned on actions instead of re-dumping full trees.
   - Monotonic never-reused `@eN` element refs + `"text=..."` locators.
@@ -99,7 +99,13 @@ Incorporating Blood-native property testing and high-leverage architectural idea
   - `browser_audit` MCP/API command flagging occluded interactive controls, horizontal overflow, `overflow: hidden` clipping, missing accessible names, and zero-size controls.
 - [ ] **21B (In Flight — `s20-headless-cli-bidi`) — Standalone `tools/blood-headless` CLI & Drop-In Playwright/Puppeteer BiDi/CDP/MCP Server:**
   - Single pure-Blood binary supporting `blood-headless mcp` (stdio MCP), `blood-headless cdp`, `blood-headless bidi`, `blood-headless driver [--port 4444]` (loopback HTTP/1.1 + RFC 6455 WebSocket server for drop-in Playwright/Puppeteer/Selenium WebDriver BiDi & CDP), and `blood-headless run <file> then <action>...` chained agent CLI.
-- [ ] **21C — Kernel-Sealed Per-Document Process Sandboxing (`pkg/browser` + `pkg/browser-ipc`):**
+- [ ] **21C — Pure-Safe JS Tier-0.5, General AOT Range/SIMD & Resumable VM Snapshots (`pkg/js` + `pkg/js-blood-aot` → `adonm/blood-js`, queued right after 20E):**
+  - **Unboxed Numeric/TypedArray Sub-Interpreter (`num_loop`):** Lower hot numeric/TypedArray loops into compact `u64` micro-ops executing on stack `[i64; 64]` + `[f64; 64]` register files with `std.mem.take`-borrowed TypedArray slices, hoisted loop invariants, adaptive `i64 → f64` widening retry on overflow, and atomic exact-PC bailout back to `RegVM` (zero machine code, 0 ms compile).
+  - **Zero-Frame Inline Callback Evaluator (`cb_fast`):** Evaluate straight-line `<= 32`-op / `<= 16`-reg closures passed to `Array.prototype.{forEach, map, filter}` on a stack `[u64; 16]` array with a local 2-shape polymorphic property IC (plus tight specializations like `arr.filter(o => o.prop)`), bailing at exact index `i` on getter/Proxy/miss.
+  - **Self-Validating Prototype-Chain Shape ICs (`ChainIc`) & Fast `{...obj}` / `Object.keys`:** 2-way associative `(receiver_shape, proto_shape_1..4, slot, depth)` + `CHAIN_MISSING` table (`64 → 4,096` entries, zero prototype invalidation tracking) plus cached `plain_shape` bitset for O(1) `{ ...from }` shape-copying and `Object.keys`/`for..in` fast paths.
+  - **Fixed-Point Value/Range Analysis (`aot_range`) & General 4-Wide `f64` SIMD (`pkg/js-blood-aot`):** Widening + 2-round narrowing fixed-point over `AV { lo, hi, int, nan, nz, und, t, f }` proving exact integer bounds (`±2^53-1`), absence of `NaN`/`-0`/`undefined`, proved bounds-check elimination, and general `std.simd.f64x4` auto-vectorization beyond pattern-matched kernels.
+  - **Resumable `BJSS`-Style VM Snapshots & Deterministic Confined Sandbox (`pkg/js` + `pkg/automation`):** Checksummed binary serialization of live VM heap, call frames, and suspended `async`/`await` host-call promises for pause/save/restore/resume across processes or machines, paired with `determinism: { nowMs, seed }`, bit-identical cross-arch `Math.*`, and `maxSteps`/`maxMemoryBytes` budgets.
+- [ ] **21D — Kernel-Sealed Per-Document Process Sandboxing (`pkg/browser` + `pkg/browser-ipc`):**
   - Pair Blood's compile-time `caps: []` guarantee with Linux OS-level per-site-instance child processes (`seccomp`/Landlock syscall confinement blocking fs/net/exec after startup), communicating exclusively over `pkg/browser-ipc`'s BLAKE3 `OriginCapToken` SPSC ring buffer while the browser process enforces cookies, origins, CORS, CSP3, and storage.
-- [ ] **21D — Optional Desktop Shell & Pure-Blood Typography/Media (Future):**
+- [ ] **21E — Optional Desktop Shell & Pure-Blood Typography/Media (Future):**
   - Native Linux Wayland/X11 window host, engine-rendered browser chrome, pure-Blood OpenType font shaper/rasterizer, and PDF viewer/exporter.
