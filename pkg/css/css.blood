@@ -315,8 +315,18 @@ priv fn is_ascii_digit(b: u8) -> bool {
 }
 
 @inline
+priv fn is_ascii_ident_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '-' || b == '_'
+}
+
+@inline
+priv fn is_lower_ascii_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+@inline
 priv fn is_ident_char(b: u8) -> bool {
-    is_ascii_alpha(b) || is_ascii_digit(b) || b == '-' || b == '_' || b >= 0x80
+    is_ascii_ident_char(b) || b >= 0x80
 }
 
 @inline
@@ -325,9 +335,19 @@ priv fn find_byte_simd(b: [u8], start: u64, end: u64, needle: u8) -> u64 {
     let i = start
     if end - i >= 32 {
         let vn = std.simd.u8x32.splat(needle)
-        while i + 32 <= end {
-            let v = std.simd.u8x32.load_slice(b, i)
-            let m = (v == vn).bitmask()
+        while i + 64 <= end {
+            let m0 = (std.simd.u8x32.load_slice(b, i) == vn).bitmask()
+            if m0 != 0 {
+                return i + m0.trailing_zeros().to_u64()
+            }
+            let m1 = (std.simd.u8x32.load_slice(b, i + 32) == vn).bitmask()
+            if m1 != 0 {
+                return i + 32 + m1.trailing_zeros().to_u64()
+            }
+            i += 64
+        }
+        if i + 32 <= end {
+            let m = (std.simd.u8x32.load_slice(b, i) == vn).bitmask()
             if m != 0 {
                 return i + m.trailing_zeros().to_u64()
             }
@@ -341,6 +361,32 @@ priv fn find_byte_simd(b: [u8], start: u64, end: u64, needle: u8) -> u64 {
     end
 }
 
+/// Fast 2× unrolled `std.simd.u8x32` scan for `'*'` used to accelerate CSS `/* ... */` comment skipping.
+@inline
+@overflow(wrap)
+priv fn find_star_simd(b: [u8], start: u64, end: u64) -> u64 {
+    find_byte_simd(b, start, end, '*')
+}
+
+/// Given `start` positioned immediately after `/*`, advance past the closing `*/` using `find_star_simd`.
+/// Returns `end` if the comment is unclosed at EOF (CSS Syntax Level 3).
+@inline
+@overflow(wrap)
+priv fn skip_comment_end_simd(b: [u8], start: u64, end: u64) -> u64 {
+    let ci = start
+    while ci + 1 < end {
+        let star = find_star_simd(b, ci, end - 1)
+        if star >= end - 1 {
+            return end
+        }
+        if b[star + 1] == '/' {
+            return star + 2
+        }
+        ci = star + 1
+    }
+    end
+}
+
 @inline
 @overflow(wrap)
 priv fn find_either2_simd(b: [u8], start: u64, end: u64, c1: u8, c2: u8) -> u64 {
@@ -348,7 +394,20 @@ priv fn find_either2_simd(b: [u8], start: u64, end: u64, c1: u8, c2: u8) -> u64 
     if end - i >= 32 {
         let v1 = std.simd.u8x32.splat(c1)
         let v2 = std.simd.u8x32.splat(c2)
-        while i + 32 <= end {
+        while i + 64 <= end {
+            let a0 = std.simd.u8x32.load_slice(b, i)
+            let m0 = ((a0 == v1) | (a0 == v2)).bitmask()
+            if m0 != 0 {
+                return i + m0.trailing_zeros().to_u64()
+            }
+            let a1 = std.simd.u8x32.load_slice(b, i + 32)
+            let m1 = ((a1 == v1) | (a1 == v2)).bitmask()
+            if m1 != 0 {
+                return i + 32 + m1.trailing_zeros().to_u64()
+            }
+            i += 64
+        }
+        if i + 32 <= end {
             let v = std.simd.u8x32.load_slice(b, i)
             let m = ((v == v1) | (v == v2)).bitmask()
             if m != 0 {
@@ -420,7 +479,9 @@ priv fn find_either4_simd(b: [u8], start: u64, end: u64, c1: u8, c2: u8, c3: u8,
 @overflow(wrap)
 priv fn skip_ws_simd(b: [u8], start: u64, end: u64) -> u64 {
     let i = start
-    let fast_lim = std.num.min(i + 8, end)
+    if i >= end || !is_ws(b[i]) { return i }
+    i += 1
+    let fast_lim = std.num.min(i + 7, end)
     while i < fast_lim && is_ws(b[i]) { i += 1 }
     if i < fast_lim || i >= end { return i }
     if end - i >= 32 {
@@ -441,6 +502,33 @@ priv fn skip_ws_simd(b: [u8], start: u64, end: u64) -> u64 {
     }
     while i < end && is_ws(b[i]) { i += 1 }
     i
+}
+
+/// Skip CSS ASCII whitespace (` `, `\t`, `\n`, `\r`, `\x0c`), `/* ... */` comments (via `find_star_simd`),
+/// and XHTML `<![CDATA[` / `]]>` wrappers in a zero-allocation SIMD loop.
+@inline
+@overflow(wrap)
+priv fn skip_ws_and_comments_simd(b: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end {
+        i = skip_ws_simd(b, i, end)
+        if i >= end { return end }
+        let ch = b[i]
+        if ch == '/' && i + 1 < end && b[i + 1] == '*' {
+            i = skip_comment_end_simd(b, i + 2, end)
+            continue
+        }
+        if ch == '<' && i + 9 <= end && bytes_eq_slice(b, i, i + 9, "<![CDATA[") {
+            i += 9
+            continue
+        }
+        if ch == ']' && i + 3 <= end && b[i + 1] == ']' && b[i + 2] == '>' {
+            i += 3
+            continue
+        }
+        return i
+    }
+    end
 }
 
 @inline
@@ -471,13 +559,66 @@ priv fn skip_ws_or_semi_simd(b: [u8], start: u64, end: u64) -> u64 {
     i
 }
 
+/// Fast 32-byte `std.simd.u8x32` scan for pure ASCII CSS identifier runs `[a-zA-Z0-9_-]`.
+/// Stops immediately on escapes (`\`), non-ASCII bytes (`>= 0x80`), or delimiters.
+@inline
+@overflow(wrap)
+priv fn scan_ascii_ident_simd(b: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    if end - i >= 32 {
+        let v_dash = std.simd.u8x32.splat('-')
+        let v_under = std.simd.u8x32.splat('_')
+        while i + 32 <= end {
+            let v = std.simd.u8x32.load_slice(b, i)
+            let ok = std.simd.u8x32.in_range(v, 'a', 'z')
+                | std.simd.u8x32.in_range(v, 'A', 'Z')
+                | std.simd.u8x32.in_range(v, '0', '9')
+                | (v == v_dash)
+                | (v == v_under)
+            let m = ok.bitmask() ^ 0xFFFFFFFFu32
+            if m != 0 {
+                return i + m.trailing_zeros().to_u64()
+            }
+            i += 32
+        }
+    }
+    while i < end && is_ascii_ident_char(b[i]) { i += 1 }
+    i
+}
+
+/// Fast 32-byte `std.simd.u8x32` scan for lowercase ASCII CSS identifier runs `[a-z0-9_-]`.
+/// Used on hot CSS property-name paths to avoid case folding and scalar loops in a single vector op.
+@inline
+@overflow(wrap)
+priv fn scan_lower_ascii_ident_simd(b: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    if end - i >= 32 {
+        let v_dash = std.simd.u8x32.splat('-')
+        let v_under = std.simd.u8x32.splat('_')
+        while i + 32 <= end {
+            let v = std.simd.u8x32.load_slice(b, i)
+            let ok = std.simd.u8x32.in_range(v, 'a', 'z')
+                | std.simd.u8x32.in_range(v, '0', '9')
+                | (v == v_dash)
+                | (v == v_under)
+            let m = ok.bitmask() ^ 0xFFFFFFFFu32
+            if m != 0 {
+                return i + m.trailing_zeros().to_u64()
+            }
+            i += 32
+        }
+    }
+    while i < end && is_lower_ascii_ident_char(b[i]) { i += 1 }
+    i
+}
+
+/// Fast 32-byte `std.simd.u8x32` scan for full CSS identifier runs (`[a-zA-Z0-9_-]` + non-ASCII `>= 0x80`).
+/// Stops on escapes (`\`) and delimiters.
 @inline
 @overflow(wrap)
 priv fn scan_ident_simd(b: [u8], start: u64, end: u64) -> u64 {
-    let i = start
-    let fast_lim = std.num.min(i + 16, end)
-    while i < fast_lim && is_ident_char(b[i]) { i += 1 }
-    if i < fast_lim || i >= end { return i }
+    let i = scan_ascii_ident_simd(b, start, end)
+    if i >= end || b[i] < 0x80 { return i }
     if end - i >= 32 {
         let v_dash = std.simd.u8x32.splat('-')
         let v_under = std.simd.u8x32.splat('_')
@@ -498,6 +639,121 @@ priv fn scan_ident_simd(b: [u8], start: u64, end: u64) -> u64 {
     }
     while i < end && is_ident_char(b[i]) { i += 1 }
     i
+}
+
+/// Fast 32-byte `std.simd.u8x32` scan inside a quoted CSS string (`"..."` / `'...'`), stopping on
+/// `quote`, `'\\'`, and (when `stop_newline` is true) unescaped CSS newlines (`'\n'`, `'\r'`, `'\x0c'`).
+@inline
+@overflow(wrap)
+priv fn scan_quoted_string_simd(
+    b: [u8],
+    start: u64,
+    end: u64,
+    quote: u8,
+    stop_newline: bool,
+) -> u64 {
+    if !stop_newline {
+        return find_either2_simd(b, start, end, quote, '\\')
+    }
+    let i = start
+    if end - i >= 32 {
+        let v_q = std.simd.u8x32.splat(quote)
+        let v_bs = std.simd.u8x32.splat('\\')
+        let v_nl = std.simd.u8x32.splat('\n')
+        let v_cr = std.simd.u8x32.splat('\r')
+        let v_ff = std.simd.u8x32.splat(0x0c)
+        while i + 32 <= end {
+            let v = std.simd.u8x32.load_slice(b, i)
+            let m = ((v == v_q) | (v == v_bs) | (v == v_nl) | (v == v_cr) | (v == v_ff)).bitmask()
+            if m != 0 {
+                return i + m.trailing_zeros().to_u64()
+            }
+            i += 32
+        }
+    }
+    while i < end {
+        let ch = b[i]
+        if ch == quote || ch == '\\' || ch == '\n' || ch == '\r' || ch == 0x0c {
+            return i
+        }
+        i += 1
+    }
+    end
+}
+
+/// Fast 32-byte `std.simd.u8x32` scan for declaration-value delimiters:
+/// `':'`, `';'`, `'!'`, `'('`, `')'`, `'['`, `']'`, `'{'`, `'}'`, `'"'`, `'\''`, `'\\'`.
+@inline
+@overflow(wrap)
+priv fn scan_decl_value_trigger_simd(b: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    if end - i >= 32 {
+        let v_lb = std.simd.u8x32.splat('{')
+        let v_rb = std.simd.u8x32.splat('}')
+        while i + 32 <= end {
+            let v = std.simd.u8x32.load_slice(b, i)
+            let m = (
+                std.simd.u8x32.in_range(v, ':', ';')
+                    | std.simd.u8x32.in_range(v, '!', '"')
+                    | std.simd.u8x32.in_range(v, '\'', ')')
+                    | std.simd.u8x32.in_range(v, '[', ']')
+                    | (v == v_lb)
+                    | (v == v_rb)
+            ).bitmask()
+            if m != 0 {
+                return i + m.trailing_zeros().to_u64()
+            }
+            i += 32
+        }
+    }
+    while i < end {
+        let ch = b[i]
+        if ch == ':' || ch == ';' || ch == '!' || ch == '"' || ch == '\'' || ch == '\\'
+            || ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '{' || ch == '}'
+        {
+            return i
+        }
+        i += 1
+    }
+    end
+}
+
+/// Fast 32-byte `std.simd.u8x32` scan for top-level separator `sep` plus quotes, escapes, and paired delimiters.
+@inline
+@overflow(wrap)
+priv fn scan_top_level_delim_simd(b: [u8], start: u64, end: u64, sep: u8) -> u64 {
+    let i = start
+    if end - i >= 32 {
+        let v_sep = std.simd.u8x32.splat(sep)
+        let v_dq = std.simd.u8x32.splat('"')
+        let v_lb = std.simd.u8x32.splat('{')
+        let v_rb = std.simd.u8x32.splat('}')
+        while i + 32 <= end {
+            let v = std.simd.u8x32.load_slice(b, i)
+            let m = (
+                (v == v_sep)
+                    | (v == v_dq)
+                    | std.simd.u8x32.in_range(v, '\'', ')')
+                    | std.simd.u8x32.in_range(v, '[', ']')
+                    | (v == v_lb)
+                    | (v == v_rb)
+            ).bitmask()
+            if m != 0 {
+                return i + m.trailing_zeros().to_u64()
+            }
+            i += 32
+        }
+    }
+    while i < end {
+        let ch = b[i]
+        if ch == sep || ch == '"' || ch == '\'' || ch == '\\'
+            || ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '{' || ch == '}'
+        {
+            return i
+        }
+        i += 1
+    }
+    end
 }
 
 @inline
@@ -846,21 +1102,248 @@ priv fn var_map_has_revert(m: Map<str, VarVal>) -> bool {
     false
 }
 
+/// Compact 256-bit Ancestor Bloom signature (`[u64; 4]` packed as 4×64-bit lanes).
+/// Each ancestor key sets 1 bit per 64-bit lane (`w0`, `w1`, `w2`, `w3`), enabling a
+/// single-instruction `w0` fast-reject `(anc.w0 & req.w0) != req.w0` followed by full
+/// 256-bit verification for drastically lower false-positive rates on deep DOM trees.
+@derive(Copy, Eq, Show)
+pub struct AncestorBloomMask {
+    pub w0: u64 = 0
+    pub w1: u64 = 0
+    pub w2: u64 = 0
+    pub w3: u64 = 0
+}
+
+@inline
+pub fn AncestorBloomMask.empty() -> AncestorBloomMask {
+    AncestorBloomMask {}
+}
+
+@inline
+pub fn AncestorBloomMask.all_ones() -> AncestorBloomMask {
+    AncestorBloomMask {
+        w0: std.u64.MAX
+        w1: std.u64.MAX
+        w2: std.u64.MAX
+        w3: std.u64.MAX
+    }
+}
+
+@inline
+pub fn AncestorBloomMask.is_empty(m: AncestorBloomMask) -> bool {
+    (m.w0 | m.w1 | m.w2 | m.w3) == 0u64
+}
+
+@inline
+pub fn AncestorBloomMask.union(a: AncestorBloomMask, b: AncestorBloomMask) -> AncestorBloomMask {
+    AncestorBloomMask {
+        w0: a.w0 | b.w0
+        w1: a.w1 | b.w1
+        w2: a.w2 | b.w2
+        w3: a.w3 | b.w3
+    }
+}
+
+@inline
+pub fn AncestorBloomMask.contains(hay: AncestorBloomMask, req: AncestorBloomMask) -> bool {
+    if (hay.w0 & req.w0) != req.w0 { return false }
+    (((hay.w1 & req.w1) ^ req.w1)
+        | ((hay.w2 & req.w2) ^ req.w2)
+        | ((hay.w3 & req.w3) ^ req.w3)) == 0u64
+}
+
+@inline
+pub fn AncestorBloomMask.rejects(hay: AncestorBloomMask, req: AncestorBloomMask) -> bool {
+    !AncestorBloomMask.contains(hay, req)
+}
+
+@inline
 @overflow(wrap)
-priv fn bloom_bits_bytes(prefix: u8, b: [u8], s: u64, e: u64, lower_ascii: bool) -> u64 {
+priv fn bloom_hash_bytes(prefix: u8, b: [u8], s: u64, e: u64, lower_ascii: bool) -> u64 {
     let h: u64 = (0xcbf29ce484222325u64 ^ prefix.to_u64()) * 0x100000001b3u64
     for i in s..e {
         let ch = if lower_ascii { ascii_lower_byte(b[i]) } else { b[i] }
         h = (h ^ ch.to_u64()) * 0x100000001b3u64
     }
-    let b1 = h & 63u64
-    let b2 = (h >> 16) & 63u64
-    (1u64 << b1) | (1u64 << b2)
+    // SplitMix64 avalanche finalizer for uniform bit independence across all 4×64-bit lanes.
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9u64
+    h = (h ^ (h >> 27)) * 0x94d049bb133111ebu64
+    h ^ (h >> 31)
 }
 
-priv fn bloom_bits_str(prefix: u8, s: str, lower_ascii: bool) -> u64 {
+@inline
+priv fn bloom_hash_str(prefix: u8, s: str, lower_ascii: bool) -> u64 {
     let b: [u8] = s
-    bloom_bits_bytes(prefix, b, 0, b.len(), lower_ascii)
+    bloom_hash_bytes(prefix, b, 0, b.len(), lower_ascii)
+}
+
+@inline
+@overflow(wrap)
+priv fn bloom_mask_from_hash(h: u64) -> AncestorBloomMask {
+    AncestorBloomMask {
+        w0: 1u64 << (h & 63u64)
+        w1: 1u64 << ((h >> 16) & 63u64)
+        w2: 1u64 << ((h >> 32) & 63u64)
+        w3: 1u64 << ((h >> 48) & 63u64)
+    }
+}
+
+@inline
+priv fn bloom_mask_bytes(prefix: u8, b: [u8], s: u64, e: u64, lower_ascii: bool) -> AncestorBloomMask {
+    bloom_mask_from_hash(bloom_hash_bytes(prefix, b, s, e, lower_ascii))
+}
+
+@inline
+priv fn bloom_mask_str(prefix: u8, s: str, lower_ascii: bool) -> AncestorBloomMask {
+    let b: [u8] = s
+    bloom_mask_bytes(prefix, b, 0, b.len(), lower_ascii)
+}
+
+/// Servo/Gecko-style counting 256-bit Ancestor Bloom Filter maintained in O(1) push/pop
+/// while walking a DOM tree. Uses 256 saturating 8-bit counters plus a live 4×64-bit
+/// bitmask (`w0..w3`) for 1-instruction descendant selector rejection.
+pub struct AncestorBloom {
+    priv counts: Vec<u8>
+    pub w0: u64 = 0
+    pub w1: u64 = 0
+    pub w2: u64 = 0
+    pub w3: u64 = 0
+}
+
+pub fn AncestorBloom.new() -> AncestorBloom {
+    let counts: Vec<u8> = Vec.with_capacity(256)
+    for _ in 0..256 {
+        counts.push(0u8)
+    }
+    AncestorBloom { counts }
+}
+
+pub fn AncestorBloom.clear(mut bf: AncestorBloom) {
+    for i in 0..bf.counts.len() {
+        bf.counts[i] = 0u8
+    }
+    bf.w0 = 0u64
+    bf.w1 = 0u64
+    bf.w2 = 0u64
+    bf.w3 = 0u64
+}
+
+@inline
+@overflow(wrap)
+pub fn AncestorBloom.push_hash(mut bf: AncestorBloom, h: u64) {
+    let b0 = h & 63u64
+    let b1 = (h >> 16) & 63u64
+    let b2 = (h >> 32) & 63u64
+    let b3 = (h >> 48) & 63u64
+    let c0 = bf.counts[b0]
+    if c0 < 255u8 { bf.counts[b0] = c0 + 1u8 }
+    let c1 = bf.counts[64 + b1]
+    if c1 < 255u8 { bf.counts[64 + b1] = c1 + 1u8 }
+    let c2 = bf.counts[128 + b2]
+    if c2 < 255u8 { bf.counts[128 + b2] = c2 + 1u8 }
+    let c3 = bf.counts[192 + b3]
+    if c3 < 255u8 { bf.counts[192 + b3] = c3 + 1u8 }
+    bf.w0 = bf.w0 | (1u64 << b0)
+    bf.w1 = bf.w1 | (1u64 << b1)
+    bf.w2 = bf.w2 | (1u64 << b2)
+    bf.w3 = bf.w3 | (1u64 << b3)
+}
+
+@inline
+@overflow(wrap)
+pub fn AncestorBloom.pop_hash(mut bf: AncestorBloom, h: u64) {
+    let b0 = h & 63u64
+    let b1 = (h >> 16) & 63u64
+    let b2 = (h >> 32) & 63u64
+    let b3 = (h >> 48) & 63u64
+    let c0 = bf.counts[b0]
+    if c0 > 0u8 && c0 < 255u8 {
+        let nc = c0 - 1u8
+        bf.counts[b0] = nc
+        if nc == 0u8 { bf.w0 = bf.w0 & ((1u64 << b0) ^ std.u64.MAX) }
+    }
+    let c1 = bf.counts[64 + b1]
+    if c1 > 0u8 && c1 < 255u8 {
+        let nc = c1 - 1u8
+        bf.counts[64 + b1] = nc
+        if nc == 0u8 { bf.w1 = bf.w1 & ((1u64 << b1) ^ std.u64.MAX) }
+    }
+    let c2 = bf.counts[128 + b2]
+    if c2 > 0u8 && c2 < 255u8 {
+        let nc = c2 - 1u8
+        bf.counts[128 + b2] = nc
+        if nc == 0u8 { bf.w2 = bf.w2 & ((1u64 << b2) ^ std.u64.MAX) }
+    }
+    let c3 = bf.counts[192 + b3]
+    if c3 > 0u8 && c3 < 255u8 {
+        let nc = c3 - 1u8
+        bf.counts[192 + b3] = nc
+        if nc == 0u8 { bf.w3 = bf.w3 & ((1u64 << b3) ^ std.u64.MAX) }
+    }
+}
+
+pub fn AncestorBloom.push_element(mut bf: AncestorBloom, el: html.ElementData) {
+    bf.push_hash(bloom_hash_str('t', el.tag, true))
+    for ai in 0..el.attrs.len() {
+        let an = el.attrs[ai].name
+        bf.push_hash(bloom_hash_str('@', an, true))
+        if an == "id" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "id")) {
+            bf.push_hash(bloom_hash_str('#', el.attrs[ai].value, false))
+        } else if an == "class" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "class")) {
+            let cb: [u8] = el.attrs[ai].value
+            let cn = cb.len()
+            let k: u64 = 0
+            while k < cn {
+                while k < cn && is_ws(cb[k]) { k += 1 }
+                if k >= cn { break }
+                let start = k
+                while k < cn && !is_ws(cb[k]) { k += 1 }
+                bf.push_hash(bloom_hash_bytes('.', cb, start, k, false))
+            }
+        }
+    }
+}
+
+pub fn AncestorBloom.pop_element(mut bf: AncestorBloom, el: html.ElementData) {
+    bf.pop_hash(bloom_hash_str('t', el.tag, true))
+    for ai in 0..el.attrs.len() {
+        let an = el.attrs[ai].name
+        bf.pop_hash(bloom_hash_str('@', an, true))
+        if an == "id" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "id")) {
+            bf.pop_hash(bloom_hash_str('#', el.attrs[ai].value, false))
+        } else if an == "class" || (has_ascii_upper(an) && html.eq_ignore_ascii_case(an, "class")) {
+            let cb: [u8] = el.attrs[ai].value
+            let cn = cb.len()
+            let k: u64 = 0
+            while k < cn {
+                while k < cn && is_ws(cb[k]) { k += 1 }
+                if k >= cn { break }
+                let start = k
+                while k < cn && !is_ws(cb[k]) { k += 1 }
+                bf.pop_hash(bloom_hash_bytes('.', cb, start, k, false))
+            }
+        }
+    }
+}
+
+@inline
+pub fn AncestorBloom.mask(bf: AncestorBloom) -> AncestorBloomMask {
+    AncestorBloomMask { w0: bf.w0, w1: bf.w1, w2: bf.w2, w3: bf.w3 }
+}
+
+@inline
+pub fn AncestorBloom.might_contain_u64(bf: AncestorBloom, req_w0: u64) -> bool {
+    (bf.w0 & req_w0) == req_w0
+}
+
+@inline
+pub fn AncestorBloom.might_contain_mask(bf: AncestorBloom, req: AncestorBloomMask) -> bool {
+    AncestorBloomMask.contains(bf.mask(), req)
+}
+
+@inline
+pub fn AncestorBloom.might_contain_hash(bf: AncestorBloom, h: u64) -> bool {
+    AncestorBloomMask.contains(bf.mask(), bloom_mask_from_hash(h))
 }
 
 priv fn is_valid_custom_ident_bytes(b: [u8], s: u64, e: u64) -> bool {

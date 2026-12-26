@@ -11,6 +11,13 @@ priv enum FastBucketKind {
     CheckTagSkipRightmost
 }
 
+@derive(Copy, Eq)
+priv struct BloomHi {
+    w1: u64 = 0
+    w2: u64 = 0
+    w3: u64 = 0
+}
+
 @derive(Copy)
 priv struct IndexedSelector {
     sheet_idx: u32
@@ -18,6 +25,7 @@ priv struct IndexedSelector {
     sel_idx: u32
     order: u64
     ancestor_bloom: u64
+    bloom_hi_idx: u32 = 0
     layer_rank: u32
     pseudo_element: PseudoElement
     spec_id: u32
@@ -110,6 +118,8 @@ pub struct RuleIndex {
     priv has_attr_content_func: bool = false
     priv has_ancestor_pseudo_or_sibling: bool = false
     priv has_ancestor_bloom_rules: bool = false
+    priv has_ancestor_attr_bloom: bool = false
+    priv ancestor_bloom_hi: Vec<BloomHi> = []
     priv has_custom_props: bool = false
     priv has_container_queries: bool = false
     priv has_color_scheme: bool = false
@@ -273,8 +283,12 @@ priv fn rule_has_attr_content(rule: Rule) -> bool {
     false
 }
 
-priv fn compute_element_bloom(el: html.ElementData, cls_idx_opt: Option<u64>) -> u64 {
-    let sb = bloom_bits_str('t', el.tag, true)
+priv fn compute_element_bloom(
+    el: html.ElementData,
+    cls_idx_opt: Option<u64>,
+    include_attrs: bool,
+) -> AncestorBloomMask {
+    let sb = bloom_mask_str('t', el.tag, true)
     if cls_idx_opt is .Some(ci) {
         let cb: [u8] = el.attrs[ci].value
         let cn = cb.len()
@@ -284,7 +298,12 @@ priv fn compute_element_bloom(el: html.ElementData, cls_idx_opt: Option<u64>) ->
             if k >= cn { break }
             let start = k
             while k < cn && !is_ws(cb[k]) { k += 1 }
-            sb = sb | bloom_bits_bytes('.', cb, start, k, false)
+            sb = sb.union(bloom_mask_bytes('.', cb, start, k, false))
+        }
+    }
+    if include_attrs {
+        for ai in 0..el.attrs.len() {
+            sb = sb.union(bloom_mask_str('@', el.attrs[ai].name, true))
         }
     }
     sb
@@ -294,7 +313,7 @@ priv fn compute_element_bloom(el: html.ElementData, cls_idx_opt: Option<u64>) ->
 priv struct SiblingCacheEntry {
     key_hash: u64
     node_idx: u64
-    self_bloom: u64 = 0
+    self_bloom: AncestorBloomMask = AncestorBloomMask {}
     has_bloom: bool = false
 }
 
@@ -516,28 +535,76 @@ priv fn rightmost_has_root_pseudo(s: SimpleSelector) -> bool {
     false
 }
 
-priv fn compute_selector_ancestor_bloom(sel: ComplexSelector) -> u64 {
-    if sel.parts.len() <= 1 { return 0 }
-    let mask: u64 = 0
+priv fn fold_simple_ancestor_bloom(
+    anc: SimpleSelector,
+    mut mask: AncestorBloomMask,
+    mut used_attr: bool,
+    depth: u32,
+) {
+    if depth > 4 { return }
+    if anc.tag is .Some(t) {
+        mask = mask.union(bloom_mask_str('t', t, true))
+    }
+    for wid in anc.ids {
+        mask = mask.union(bloom_mask_str('#', wid, false))
+    }
+    for wcls in anc.classes {
+        mask = mask.union(bloom_mask_str('.', wcls, false))
+    }
+    for a in anc.attrs {
+        if !a.any_ns {
+            mask = mask.union(bloom_mask_str('@', a.name, true))
+            used_attr = true
+        }
+    }
+    for p in anc.pseudos {
+        match p {
+            .Is(list) | .Where(list) => {
+                if list.len() == 1 {
+                    let inner = list[0]
+                    match inner.fast_single {
+                        .SingleClass(c) => { mask = mask.union(bloom_mask_str('.', c, false)) }
+                        .SingleId(w) => { mask = mask.union(bloom_mask_str('#', w, false)) }
+                        .SingleTag(t) => { mask = mask.union(bloom_mask_str('t', t, true)) }
+                        .Complex => {
+                            if !inner.parts.is_empty() {
+                                fold_simple_ancestor_bloom(
+                                    inner.parts[inner.parts.len() - 1].simple,
+                                    mut mask,
+                                    mut used_attr,
+                                    depth + 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn compute_selector_ancestor_bloom(sel: ComplexSelector) -> (AncestorBloomMask, bool) {
+    if sel.parts.len() <= 1 { return (AncestorBloomMask.empty(), false) }
+    let mask = AncestorBloomMask.empty()
+    let used_attr = false
     for k in 1..sel.parts.len() {
         let comb = sel.parts[k].comb ?? .Descendant
         match comb {
             .Child | .Descendant => {
-                let anc = sel.parts[k - 1].simple
-                if anc.tag is .Some(t) {
-                    mask = mask | bloom_bits_str('t', t, true)
-                }
-                for wid in anc.ids {
-                    mask = mask | bloom_bits_str('#', wid, false)
-                }
-                for wcls in anc.classes {
-                    mask = mask | bloom_bits_str('.', wcls, false)
-                }
+                fold_simple_ancestor_bloom(sel.parts[k - 1].simple, mut mask, mut used_attr, 0)
             }
             .AdjacentSibling | .GeneralSibling => {}
         }
     }
-    mask
+    (mask, used_attr)
+}
+
+@inline
+priv fn push_bloom_hi(mut hi_table: Vec<BloomHi>, mask: AncestorBloomMask) -> u32 {
+    if mask.is_empty() { return 0u32 }
+    hi_table.push(BloomHi { w1: mask.w1, w2: mask.w2, w3: mask.w3 })
+    hi_table.len().to_u32()
 }
 
 priv fn index_selector_rightmost(
@@ -562,6 +629,8 @@ priv fn index_selector_rightmost(
     mut class_attr_blocks_sharing: bool,
     mut has_any_attr_selector: bool,
     mut has_ancestor_pseudo_or_sibling: bool,
+    mut has_ancestor_attr_bloom: bool,
+    mut ancestor_bloom_hi: Vec<BloomHi>,
     mut unshareable_tags: Set<str>,
     mut unshareable_classes: Set<str>,
     mut unshareable_attrs: Set<str>,
@@ -606,7 +675,10 @@ priv fn index_selector_rightmost(
     let fast = FastBucketKind.None
     let entry_multi_sel = is_multi_sel
     let eidx = entries.len().to_u32()
-    let anc_bloom = compute_selector_ancestor_bloom(sel)
+    let bloom_res = compute_selector_ancestor_bloom(sel)
+    let anc_bloom = bloom_res.0
+    if bloom_res.1 { has_ancestor_attr_bloom = true }
+    let bloom_hi_idx = push_bloom_hi(mut ancestor_bloom_hi, anc_bloom)
 
     if !rightmost.ids.is_empty() {
         if rightmost.tag.is_none()
@@ -732,7 +804,8 @@ priv fn index_selector_rightmost(
         rule_idx: ri
         sel_idx
         order: cur_order
-        ancestor_bloom: anc_bloom
+        ancestor_bloom: anc_bloom.w0
+        bloom_hi_idx
         layer_rank: lr
         pseudo_element: sel.pseudo_element
         spec_id: sel.spec_id
@@ -766,6 +839,8 @@ priv fn index_rule_selectors(
     mut has_any_attr_selector: bool,
     mut has_attr_content_func: bool,
     mut has_ancestor_pseudo_or_sibling: bool,
+    mut has_ancestor_attr_bloom: bool,
+    mut ancestor_bloom_hi: Vec<BloomHi>,
     mut has_custom_props: bool,
     mut has_container_queries: bool,
     mut has_color_scheme: bool,
@@ -859,6 +934,7 @@ priv fn index_rule_selectors(
             mut attr_buckets, mut root_bucket, mut universal_bucket, mut host_bucket,
             mut universal_blocks_sharing, mut class_attr_blocks_sharing,
             mut has_any_attr_selector, mut has_ancestor_pseudo_or_sibling,
+            mut has_ancestor_attr_bloom, mut ancestor_bloom_hi,
             mut unshareable_tags, mut unshareable_classes, mut unshareable_attrs,
             mut selector_attr_names,
         )
@@ -1185,10 +1261,15 @@ priv fn index_selector_rightmost_tracked(
     let fast = FastBucketKind.None
     let entry_multi_sel = is_multi_sel
     let eidx = reserve_entry_slot(mut idx)
-    let anc_bloom = compute_selector_ancestor_bloom(sel)
-    if anc_bloom != 0u64 {
+    let bloom_res = compute_selector_ancestor_bloom(sel)
+    let anc_bloom = bloom_res.0
+    if !anc_bloom.is_empty() {
         idx.has_ancestor_bloom_rules = true
     }
+    if bloom_res.1 {
+        idx.has_ancestor_attr_bloom = true
+    }
+    let bloom_hi_idx = push_bloom_hi(mut idx.ancestor_bloom_hi, anc_bloom)
     let refs: Vec<BucketRef> = Vec.with_capacity(1)
 
     if !rightmost.ids.is_empty() {
@@ -1332,7 +1413,8 @@ priv fn index_selector_rightmost_tracked(
         rule_idx: ri
         sel_idx
         order: cur_order
-        ancestor_bloom: anc_bloom
+        ancestor_bloom: anc_bloom.w0
+        bloom_hi_idx
         layer_rank: lr
         pseudo_element: sel.pseudo_element
         spec_id: sel.spec_id
@@ -1528,6 +1610,8 @@ priv fn build_rule_index_ex(
     let has_any_attr_selector = false
     let has_attr_content_func = false
     let has_ancestor_pseudo_or_sibling = false
+    let has_ancestor_attr_bloom = false
+    let ancestor_bloom_hi: Vec<BloomHi> = []
     let has_custom_props = false
     let has_container_queries = false
     let has_color_scheme = false
@@ -1546,7 +1630,8 @@ priv fn build_rule_index_ex(
                 mut attr_buckets, mut root_bucket, mut universal_bucket, mut host_bucket,
                 mut universal_blocks_sharing, mut class_attr_blocks_sharing,
                 mut has_any_attr_selector, mut has_attr_content_func,
-                mut has_ancestor_pseudo_or_sibling, mut has_custom_props, mut has_container_queries,
+                mut has_ancestor_pseudo_or_sibling, mut has_ancestor_attr_bloom, mut ancestor_bloom_hi,
+                mut has_custom_props, mut has_container_queries,
                 mut has_color_scheme,
                 mut unshareable_tags, mut unshareable_classes, mut unshareable_attrs,
                 mut selector_attr_names,
@@ -1554,13 +1639,7 @@ priv fn build_rule_index_ex(
         }
     }
 
-    let has_ancestor_bloom_rules = for e in entries {
-        if e.ancestor_bloom != 0u64 {
-            break true
-        }
-    } else {
-        false
-    }
+    let has_ancestor_bloom_rules = !ancestor_bloom_hi.is_empty()
 
     RuleIndex {
         entries
@@ -1578,6 +1657,8 @@ priv fn build_rule_index_ex(
         has_attr_content_func
         has_ancestor_pseudo_or_sibling
         has_ancestor_bloom_rules
+        has_ancestor_attr_bloom
+        ancestor_bloom_hi
         has_custom_props
         has_container_queries
         has_color_scheme
@@ -1601,6 +1682,20 @@ priv fn build_rule_index(sheets: Vec<Stylesheet>, layer_table: LayerRankTable) -
 pub fn RuleIndex.build(sheets: Vec<Stylesheet>) -> RuleIndex {
     let lt = build_layer_rank_table(sheets)
     build_rule_index_ex(sheets, lt, true)
+}
+
+/// Returns true if any rule in `index` carries a precomputed 256-bit ancestor Bloom hash mask.
+pub fn RuleIndex.has_ancestor_bloom(index: RuleIndex) -> bool {
+    index.has_ancestor_bloom_rules
+}
+
+/// Count of indexed selectors in `index` that carry a non-empty 256-bit ancestor Bloom hash mask.
+pub fn RuleIndex.ancestor_bloom_rule_count(index: RuleIndex) -> u64 {
+    let n: u64 = 0
+    for e in index.entries {
+        if e.ancestor_bloom != 0u64 { n += 1 }
+    }
+    n
 }
 
 /// Look up the selector invalidation set for mutating a CSS class token `cls`.
@@ -1784,7 +1879,7 @@ priv fn eval_index_bucket(
     dom: html.Arena,
     id: html.NodeId,
     is_html_ns: bool,
-    ancestor_bloom: u64,
+    ancestor_bloom: AncestorBloomMask,
     sheets: Vec<Stylesheet>,
     index: RuleIndex,
     bucket: Vec<u32>,
@@ -1806,8 +1901,19 @@ priv fn eval_index_bucket(
                 continue
             }
         }
-        if entry.ancestor_bloom != 0 && (ancestor_bloom & entry.ancestor_bloom) != entry.ancestor_bloom {
+        // Stage 1 (1 bitwise AND, ~1 ns): reject on low 64-bit lane before loading hi lanes or DOM parents.
+        if (ancestor_bloom.w0 & entry.ancestor_bloom) != entry.ancestor_bloom {
             continue
+        }
+        // Stage 2: verify remaining 192 bits (`w1..w3`) for non-zero ancestor masks.
+        if entry.bloom_hi_idx > 0u32 {
+            let hi = index.ancestor_bloom_hi[(entry.bloom_hi_idx - 1u32).to_u64()]
+            if (((ancestor_bloom.w1 & hi.w1) ^ hi.w1)
+                | ((ancestor_bloom.w2 & hi.w2) ^ hi.w2)
+                | ((ancestor_bloom.w3 & hi.w3) ^ hi.w3)) != 0u64
+            {
+                continue
+            }
         }
         let si = entry.sheet_idx.to_u64()
         let ri = entry.rule_idx.to_u64()
@@ -1903,7 +2009,7 @@ priv fn match_index_for_host(
 ) {
     if index.host_bucket.is_empty() { return }
     eval_index_bucket(
-        dom, id, false, std.u64.MAX, sheets, index, index.host_bucket, context_rank, match_ctx,
+        dom, id, false, AncestorBloomMask.all_ones(), sheets, index, index.host_bucket, context_rank, match_ctx,
         containers, media, false,
         mut matched, mut matched_before, mut matched_after, mut matched_first_line,
     )
@@ -1915,7 +2021,7 @@ priv fn match_index_for_element(
     el: html.ElementData,
     id_attr_idx: Option<u64>,
     class_attr_idx: Option<u64>,
-    ancestor_bloom: u64,
+    ancestor_bloom: AncestorBloomMask,
     sheets: Vec<Stylesheet>,
     index: RuleIndex,
     context_rank: u8,
@@ -1927,20 +2033,24 @@ priv fn match_index_for_element(
     mut matched_before: Vec<MatchedRule>,
     mut matched_after: Vec<MatchedRule>,
     mut matched_first_line: Vec<MatchedRule>,
-) -> u64 {
+) -> AncestorBloomMask {
     if index.entries.is_empty() {
-        return 0u64
+        return AncestorBloomMask.empty()
     }
     let need_bloom = index.has_ancestor_bloom_rules && dom.nodes[id.index()].first_child.is_some()
-    let self_bloom: u64 = if need_bloom {
-        let sb = bloom_bits_str('t', el.tag, true)
+    let self_bloom = if need_bloom {
+        let sb = bloom_mask_str('t', el.tag, true)
         if id_attr_idx is .Some(ii) {
-            sb | bloom_bits_str('#', el.attrs[ii].value, false)
-        } else {
-            sb
+            sb = sb.union(bloom_mask_str('#', el.attrs[ii].value, false))
         }
+        if index.has_ancestor_attr_bloom {
+            for ai in 0..el.attrs.len() {
+                sb = sb.union(bloom_mask_str('@', el.attrs[ai].name, true))
+            }
+        }
+        sb
     } else {
-        0u64
+        AncestorBloomMask.empty()
     }
     let is_html_ns = is_html_namespace(el.r#namespace)
 
@@ -1971,7 +2081,7 @@ priv fn match_index_for_element(
             let start = k
             while k < cn && !is_ws(cb[k]) { k += 1 }
             if need_bloom {
-                self_bloom = self_bloom | bloom_bits_bytes('.', cb, start, k, false)
+                self_bloom = self_bloom.union(bloom_mask_bytes('.', cb, start, k, false))
             }
             if has_cls_buckets {
                 let dup = for si in 0..seen_spans.len() {
@@ -2077,7 +2187,7 @@ priv fn match_index_for_element(
 @derive(Copy)
 priv struct ScopeStackItem {
     id: html.NodeId
-    ancestor_bloom: u64
+    ancestor_bloom: AncestorBloomMask
     from_start: i64
     from_end: i64
     container_depth: u32 = 0
@@ -2086,7 +2196,7 @@ priv struct ScopeStackItem {
 priv fn push_children_with_sib_indices(
     dom: html.Arena,
     parent_idx: u64,
-    child_bloom: u64,
+    child_bloom: AncestorBloomMask,
     child_container_depth: u32,
     need_sib_indices: bool,
     mut stack: Vec<ScopeStackItem>,
@@ -2179,7 +2289,7 @@ pub fn match_selector_batch_indexed(
     let root = html.ROOT_NODE
     let stack: Vec<ScopeStackItem> = []
     push_children_with_sib_indices(
-        dom, root.index(), 0u64, 0, index.has_ancestor_pseudo_or_sibling, mut stack,
+        dom, root.index(), AncestorBloomMask.empty(), 0, index.has_ancestor_pseudo_or_sibling, mut stack,
     )
     let seen_spans: Vec<(u64, u64)> = []
     let matched: Vec<MatchedRule> = []
@@ -2217,7 +2327,7 @@ pub fn match_selector_batch_indexed(
                 empty_containers, default_media,
                 mut seen_spans, mut matched, mut dummy_b, mut dummy_a, mut dummy_f,
             )
-            next_bloom = item.ancestor_bloom | self_bloom
+            next_bloom = item.ancestor_bloom.union(self_bloom)
             for mr in matched {
                 let packed: u64 = (std.num.min(mr.spec_id.to_u64(), 65535) << 32)
                     | (std.num.min(mr.spec_class.to_u64(), 65535) << 16)
