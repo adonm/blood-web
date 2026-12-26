@@ -1410,7 +1410,22 @@ priv fn dom_select_selected_value(dom: html.Arena, select_nid: html.NodeId) -> s
 
 priv fn s20_face_is_invalid(vm: Vm, dom: html.Arena, cn: html.NodeId) -> Option<bool> {
     if !s12_ei_is_form_associated(vm, dom, cn) { return .None }
-    let will_val = !(dom.get_element_attr(cn, "disabled").is_some()
+    let st = ce_el_state(dom, cn)
+    if st != 2 && st != 3 { return .None }
+    // HTML spec: barred from constraint validation if disabled, readonly, or has a <datalist> ancestor
+    let in_datalist = false
+    let dl_cur = dom.nodes[cn.index()].parent
+    let dl_g: u32 = 0
+    while dl_cur is .Some(dp) && dl_g < 128 {
+        dl_g += 1
+        if dp.index() < dom.nodes.len() && dom.tag_of(dp) == .Some("datalist") {
+            in_datalist = true
+            break
+        }
+        dl_cur = if dp.index() < dom.nodes.len() { dom.nodes[dp.index()].parent } else { .None }
+    }
+    let will_val = !(in_datalist
+        || dom.get_element_attr(cn, "disabled").is_some()
         || dom.get_element_attr(cn, "readonly").is_some()
         || s13_is_disabled_form_control(dom, cn))
     if !will_val { return .None }
@@ -1497,6 +1512,63 @@ priv fn dom_element_is_invalid_for_selector(vm: Vm, dom: html.Arena, nid: html.N
     if !dom_element_will_validate(dom, nid) { return .None }
     let (vmis, tmis, pmis, runder, rover, cerr) = dom_compute_validity_flags(vm, dom, nid)
     .Some(vmis || tmis || pmis || runder || rover || cerr)
+}
+
+priv fn s20_is_submit_button_for_form(vm: Vm, dom: html.Arena, nid: html.NodeId) -> bool {
+    if nid.index() >= dom.nodes.len() { return false }
+    let .Element(el) = dom.nodes[nid.index()].kind else { return false }
+    let t = std.text.ascii_lower_str(el.tag)
+    if t == "button" {
+        let bt = std.text.ascii_lower_str((el.attr("type") ?? "submit").trim())
+        return bt.is_empty() || bt == "submit" || (bt != "button" && bt != "reset")
+    }
+    if t == "input" {
+        let it = std.text.ascii_lower_str((el.attr("type") ?? "text").trim())
+        return it == "submit" || it == "image"
+    }
+    if ce_el_state(dom, nid) == 2 && s12_ei_is_form_associated(vm, dom, nid) {
+        if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
+            return vm.heap.get_own_prop(ep, "\0ce_submit_behavior") is .Some(.Object(_))
+        }
+    }
+    false
+}
+
+priv fn s20_matches_default_pseudo(vm: Vm, dom: html.Arena, nid: html.NodeId) -> bool {
+    if nid.index() >= dom.nodes.len() { return false }
+    let .Element(el) = dom.nodes[nid.index()].kind else { return false }
+    let t = std.text.ascii_lower_str(el.tag)
+    if t == "option" {
+        return el.attr("selected").is_some()
+    }
+    if t == "input" {
+        let it = std.text.ascii_lower_str((el.attr("type") ?? "text").trim())
+        if it == "checkbox" || it == "radio" {
+            return el.attr("checked").is_some()
+        }
+    }
+    if !s20_is_submit_button_for_form(vm, dom, nid) { return false }
+    let .Some(form_nid) = s13_find_form_owner(vm, dom, nid) else { return false }
+    let root = dom_get_root_node(vm, dom, form_nid, false)
+    // HTML spec: :default matches the FIRST submit button in tree order with the same form owner!
+    let stack: Vec<html.NodeId> = [root]
+    let g: u32 = 0
+    while !stack.is_empty() && g < 32768 {
+        g += 1
+        let last = stack.len() - 1
+        let cur = stack[last]
+        stack.truncate(last)
+        if cur.index() >= dom.nodes.len() { continue }
+        if dom.nodes[cur.index()].kind is .Element(_) {
+            if s20_is_submit_button_for_form(vm, dom, cur) && s13_find_form_owner(vm, dom, cur) == .Some(form_nid) {
+                return cur == nid
+            }
+        }
+        let kids = dom.children_ids(cur)
+        let ki = kids.len()
+        while ki > 0 { ki -= 1; stack.push(kids[ki]) }
+    }
+    false
 }
 
 priv fn dom_element_effective_lang(vm: Vm, dom: html.Arena, nid: html.NodeId) -> Option<str> {
@@ -1629,6 +1701,9 @@ priv fn dom_style_matches(
     }
     if trimmed == ":valid" {
         return dom_element_is_invalid_for_selector(vm, dom, nid) == .Some(false)
+    }
+    if trimmed == ":default" {
+        return s20_matches_default_pseudo(vm, dom, nid)
     }
     if trimmed == ":disabled" || trimmed == ":enabled" {
         if nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el) {
@@ -2129,7 +2204,6 @@ priv fn dataset_keys(dom: html.Arena, nid: html.NodeId) -> Vec<str> {
 // --- Constraint Validation (`el.validity` / `checkValidity` / `willValidate`) ---
 
 priv fn is_boolean_reflected_attr(prop: str) -> Option<str> {
-    if prop == "disabled" { return .Some("disabled") }
     if prop == "checked" { return .Some("checked") }
     if prop == "required" { return .Some("required") }
     if prop == "readOnly" { return .Some("readonly") }
@@ -3152,20 +3226,26 @@ priv fn dom_get_or_create_iframe_ctx(
         dom.append_child(html_nid, body_nid)
     }
 
+    let parent_win: ObjId = match vm.heap.get_own_prop(init_doc_oid, "\0default_view") {
+        .Some(.Object(pw)) => pw
+        _ => vm.global_obj
+    }
     let (win_oid, renv) = create_isolated_realm(mut vm)
     vm.heap.set_proto(win_oid, .Some(vm.event_target_proto))
     vm.heap.set_prop(win_oid, "document", .Object(doc_oid))
     vm.heap.set_prop(win_oid, "window", .Object(win_oid))
     vm.heap.set_prop(win_oid, "self", .Object(win_oid))
     vm.heap.set_prop(win_oid, "frames", .Object(win_oid))
-    vm.heap.set_prop(win_oid, "parent", .Object(vm.global_obj))
+    vm.heap.set_prop(win_oid, "parent", .Object(parent_win))
     vm.heap.set_prop(win_oid, "top", .Object(vm.global_obj))
+    vm.heap.set_prop(win_oid, "frameElement", .DomNode(iframe_nid))
     vm.heap.env_define(renv, "document", .Object(doc_oid))
     vm.heap.env_define(renv, "window", .Object(win_oid))
     vm.heap.env_define(renv, "self", .Object(win_oid))
     vm.heap.env_define(renv, "frames", .Object(win_oid))
-    vm.heap.env_define(renv, "parent", .Object(vm.global_obj))
+    vm.heap.env_define(renv, "parent", .Object(parent_win))
     vm.heap.env_define(renv, "top", .Object(vm.global_obj))
+    vm.heap.env_define(renv, "frameElement", .DomNode(iframe_nid))
     let if_name = dom.get_element_attr(iframe_nid, "name") ?? ""
     vm.heap.set_prop(win_oid, "name", .Str(vm.heap.alloc_str(if_name)))
     vm.heap.env_define(renv, "name", .Str(vm.heap.alloc_str(if_name)))
@@ -3268,17 +3348,41 @@ priv fn dom_get_or_create_iframe_ctx(
     vm.heap.set_prop(doc_oid, "\0iframe_css_style_rule_proto", .Object(if_csr_proto))
     vm.heap.set_prop(win_oid, "CSSStyleRule", .Function(if_csr_ctor))
     vm.heap.env_define(renv, "CSSStyleRule", .Function(if_csr_ctor))
+    // Per-realm CSSStyleDeclaration constructor/prototype for getComputedStyle.call(otherWin, el)
+    let base_cs_proto: Option<ObjId> = .Some(vm.computed_style_proto ?? vm.css_style_proto)
+    let if_csd_proto = vm.heap.alloc_object_with_proto(base_cs_proto)
+    let if_csd_ctor = vm.heap.alloc_native_fn_meta(NAT_DOM_ILLEGAL_CTOR, "CSSStyleDeclaration", 0, true)
+    let if_csd_cprops = vm.heap.ensure_fn_props(if_csd_ctor)
+    vm.heap.set_prop(if_csd_cprops, "prototype", .Object(if_csd_proto))
+    vm.heap.set_prop(if_csd_proto, "constructor", .Function(if_csd_ctor))
+    vm.heap.set_prop(win_oid, "\0realm_css_style_proto", .Object(if_csd_proto))
+    vm.heap.set_prop(win_oid, "CSSStyleDeclaration", .Function(if_csd_ctor))
+    vm.heap.env_define(renv, "CSSStyleDeclaration", .Function(if_csd_ctor))
+    let win_open_fn = vm.heap.alloc_bound_native_fn(NAT_S14_EVENT_TIMESTAMP_GET, "open", .Some(.Str(vm.heap.alloc_str("\0s20_win_open"))))
+    let win_close_fn = vm.heap.alloc_bound_native_fn(NAT_S14_EVENT_TIMESTAMP_GET, "close", .Some(.Str(vm.heap.alloc_str("\0s20_win_close"))))
+    vm.heap.set_prop(win_oid, "open", .Function(win_open_fn))
+    vm.heap.env_define(renv, "open", .Function(win_open_fn))
+    vm.heap.set_prop(win_oid, "close", .Function(win_close_fn))
+    vm.heap.env_define(renv, "close", .Function(win_close_fn))
+    if vm.heap.env_get(vm.global_env, "HTMLSubmitButtonBehavior") is .Some(sbf) {
+        vm.heap.set_prop(win_oid, "HTMLSubmitButtonBehavior", sbf)
+        vm.heap.env_define(renv, "HTMLSubmitButtonBehavior", sbf)
+    }
     install_web_streams_in_realm(mut vm, win_oid, renv, mut dom, true)
     // Per-realm Request / Response constructors so new otherRealm.Response(...) tracks its realm
     if vm.heap.env_get(vm.global_env, "Response") is .Some(.Function(res_fn)) {
         let res_copy = vm.heap.alloc_native_fn_meta(NAT_RESPONSE_CTOR, "Response", 0, true)
         let res_props = vm.heap.ensure_fn_props(res_copy)
         let src_props = vm.heap.ensure_fn_props(res_fn)
-        for k in ["prototype", "error", "redirect", "json"] {
+        for k in ["prototype", "error", "json"] {
             if vm.heap.get_own_prop(src_props, k) is .Some(kv) {
                 vm.heap.set_prop(res_props, k, kv)
             }
         }
+        let redir_fn = vm.heap.alloc_native_fn_meta(NAT_FETCH_RES_REDIRECT_STATIC, "redirect", 1, false)
+        let redir_props = vm.heap.ensure_fn_props(redir_fn)
+        vm.heap.set_prop(redir_props, "\0ctor_realm", .Object(win_oid))
+        vm.heap.set_prop(res_props, "redirect", .Function(redir_fn))
         vm.heap.set_prop(res_props, "\0ctor_realm", .Object(win_oid))
         vm.heap.set_prop(win_oid, "Response", .Function(res_copy))
         vm.heap.env_define(renv, "Response", .Function(res_copy))
@@ -5059,7 +5163,9 @@ priv fn call_dom_native(
                     let closed_det = s14_ensure_details_exclusivity_pre(mut vm, mut dom, added)
                     for a_id in added {
                         s14_record_pref_sheet_title(mut vm, dom, a_id)
-                        ce_upgrade_subtree(mut vm, mut dom, a_id, true)?
+                    }
+                    ce_upgrade_subtrees(mut vm, mut dom, added, true)?
+                    for a_id in added {
                         s12_schedule_iframes_in_subtree(mut vm, mut dom, a_id)
                     }
                     s14_finish_details_exclusivity(mut vm, mut dom, closed_det)?
@@ -5156,7 +5262,9 @@ priv fn call_dom_native(
                     let closed_det = s14_ensure_details_exclusivity_pre(mut vm, mut dom, added)
                     for a_id in added {
                         s14_record_pref_sheet_title(mut vm, dom, a_id)
-                        ce_upgrade_subtree(mut vm, mut dom, a_id, true)?
+                    }
+                    ce_upgrade_subtrees(mut vm, mut dom, added, true)?
+                    for a_id in added {
                         s12_schedule_iframes_in_subtree(mut vm, mut dom, a_id)
                     }
                     s14_finish_details_exclusivity(mut vm, mut dom, closed_det)?
@@ -6092,8 +6200,8 @@ priv fn call_dom_native(
                 if dom_is_shadow_connected(vm, dom, nid) {
                     s14_post_insertion_steps(mut vm, mut dom, nid, valid, has_dom)?
                     let closed_det = s14_ensure_details_exclusivity_pre(mut vm, mut dom, valid)
+                    ce_upgrade_subtrees(mut vm, mut dom, valid, true)?
                     for n in valid {
-                        ce_upgrade_subtree(mut vm, mut dom, n, true)?
                         s12_schedule_iframes_in_subtree(mut vm, mut dom, n)
                     }
                     s14_finish_details_exclusivity(mut vm, mut dom, closed_det)?
@@ -6142,8 +6250,8 @@ priv fn call_dom_native(
                     dom_schedule_style_load_events(mut vm, dom, valid)
                     s14_post_insertion_steps(mut vm, mut dom, nid, valid, has_dom)?
                     let closed_det = s14_ensure_details_exclusivity_pre(mut vm, mut dom, valid)
+                    ce_upgrade_subtrees(mut vm, mut dom, valid, true)?
                     for n in valid {
-                        ce_upgrade_subtree(mut vm, mut dom, n, true)?
                         s12_schedule_iframes_in_subtree(mut vm, mut dom, n)
                     }
                     s14_finish_details_exclusivity(mut vm, mut dom, closed_det)?

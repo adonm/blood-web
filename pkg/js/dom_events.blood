@@ -1065,6 +1065,9 @@ priv fn drain_microtasks_fetch(
                 if handler is .Some(cb_r) { vm.gc_active_roots.push(cb_r) }
                 match handler {
                     .Some(cb) => {
+                        let prev_pr_rg = vm.current_realm_global
+                        let cb_pr_rg = s14_value_realm_global(vm, cb)
+                        if cb_pr_rg != vm.global_obj { vm.current_realm_global = .Some(cb_pr_rg) }
                         let res: Result<Value, ExecError> = if cb is .Function(cfid) && vm.realm_by_env.is_empty() && vm.call_depth < MAX_CALL_DEPTH {
                             let fidx = cfid.raw.to_u64()
                             if fidx < vm.heap.functions.len()
@@ -1094,6 +1097,7 @@ priv fn drain_microtasks_fetch(
                         } else {
                             try invoke_value(mut vm, cb, .Undefined, [settled_val], mut dom, has_dom)
                         }
+                        vm.current_realm_global = prev_pr_rg
                         match move res {
                             .Ok(v) => {
                                 let rres = try resolve_promise_vm(mut vm, child, v, mut dom, has_dom)
@@ -1186,12 +1190,125 @@ priv fn drain_microtasks_fetch(
             }
         }
     }
+    if has_dom {
+        s20_sync_viewport_scroll_snap_and_events(mut vm, mut dom)
+    }
     if has_dom && vm.dom_mutation_epoch > 0
         && (vm.tr_last_sync_epoch != .Some(vm.dom_mutation_epoch) || vm.anim_last_sync_epoch != .Some(vm.dom_mutation_epoch))
     {
         css_sync_transitions_all(mut vm, dom)
         s16_sync_subroot_transitions(mut vm, dom)
         s13_sync_css_animations_lifecycle(mut vm, dom)
+    }
+}
+
+priv fn s20_sync_viewport_scroll_snap_and_events(mut vm: Vm, mut dom: html.Arena) {
+    let last_sx = (vm.heap.get_own_prop(vm.global_obj, "\0s20_last_vp_sx") ?? .Number(0.0)).to_number(vm.heap)
+    let last_sy = (vm.heap.get_own_prop(vm.global_obj, "\0s20_last_vp_sy") ?? .Number(0.0)).to_number(vm.heap)
+    if vm.scroll_x == last_sx && vm.scroll_y == last_sy {
+        return
+    }
+    // Do not snap or emit premature scroll/scrollend while a smooth viewport scroll is in progress
+    if dom_find_first_tag_in(dom, html.ROOT_NODE, "html") is .Some(hn_chk) {
+        if vm.node_extra_props.lookup(hn_chk.raw) is .Some(ep_chk) {
+            if vm.heap.get_own_prop(ep_chk, "\0smooth_pending") == .Some(.Bool(true)) {
+                vm.heap.set_prop(vm.global_obj, "\0s20_last_vp_sx", .Number(vm.scroll_x))
+                vm.heap.set_prop(vm.global_obj, "\0s20_last_vp_sy", .Number(vm.scroll_y))
+                return
+            }
+        }
+    }
+    // CSS Scroll Snap: snap viewport scroll offset if :root has mandatory scroll-snap-type
+    if dom_find_first_tag_in(dom, html.ROOT_NODE, "html") is .Some(html_nid) {
+        let sst = std.text.ascii_lower_str(compute_element_css_prop(vm, dom, html_nid, .None, "scroll-snap-type").trim())
+        if sst.contains("mandatory") {
+            let wm = std.text.ascii_lower_str(compute_element_css_prop(vm, dom, html_nid, .None, "writing-mode").trim())
+            let is_vert = wm == "vertical-rl" || wm == "vertical-lr" || wm == "sideways-rl" || wm == "sideways-lr"
+            let snap_y = sst.starts_with("y") || sst.starts_with("both") || (sst.starts_with("block") && !is_vert) || (sst.starts_with("inline") && is_vert)
+            let snap_x = sst.starts_with("x") || sst.starts_with("both") || (sst.starts_with("inline") && !is_vert) || (sst.starts_with("block") && is_vert)
+            let rules = collect_document_css_rules_for_root(vm, dom, html.ROOT_NODE)
+            let hm = dom_compute_element_metrics_mut(mut vm, dom, html_nid)
+            let max_y = std.f64.max(0.0, hm.scroll_height.to_f64() - vm.viewport_height)
+            let max_x = std.f64.max(0.0, hm.scroll_width.to_f64() - vm.viewport_width)
+            if snap_y && vm.scroll_y != last_sy {
+                let best_y: Option<f64> = .None
+                let best_dist = 1.0e18
+                let stack: Vec<html.NodeId> = [html_nid]
+                let guard: u32 = 0
+                while !stack.is_empty() && guard < 512 {
+                    guard += 1
+                    let last = stack.len() - 1
+                    let cur = stack[last]
+                    stack.truncate(last)
+                    if cur != html_nid && cur.index() < dom.nodes.len() && dom.nodes[cur.index()].kind is .Element(_) {
+                        let cm = css_collect_element_cascaded_map(dom, cur, .None, rules)
+                        let ssa = std.text.ascii_lower_str((cm.lookup("scroll-snap-align") ?? "none").trim())
+                        if ssa.contains("start") || ssa.contains("center") || ssa.contains("end") {
+                            let m = dom_compute_element_metrics_mut(mut vm, dom, cur)
+                            let cand = std.f64.round(m.y.to_f64())
+                            let cl = if cand < 0.0 { 0.0 } else if max_y > 0.0 && cand > max_y { max_y } else { cand }
+                            let dist = std.f64.abs(cl - vm.scroll_y)
+                            if dist < best_dist {
+                                best_dist = dist
+                                best_y = .Some(cl)
+                            }
+                        }
+                    }
+                    let kids = dom.children_ids(cur)
+                    let ki = kids.len()
+                    while ki > 0 { ki -= 1; stack.push(kids[ki]) }
+                }
+                if best_y is .Some(sy_snapped) && sy_snapped != vm.scroll_y {
+                    vm.scroll_y = sy_snapped
+                    vm.heap.env_define(vm.global_env, "scrollY", .Number(vm.scroll_y))
+                    vm.heap.env_define(vm.global_env, "pageYOffset", .Number(vm.scroll_y))
+                    dom.scroll_states.insert(html_nid.raw, (vm.scroll_x, vm.scroll_y, 0.0, 0.0))
+                    vm.dom_mutation_epoch += 1
+                }
+            }
+            if snap_x && vm.scroll_x != last_sx {
+                let best_x: Option<f64> = .None
+                let best_dist = 1.0e18
+                let stack: Vec<html.NodeId> = [html_nid]
+                let guard: u32 = 0
+                while !stack.is_empty() && guard < 512 {
+                    guard += 1
+                    let last = stack.len() - 1
+                    let cur = stack[last]
+                    stack.truncate(last)
+                    if cur != html_nid && cur.index() < dom.nodes.len() && dom.nodes[cur.index()].kind is .Element(_) {
+                        let cm = css_collect_element_cascaded_map(dom, cur, .None, rules)
+                        let ssa = std.text.ascii_lower_str((cm.lookup("scroll-snap-align") ?? "none").trim())
+                        if ssa.contains("start") || ssa.contains("center") || ssa.contains("end") {
+                            let m = dom_compute_element_metrics_mut(mut vm, dom, cur)
+                            let cand = std.f64.round(m.x.to_f64())
+                            let cl = if cand < 0.0 { 0.0 } else if max_x > 0.0 && cand > max_x { max_x } else { cand }
+                            let dist = std.f64.abs(cl - vm.scroll_x)
+                            if dist < best_dist {
+                                best_dist = dist
+                                best_x = .Some(cl)
+                            }
+                        }
+                    }
+                    let kids = dom.children_ids(cur)
+                    let ki = kids.len()
+                    while ki > 0 { ki -= 1; stack.push(kids[ki]) }
+                }
+                if best_x is .Some(sx_snapped) && sx_snapped != vm.scroll_x {
+                    vm.scroll_x = sx_snapped
+                    vm.heap.env_define(vm.global_env, "scrollX", .Number(vm.scroll_x))
+                    vm.heap.env_define(vm.global_env, "pageXOffset", .Number(vm.scroll_x))
+                    dom.scroll_states.insert(html_nid.raw, (vm.scroll_x, vm.scroll_y, 0.0, 0.0))
+                    vm.dom_mutation_epoch += 1
+                }
+            }
+        }
+    }
+    let changed_after_snap = vm.scroll_x != last_sx || vm.scroll_y != last_sy
+    vm.heap.set_prop(vm.global_obj, "\0s20_last_vp_sx", .Number(vm.scroll_x))
+    vm.heap.set_prop(vm.global_obj, "\0s20_last_vp_sy", .Number(vm.scroll_y))
+    if changed_after_snap {
+        s13_queue_scroll_event(mut vm, html.ROOT_NODE)
     }
 }
 
@@ -1571,6 +1688,10 @@ priv fn tick_event_loop_fetch(
                         .Err(.VmError(e)) => errors.push(e.message())
                         .Err(.JsThrow(thrown)) => errors.push(format_uncaught(vm.heap, thrown))
                     }
+                    let mt_b = try drain_microtasks_fetch(mut vm, mut dom, true)
+                    if mt_b is .Err(e) {
+                        errors.push(e.message())
+                    }
                 }
             }
         }
@@ -1590,7 +1711,11 @@ priv fn tick_event_loop_fetch(
             }
             let cb = vm.raf_tasks[i].callback
             fired_raf += 1
+            let prev_raf_rg = vm.current_realm_global
+            let cb_raf_rg = s14_value_realm_global(vm, cb)
+            if cb_raf_rg != vm.global_obj { vm.current_realm_global = .Some(cb_raf_rg) }
             let res = try invoke_value(mut vm, cb, .Undefined, [ts_val], mut dom, true)
+            vm.current_realm_global = prev_raf_rg
             match move res {
                 .Ok(_) => {}
                 .Err(.VmError(e)) => {
@@ -2399,21 +2524,34 @@ priv fn dom_dispatch_event(
     let initial_cp = s12_build_composed_path_for(mut vm, dom, path_entries, include_window, .Some(target))
     vm.heap.set_prop(ev_oid, "\0composedPath", .Array(initial_cp))
 
-    // CSSOM View: compute MouseEvent offsetX/offsetY relative to target element's padding edge.
-    if has_dom && s12_is_mouse_event_obj(vm, ev_oid) && target.index() < dom.nodes.len() && dom.nodes[target.index()].kind is .Element(_) {
-        let cx = vm.heap.get_prop(ev_oid, "clientX").to_number(vm.heap)
-        let cy = vm.heap.get_prop(ev_oid, "clientY").to_number(vm.heap)
-        let (tx, ty, _, _) = s12_element_client_rect(mut vm, dom, target)
-        let tm = dom_compute_element_metrics_mut(mut vm, dom, target)
-        let ox = cx - (tx + tm.client_left.to_f64())
-        let oy = cy - (ty + tm.client_top.to_f64())
-        vm.heap.set_prop(ev_oid, "offsetX", .Number(ox))
-        vm.heap.set_prop(ev_oid, "offsetY", .Number(oy))
+    // CSSOM View: compute MouseEvent offsetX/offsetY relative to target element's padding edge
+    // (or containing block's padding edge for inline elements), recomputed per shadow retarget!
+    let is_mouse_ev = has_dom && s12_is_mouse_event_obj(vm, ev_oid)
+    if is_mouse_ev {
+        s20_set_mouse_offset_coords(mut vm, dom, ev_oid, target)
     }
 
     // Pre-click activation behavior for MouseEvent("click")
     let click_act_target: Option<html.NodeId> = if has_dom && ev_type == "click" && s12_is_mouse_event_obj(vm, ev_oid) {
-        s12_find_click_activation_target(dom, path_entries, bubbles)
+        match s12_find_click_activation_target(dom, path_entries, bubbles) {
+            .Some(an) => .Some(an)
+            .None => {
+                // Also recognize upgraded form-associated custom elements with HTMLSubmitButtonBehavior
+                let limit = if bubbles { path_entries.len() } else if path_entries.is_empty() { 0u64 } else { 1u64 }
+                for pi in 0..limit {
+                    let pn = path_entries[pi].node
+                    if vm.node_extra_props.lookup(pn.raw) is .Some(pep)
+                        && vm.heap.get_own_prop(pep, "\0ce_submit_behavior") is .Some(.Object(_))
+                        && ce_el_state(dom, pn) == 2
+                        && s12_ei_is_form_associated(vm, dom, pn)
+                    {
+                        break .Some(pn)
+                    }
+                } else {
+                    .None
+                }
+            }
+        }
     } else {
         .None
     }
@@ -2497,6 +2635,7 @@ priv fn dom_dispatch_event(
                 if once { dom_remove_exact_listener(mut vm, node, ev_type, cb, true) }
                 vm.heap.set_prop(ev_oid, "target", eff_t_val)
                 vm.heap.set_prop(ev_oid, "srcElement", eff_t_val)
+                if is_mouse_ev { s20_set_mouse_offset_coords(mut vm, dom, ev_oid, entry.target) }
                 if eff_rel_val is .Some(rv) { vm.heap.set_prop(ev_oid, "relatedTarget", rv) }
                 if orig_src_nid is .Some(sn) {
                     vm.heap.set_prop(ev_oid, "source", dom_node_to_js_value(vm, s12_retarget_against(vm, dom, sn, node)))
@@ -2633,6 +2772,7 @@ priv fn dom_dispatch_event(
                     if once { dom_remove_exact_listener(mut vm, node, b_eff_type, cb, false) }
                     vm.heap.set_prop(ev_oid, "target", eff_t_val)
                     vm.heap.set_prop(ev_oid, "srcElement", eff_t_val)
+                    if is_mouse_ev { s20_set_mouse_offset_coords(mut vm, dom, ev_oid, entry.target) }
                     if eff_rel_val is .Some(rv) { vm.heap.set_prop(ev_oid, "relatedTarget", rv) }
                 if orig_src_nid is .Some(sn) {
                     vm.heap.set_prop(ev_oid, "source", dom_node_to_js_value(vm, s12_retarget_against(vm, dom, sn, node)))
@@ -2650,6 +2790,7 @@ priv fn dom_dispatch_event(
                     let phase = if node == entry.target { 2.0 } else { 3.0 }
                     vm.heap.set_prop(ev_oid, "target", eff_t_val)
                     vm.heap.set_prop(ev_oid, "srcElement", eff_t_val)
+                    if is_mouse_ev { s20_set_mouse_offset_coords(mut vm, dom, ev_oid, entry.target) }
                     if eff_rel_val is .Some(rv) { vm.heap.set_prop(ev_oid, "relatedTarget", rv) }
                 if orig_src_nid is .Some(sn) {
                     vm.heap.set_prop(ev_oid, "source", dom_node_to_js_value(vm, s12_retarget_against(vm, dom, sn, node)))
@@ -3709,7 +3850,8 @@ priv fn call_phase12_native(
         let data = structured_clone_val(mut vm, args[0], mut seen, 0)?
         let origin = vm.heap.get_prop(vm.location_obj, "origin").to_display(vm.heap)
         let ev_oid = make_message_event_object(mut vm, "message", data, origin, "", true)
-        vm.heap.set_prop(ev_oid, "source", .Object(vm.global_obj))
+        let src_win = vm.current_realm_global ?? vm.global_obj
+        vm.heap.set_prop(ev_oid, "source", .Object(src_win))
         enqueue_message_dispatch_timer(mut vm, target_oid, ev_oid)
         return .Some(.Undefined)
     }
@@ -3718,6 +3860,8 @@ priv fn call_phase12_native(
         if fidx < vm.heap.functions.len() && vm.heap.functions[fidx].bound_data is .Some(.Object(holder)) {
             if vm.heap.get_own_prop(holder, "\0target") is .Some(.Object(toid)) {
                 if vm.heap.get_own_prop(holder, "\0event") is .Some(.Object(eoid)) {
+                    let prev_msg_rg = vm.current_realm_global
+                    if toid != vm.global_obj { vm.current_realm_global = .Some(toid) }
                     let _ = obj_dispatch_event(mut vm, toid, [.Object(eoid)], mut dom, has_dom)?
                     let onmsg = if toid == vm.global_obj {
                         let p = vm.heap.get_prop(toid, "onmessage")
@@ -3732,6 +3876,7 @@ priv fn call_phase12_native(
                     if onmsg is .Function(_) || is_callable_proxy(vm, onmsg) {
                         invoke_event_listener(mut vm, onmsg, .Object(toid), .Object(eoid), mut dom, has_dom)?
                     }
+                    vm.current_realm_global = prev_msg_rg
                 }
             }
         }
@@ -3796,21 +3941,33 @@ priv fn call_phase12_native(
             let rules = collect_document_css_rules_for_root(vm, dom, root)
             let disp = compute_element_css_prop_inner(vm, dom, nid, .None, "display", rules, 0)
             if disp != "none" {
-                let m = dom_compute_element_metrics_mut(mut vm, dom, nid)
-                let vx = m.x.to_f64() - vm.scroll_x
-                let vy = m.y.to_f64() - vm.scroll_y
-                let w = m.width.to_f64()
-                let h = m.height.to_f64()
-                let rect = vm.heap.alloc_object()
-                vm.heap.set_prop(rect, "x", .Number(vx))
-                vm.heap.set_prop(rect, "y", .Number(vy))
-                vm.heap.set_prop(rect, "width", .Number(w))
-                vm.heap.set_prop(rect, "height", .Number(h))
-                vm.heap.set_prop(rect, "top", .Number(vy))
-                vm.heap.set_prop(rect, "left", .Number(vx))
-                vm.heap.set_prop(rect, "right", .Number(vx + w))
-                vm.heap.set_prop(rect, "bottom", .Number(vy + h))
-                rects.push(.Object(rect))
+                let split_rects = s20_split_inline_client_rects(mut vm, dom, nid, disp, rules)
+                if !split_rects.is_empty() {
+                    for (vx, vy, w, h) in split_rects {
+                        let rect = vm.heap.alloc_object()
+                        vm.heap.set_prop(rect, "x", .Number(vx))
+                        vm.heap.set_prop(rect, "y", .Number(vy))
+                        vm.heap.set_prop(rect, "width", .Number(w))
+                        vm.heap.set_prop(rect, "height", .Number(h))
+                        vm.heap.set_prop(rect, "top", .Number(vy))
+                        vm.heap.set_prop(rect, "left", .Number(vx))
+                        vm.heap.set_prop(rect, "right", .Number(vx + w))
+                        vm.heap.set_prop(rect, "bottom", .Number(vy + h))
+                        rects.push(.Object(rect))
+                    }
+                } else {
+                    let (vx, vy, w, h) = s12_element_client_rect(mut vm, dom, nid)
+                    let rect = vm.heap.alloc_object()
+                    vm.heap.set_prop(rect, "x", .Number(vx))
+                    vm.heap.set_prop(rect, "y", .Number(vy))
+                    vm.heap.set_prop(rect, "width", .Number(w))
+                    vm.heap.set_prop(rect, "height", .Number(h))
+                    vm.heap.set_prop(rect, "top", .Number(vy))
+                    vm.heap.set_prop(rect, "left", .Number(vx))
+                    vm.heap.set_prop(rect, "right", .Number(vx + w))
+                    vm.heap.set_prop(rect, "bottom", .Number(vy + h))
+                    rects.push(.Object(rect))
+                }
             }
         }
         let aid = vm.heap.alloc_array_with(move rects)
@@ -3965,8 +4122,6 @@ priv fn call_phase12_native(
                 let mid_y = (cur_y + cy) * 0.5
                 vm.el_scroll_left.insert(nid.raw, mid_x)
                 vm.el_scroll_top.insert(nid.raw, mid_y)
-                vm.heap.set_prop(ep_s, "scrollLeft", .Number(mid_x))
-                vm.heap.set_prop(ep_s, "scrollTop", .Number(mid_y))
                 dom.scroll_states.insert(nid.raw, (mid_x, mid_y, 0.0, 0.0))
                 vm.heap.set_prop(ep_s, "\0smooth_pending", .Bool(true))
                 s13_queue_scroll_event(mut vm, nid)
@@ -3975,8 +4130,6 @@ priv fn call_phase12_native(
                 vm.heap.set_prop(ep_s, "\0smooth_pending", .Bool(false))
                 vm.el_scroll_left.insert(nid.raw, cx)
                 vm.el_scroll_top.insert(nid.raw, cy)
-                vm.heap.set_prop(ep_s, "scrollLeft", .Number(cx))
-                vm.heap.set_prop(ep_s, "scrollTop", .Number(cy))
                 let (_, _, old_dx, old_dy) = dom.scroll_states.lookup(nid.raw) ?? (0.0, 0.0, 0.0, 0.0)
                 let (rec_dx, rec_dy): (f64, f64) = if native_id == NAT_EL_SCROLL_BY {
                     let ddx = cx - cur_x
@@ -4072,12 +4225,12 @@ priv fn call_phase12_native(
         vm.heap.set_prop(oid, "\0sheet_ctor_doc", .Object(ctor_doc))
         let empty = vm.heap.alloc_str("")
         vm.heap.set_prop(oid, "\0css_text", .Str(empty))
-        vm.heap.set_prop(oid, "type", .Str(vm.heap.alloc_str("text/css")))
-        vm.heap.set_prop(oid, "href", .Null)
-        vm.heap.set_prop(oid, "ownerNode", .Null)
-        vm.heap.set_prop(oid, "ownerRule", .Null)
-        vm.heap.set_prop(oid, "parentStyleSheet", .Null)
-        vm.heap.set_prop(oid, "title", .Null)
+        vm.heap.set_prop(oid, "\0sheet_type", .Str(vm.heap.alloc_str("text/css")))
+        vm.heap.set_prop(oid, "\0sheet_href", .Null)
+        vm.heap.set_prop(oid, "\0sheet_owner_node", .Null)
+        vm.heap.set_prop(oid, "\0sheet_owner_rule", .Null)
+        vm.heap.set_prop(oid, "\0sheet_parent_sheet", .Null)
+        vm.heap.set_prop(oid, "\0sheet_title", .Null)
         let disabled = false
         let media_raw = ""
         if !args.is_empty() && (args[0] is .Object(_) || args[0] is .Proxy(_)) {
@@ -4110,8 +4263,7 @@ priv fn call_phase12_native(
         vm.heap.set_prop(oid, "\0sheet_disabled", .Bool(disabled))
         vm.heap.set_prop(oid, "media", .Object(s12_make_media_list(mut vm, media_raw, .None)))
         let rules = vm.heap.alloc_array()
-        vm.heap.set_prop(oid, "cssRules", s12_attach_list_item(mut vm, rules))
-        vm.heap.set_prop(oid, "rules", .Array(rules))
+        vm.heap.set_prop(oid, "\0sheet_css_rules", s12_attach_list_item(mut vm, rules))
         return .Some(.Object(oid))
     }
     if native_id == NAT_CSS_STYLESHEET_REPLACE_SYNC || native_id == NAT_CSS_STYLESHEET_REPLACE {
@@ -4168,11 +4320,11 @@ priv fn call_phase12_native(
         if vm.heap.get_own_prop(soid, "\0is_constructed_sheet") == .Some(.Bool(true)) && std.text.ascii_lower_str(rule_txt.trim()).starts_with("@import") {
             fail ExecError.JsThrow(make_dom_exception(mut vm, "SyntaxError", "@import rules are not allowed in constructed stylesheets"))
         }
-        let rules_aid = match vm.heap.get_own_prop(soid, "cssRules") {
+        let rules_aid = match s20_sheet_prop(vm, soid, "\0sheet_css_rules", "cssRules") {
             .Some(.Array(aid)) => aid
             _ => {
                 let fresh = vm.heap.alloc_array()
-                vm.heap.set_prop(soid, "cssRules", .Array(fresh))
+                vm.heap.set_prop(soid, "\0sheet_css_rules", .Array(fresh))
                 fresh
             }
         }
@@ -4216,11 +4368,11 @@ priv fn call_phase12_native(
         if args.is_empty() {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to execute 'deleteRule' on 'CSSStyleSheet': 1 argument required, but only 0 present."))
         }
-        let rules_aid = match vm.heap.get_own_prop(soid, "cssRules") {
+        let rules_aid = match s20_sheet_prop(vm, soid, "\0sheet_css_rules", "cssRules") {
             .Some(.Array(aid)) => aid
             _ => {
                 let fresh = vm.heap.alloc_array()
-                vm.heap.set_prop(soid, "cssRules", .Array(fresh))
+                vm.heap.set_prop(soid, "\0sheet_css_rules", .Array(fresh))
                 fresh
             }
         }
@@ -5114,7 +5266,39 @@ priv fn s16_sync_subroot_transitions_for_root(mut vm: Vm, dom: html.Arena, subro
         }
         let was_snapped = vm.heap.get_own_prop(snap_oid, "\0snapped") == .Some(.Bool(true))
         vm.heap.set_prop(snap_oid, "\0snapped", .Bool(true))
+        let expanded_specs: Vec<CssTransSpec> = []
         for ts in tr_specs {
+            if ts.prop == "none" { continue }
+            if ts.prop == "all" {
+                let seen_p: Set<str> = Set.new()
+                for ck in cmap.keys_view() {
+                    if ck.starts_with("transition") || ck.starts_with("animation") { continue }
+                    if ck == "background" {
+                        if !seen_p.contains("background-color") {
+                            seen_p.insert("background-color")
+                            let ts2 = ts.clone()
+                            ts2.prop = "background-color"
+                            expanded_specs.push(ts2)
+                        }
+                    } else if !seen_p.contains(ck) {
+                        seen_p.insert(ck.clone())
+                        let ts2 = ts.clone()
+                        ts2.prop = ck.clone()
+                        expanded_specs.push(ts2)
+                    }
+                }
+                for sk in vm.heap.object_keys(snap_oid) {
+                    if sk.starts_with("\0") || seen_p.contains(sk) { continue }
+                    seen_p.insert(sk.clone())
+                    let ts2 = ts.clone()
+                    ts2.prop = sk.clone()
+                    expanded_specs.push(ts2)
+                }
+            } else {
+                expanded_specs.push(ts.clone())
+            }
+        }
+        for ts in expanded_specs {
             let prop = ts.prop.clone()
             if prop == "none" || prop == "all" { continue }
             let (new_v, new_t) = s14_transition_prop_canonical_val(vm, dom, nid, prop, cmap, rules, empty_vars, empty_vars, reg_props, tr_ctx)
@@ -5285,6 +5469,44 @@ priv fn s12_is_mouse_event_obj(vm: Vm, ev_oid: ObjId) -> bool {
         cur = vm.heap.get_proto(p)
     }
     false
+}
+
+priv fn s20_set_mouse_offset_coords(
+    mut vm: Vm,
+    dom: html.Arena,
+    ev_oid: ObjId,
+    eff_target: html.NodeId,
+) {
+    if eff_target.index() >= dom.nodes.len() || !(dom.nodes[eff_target.index()].kind is .Element(_)) {
+        return
+    }
+    let cx = vm.heap.get_prop(ev_oid, "clientX").to_number(vm.heap)
+    let cy = vm.heap.get_prop(ev_oid, "clientY").to_number(vm.heap)
+    // CSSOM View: offsetX/offsetY are relative to the padding edge of the target's first CSS layout box;
+    // for inline boxes, use the nearest block container's padding edge.
+    let ref_nid = eff_target
+    let disp = std.text.ascii_lower_str(compute_element_css_prop(vm, dom, eff_target, .None, "display").trim())
+    if disp == "inline" {
+        let cur = css_flat_tree_parent_dom(dom, eff_target)
+        let g: u32 = 0
+        while cur is .Some(p) && g < 32 {
+            g += 1
+            if p.index() < dom.nodes.len() && dom.nodes[p.index()].kind is .Element(_) {
+                let pd = std.text.ascii_lower_str(compute_element_css_prop(vm, dom, p, .None, "display").trim())
+                if pd != "inline" && pd != "contents" {
+                    ref_nid = p
+                    break
+                }
+            }
+            cur = css_flat_tree_parent_dom(dom, p)
+        }
+    }
+    let (tx, ty, _, _) = s12_element_client_rect(mut vm, dom, ref_nid)
+    let tm = dom_compute_element_metrics_mut(mut vm, dom, ref_nid)
+    let ox = cx - (tx + tm.client_left.to_f64())
+    let oy = cy - (ty + tm.client_top.to_f64())
+    vm.heap.set_prop(ev_oid, "offsetX", .Number(ox))
+    vm.heap.set_prop(ev_oid, "offsetY", .Number(oy))
 }
 
 priv fn s12_find_click_activation_target(

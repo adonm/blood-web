@@ -850,7 +850,46 @@ priv fn s12_deliver_intersection_observer(
     let items: Vec<Value> = Vec.with_capacity(recs.len())
     for r in recs { items.push(.Object(r)) }
     let arr_id = vm.heap.alloc_array_with(move items)
+    let saved_ss: Map<u32, (f64, f64, f64, f64)> = dom.scroll_states.clone()
     let res = try invoke_value(mut vm, cb, .Object(obs_obj), [.Array(arr_id), .Object(obs_obj)], mut dom, has_dom)
+    // Per WHATWG HTML (PR #11613) / CSS Conditional 5: scroll changes during IntersectionObserver
+    // happen after the current frame's post-layout snapshot step, so defer scroll-state container
+    // query snapshots until the next frame's ResizeObserver / post-layout snapshot step.
+    if has_dom {
+        let changed_ss: Vec<(u32, f64, f64, f64, f64)> = []
+        for sk in dom.scroll_states.keys_view() {
+            if dom.scroll_states.lookup(sk) is .Some(nv) {
+                let ov = saved_ss.lookup(sk) ?? (0.0, 0.0, 0.0, 0.0)
+                if std.f64.abs(nv.0 - ov.0) > 1e-6 || std.f64.abs(nv.1 - ov.1) > 1e-6 {
+                    changed_ss.push((sk, nv.0, nv.1, nv.2, nv.3))
+                }
+            }
+        }
+        if !changed_ss.is_empty() {
+            let pend = match vm.heap.get_own_prop(vm.global_obj, "\0s20_pending_scroll_snap") {
+                .Some(.Object(po)) => po
+                _ => {
+                    let po = vm.heap.alloc_object_with_proto(.None)
+                    vm.heap.set_prop(vm.global_obj, "\0s20_pending_scroll_snap", .Object(po))
+                    po
+                }
+            }
+            for (sk, sx, sy, dx, dy) in changed_ss {
+                let rec = vm.heap.alloc_object_with_proto(.None)
+                vm.heap.set_prop(rec, "sx", .Number(sx))
+                vm.heap.set_prop(rec, "sy", .Number(sy))
+                vm.heap.set_prop(rec, "dx", .Number(dx))
+                vm.heap.set_prop(rec, "dy", .Number(dy))
+                vm.heap.set_prop(pend, "$sk", .Object(rec))
+                if saved_ss.lookup(sk) is .Some(ov) {
+                    dom.scroll_states.insert(sk, ov)
+                } else {
+                    let _ = dom.scroll_states.remove(sk)
+                }
+            }
+            vm.dom_mutation_epoch += 1
+        }
+    }
     match move res {
         .Ok(_) => {}
         .Err(.JsThrow(thrown)) => {
@@ -1281,6 +1320,25 @@ priv fn s12_update_resize_observers(
     has_dom: bool,
 ) -> () needs { Fetch } fails { ExecError } {
     if !has_dom || vm.resize_observers.is_empty() { return }
+    // Flush deferred post-layout scroll-state snapshots before ResizeObserver delivery (HTML PR #11613)
+    if vm.heap.get_own_prop(vm.global_obj, "\0s20_pending_scroll_snap") is .Some(.Object(pend)) {
+        let pkeys = vm.heap.object_keys(pend)
+        if !pkeys.is_empty() {
+            for pk in pkeys {
+                if (try std.num.parse_u64(pk)).ok() is .Some(sk_u64) {
+                    if vm.heap.get_own_prop(pend, pk) is .Some(.Object(rec)) {
+                        let sx = (vm.heap.get_own_prop(rec, "sx") ?? .Number(0.0)).to_number(vm.heap)
+                        let sy = (vm.heap.get_own_prop(rec, "sy") ?? .Number(0.0)).to_number(vm.heap)
+                        let dx = (vm.heap.get_own_prop(rec, "dx") ?? .Number(0.0)).to_number(vm.heap)
+                        let dy = (vm.heap.get_own_prop(rec, "dy") ?? .Number(0.0)).to_number(vm.heap)
+                        dom.scroll_states.insert(sk_u64.to_u32(), (sx, sy, dx, dy))
+                    }
+                }
+            }
+            let _ = vm.heap.delete_prop(vm.global_obj, "\0s20_pending_scroll_snap")
+            vm.dom_mutation_epoch += 1
+        }
+    }
     let depth_limit: i32 = -1
     let has_skipped = false
     let loop_guard: u32 = 0
@@ -1723,7 +1781,7 @@ priv fn call_s12_wave2_native(
         let .Some(nid) = js_value_to_dom_node(vm, receiver) else {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation"))
         }
-        return .Some(s12_attach_internals(mut vm, dom, nid)?)
+        return .Some(s12_attach_internals(mut vm, mut dom, nid, args, has_dom)?)
     }
     if native_id >= NAT_S12_EI_SHADOW_ROOT_GET && native_id <= NAT_S12_EI_REPORT_VALIDITY {
         return .Some(s12_call_element_internals(mut vm, native_id, receiver, args, mut dom, has_dom)?)
@@ -2860,7 +2918,11 @@ priv fn deliver_mutation_observer(
 ) -> () needs { Fetch } fails { ExecError } {
     if obs_id == std.u32.MAX {
         vm.mo_compound_queued = false
+        // WHATWG DOM "notify mutation observers":
+        // Snapshot active observers with queued records AND snapshot+clear signal slots
+        // BEFORE invoking any callbacks so mutations during callbacks queue a new compound microtask.
         let count = vm.mutation_observers.len()
+        let pending_mos: Vec<(Value, ObjId, ArrId)> = []
         for idx in 0..count {
             if !vm.mutation_observers[idx].alive { continue }
             vm.mutation_observers[idx].delivery_queued = false
@@ -2879,6 +2941,20 @@ priv fn deliver_mutation_observer(
             let items: Vec<Value> = Vec.with_capacity(recs.len())
             for r in recs { items.push(.Object(r)) }
             let arr_id = vm.heap.alloc_array_with(move items)
+            pending_mos.push((cb, obs_obj, arr_id))
+        }
+        let signal_slots: Vec<u32> = []
+        if vm.heap.get_own_prop(vm.global_obj, "\0signal_slots") is .Some(.Array(sarr)) {
+            let sn = vm.heap.array_len(sarr)
+            for si in 0..sn {
+                if vm.heap.array_get(sarr, si) is .Number(nf) {
+                    signal_slots.push(nf.to_u32())
+                }
+            }
+            let fresh_arr = vm.heap.alloc_array()
+            vm.heap.set_prop(vm.global_obj, "\0signal_slots", .Array(fresh_arr))
+        }
+        for (cb, obs_obj, arr_id) in pending_mos {
             let res = try invoke_value(mut vm, cb, .Object(obs_obj), [.Array(arr_id), .Object(obs_obj)], mut dom, has_dom)
             match move res {
                 .Ok(_) => {}
@@ -2887,6 +2963,9 @@ priv fn deliver_mutation_observer(
                 }
                 .Err(.VmError(e)) => fail ExecError.VmError(e)
             }
+        }
+        for sraw in signal_slots {
+            s12_deliver_slot_change(mut vm, sraw, mut dom, has_dom)?
         }
         return
     }

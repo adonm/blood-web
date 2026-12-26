@@ -4906,6 +4906,401 @@ priv fn css_collect_element_cascaded_map_compact(
     css_collect_element_cascaded_map_depth(dom, nid, pseudo_opt, rules, 0, true)
 }
 
+priv fn css_collect_element_cascaded_map_vm(
+    vm: Vm,
+    dom: html.Arena,
+    nid: html.NodeId,
+    pseudo_opt: Option<str>,
+    rules: Vec<CssRawRule>,
+) -> Map<str, str> {
+    if vm.css_rules_cache_valid && vm.css_rules_cache_epoch == vm.dom_mutation_epoch {
+        let fp = vm.css_rules_cache_fp
+        if !fp.contains(":valid")
+            && !fp.contains(":invalid")
+            && !fp.contains(":enabled")
+            && !fp.contains(":disabled")
+            && !fp.contains(":default")
+            && !fp.contains(":focus")
+            && !fp.contains(":VALID")
+            && !fp.contains(":INVALID")
+            && !fp.contains(":ENABLED")
+            && !fp.contains(":DISABLED")
+            && !fp.contains(":DEFAULT")
+            && !fp.contains(":FOCUS")
+        {
+            return css_collect_element_cascaded_map_depth(dom, nid, pseudo_opt, rules, 0, true)
+        }
+    }
+    let any_vm = for r in rules {
+        if !r.selector.starts_with("\0") && r.scopes.is_empty() && s20_selector_needs_vm(r.selector) {
+            break true
+        }
+    } else { false }
+    if !any_vm {
+        return css_collect_element_cascaded_map_depth(dom, nid, pseudo_opt, rules, 0, true)
+    }
+    let want_pseudo = match pseudo_opt {
+        .Some(p) => css_normalize_pseudo(p)
+        .None => ""
+    }
+    let eff_rules: Vec<CssRawRule> = Vec.with_capacity(rules.len())
+    for r in rules {
+        if !r.selector.starts_with("\0") && r.scopes.is_empty() && s20_selector_needs_vm(r.selector) {
+            let (sel_base, rule_pseudo) = css_split_selector_pseudo(r.selector)
+            if rule_pseudo != want_pseudo { continue }
+            if sel_base.is_empty() || s20_selector_matches_with_vm(vm, dom, nid, sel_base, .None) {
+                let mut_r = r.clone()
+                if mut_r.spec_override.is_none() {
+                    mut_r.spec_override = .Some(css_approx_specificity(sel_base))
+                }
+                mut_r.selector = if want_pseudo.is_empty() { "*" } else { "*$want_pseudo" }
+                eff_rules.push(move mut_r)
+            }
+        } else {
+            eff_rules.push(r.clone())
+        }
+    }
+    css_collect_element_cascaded_map_depth(dom, nid, pseudo_opt, eff_rules, 0, true)
+}
+
+priv fn s20_selector_needs_vm(sel: str) -> bool {
+    if !sel.contains(":") { return false }
+    let lw = std.text.ascii_lower_str(sel)
+    if lw.contains(":not(") { return false }
+    lw.contains(":valid")
+        || lw.contains(":invalid")
+        || lw.contains(":enabled")
+        || lw.contains(":disabled")
+        || lw.contains(":default")
+        || lw.contains(":focus")
+}
+
+priv fn s20_split_complex_selector(sel: str) -> (Vec<str>, Vec<u8>) {
+    // Returns (compounds, combinators) where combinators.len() == compounds.len() - 1
+    // combinator bytes: ' ' (descendant), '>' (child), '+' (next-sibling), '~' (subsequent-sibling)
+    let comps: Vec<str> = []
+    let combs: Vec<u8> = []
+    let depth_p: i32 = 0
+    let depth_b: i32 = 0
+    let cur = std.bytes.Bytes.new()
+    let pending_comb: u8 = 0u8
+    let i: u64 = 0
+    let n = sel.len()
+    while i < n {
+        let ch = sel.byte(i)
+        if ch == '(' { depth_p += 1; cur.push_byte(ch); i += 1; continue }
+        if ch == ')' { if depth_p > 0 { depth_p -= 1 }; cur.push_byte(ch); i += 1; continue }
+        if ch == '[' { depth_b += 1; cur.push_byte(ch); i += 1; continue }
+        if ch == ']' { if depth_b > 0 { depth_b -= 1 }; cur.push_byte(ch); i += 1; continue }
+        if depth_p == 0 && depth_b == 0 {
+            if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+                let s = (cur.to_str() ?? "").trim()
+                if !s.is_empty() {
+                    if !comps.is_empty() && pending_comb != 0u8 {
+                        combs.push(pending_comb)
+                    } else if !comps.is_empty() {
+                        combs.push(' ')
+                    }
+                    comps.push(s)
+                    cur = std.bytes.Bytes.new()
+                    pending_comb = ' '
+                }
+                i += 1
+                continue
+            }
+            if ch == '>' || ch == '+' || ch == '~' {
+                let s = (cur.to_str() ?? "").trim()
+                if !s.is_empty() {
+                    if !comps.is_empty() {
+                        combs.push(if pending_comb != 0u8 { pending_comb } else { ' ' })
+                    }
+                    comps.push(s)
+                    cur = std.bytes.Bytes.new()
+                }
+                pending_comb = ch
+                i += 1
+                continue
+            }
+        }
+        cur.push_byte(ch)
+        i += 1
+    }
+    let last_s = (cur.to_str() ?? "").trim()
+    if !last_s.is_empty() {
+        if !comps.is_empty() {
+            combs.push(if pending_comb != 0u8 { pending_comb } else { ' ' })
+        }
+        comps.push(last_s)
+    }
+    (comps, combs)
+}
+
+priv fn s20_compound_matches_with_vm(
+    vm: Vm,
+    dom: html.Arena,
+    nid: html.NodeId,
+    comp: str,
+    scope_root: Option<html.NodeId>,
+    depth: u32,
+) -> bool {
+    if depth > 12 || nid.index() >= dom.nodes.len() { return false }
+    if !(dom.nodes[nid.index()].kind is .Element(_)) { return false }
+    // Extract top-level :has(...) and VM-aware pseudo-classes, leaving base selector for css_matches_with_scope
+    let has_args: Vec<str> = []
+    let vm_pseudos: Vec<str> = []
+    let rest = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = comp.len()
+    let bdepth: i32 = 0
+    while i < n {
+        let ch = comp.byte(i)
+        if ch == '[' { bdepth += 1; rest.push_byte(ch); i += 1; continue }
+        if ch == ']' { if bdepth > 0 { bdepth -= 1 }; rest.push_byte(ch); i += 1; continue }
+        if bdepth == 0 && ch == ':' && (i + 1) < n && comp.byte(i + 1) != ':' {
+            let start = i + 1
+            let j = start
+            while j < n {
+                let cj = comp.byte(j)
+                let ok_id = (cj >= 'a' && cj <= 'z') || (cj >= 'A' && cj <= 'Z') || (cj >= '0' && cj <= '9') || cj == '-'
+                if !ok_id { break }
+                j += 1
+            }
+            let pname = std.text.ascii_lower_str({ let v: view str = comp[start..j]; v.to_owned() })
+            if pname == "has" && j < n && comp.byte(j) == '(' {
+                let pdepth: i32 = 1
+                let k = j + 1
+                while k < n && pdepth > 0 {
+                    if comp.byte(k) == '(' { pdepth += 1 }
+                    else if comp.byte(k) == ')' { pdepth -= 1 }
+                    k += 1
+                }
+                let inner = { let v: view str = comp[(j + 1)..(k - 1)]; v.to_owned().trim() }
+                has_args.push(inner)
+                i = k
+                continue
+            }
+            if pname == "valid" || pname == "invalid" || pname == "enabled" || pname == "disabled"
+                || pname == "default" || pname == "focus" || pname == "focus-within"
+            {
+                vm_pseudos.push(pname)
+                i = j
+                continue
+            }
+        }
+        rest.push_byte(ch)
+        i += 1
+    }
+    let rest_s = (rest.to_str() ?? "").trim()
+    if !rest_s.is_empty() && rest_s != "*" {
+        if !css_matches_with_scope(dom, nid, rest_s, scope_root) {
+            return false
+        }
+    }
+    for vp in vm_pseudos {
+        let ok = if vp == "valid" {
+            dom_element_is_invalid_for_selector(vm, dom, nid) == .Some(false)
+        } else if vp == "invalid" {
+            dom_element_is_invalid_for_selector(vm, dom, nid) == .Some(true)
+        } else if vp == "disabled" || vp == "enabled" {
+            if dom.nodes[nid.index()].kind is .Element(el) {
+                let t = std.text.ascii_lower_str(el.tag)
+                let is_ctrl = t == "button" || t == "input" || t == "select" || t == "textarea"
+                    || t == "fieldset" || t == "optgroup" || t == "option"
+                    || ((ce_el_state(dom, nid) == 2 || ce_el_state(dom, nid) == 3) && s12_ei_is_form_associated(vm, dom, nid))
+                if !is_ctrl {
+                    false
+                } else {
+                    let is_dis = if t == "optgroup" {
+                        el.attr("disabled").is_some()
+                    } else if t == "option" {
+                        el.attr("disabled").is_some() || match dom.nodes[nid.index()].parent {
+                            .Some(p) if dom.tag_of(p) == .Some("optgroup") => dom.get_element_attr(p, "disabled").is_some()
+                            _ => false
+                        }
+                    } else {
+                        s13_is_disabled_form_control(dom, nid)
+                    }
+                    if vp == "disabled" { is_dis } else { !is_dis }
+                }
+            } else { false }
+        } else if vp == "default" {
+            s20_matches_default_pseudo(vm, dom, nid)
+        } else if vp == "focus" {
+            s14_matches_focus_pseudo(vm, dom, nid)
+        } else if vp == "focus-within" {
+            s14_matches_focus_within_pseudo(vm, dom, nid)
+        } else {
+            false
+        }
+        if !ok { return false }
+    }
+    for ha in has_args {
+        if !s20_eval_has_with_vm(vm, dom, nid, ha, depth + 1) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn s20_eval_has_with_vm(
+    vm: Vm,
+    dom: html.Arena,
+    anchor: html.NodeId,
+    rel_list: str,
+    depth: u32,
+) -> bool {
+    if depth > 12 { return false }
+    for raw_rel in css_split_top_level(rel_list, ',') {
+        let rel = raw_rel.trim()
+        if rel.is_empty() { continue }
+        let lead_comb: u8 = if rel.starts_with(">") { '>' }
+            else if rel.starts_with("+") { '+' }
+            else if rel.starts_with("~") { '~' }
+            else { ' ' }
+        let body = if lead_comb != ' ' {
+            let v: view str = rel[1..rel.len()]
+            v.to_owned().trim()
+        } else {
+            rel
+        }
+        let (comps, combs) = s20_split_complex_selector(body)
+        if comps.is_empty() { continue }
+        let hit = s20_eval_has_chain(vm, dom, anchor, lead_comb, comps, combs, 0, depth + 1)
+        if hit { return true }
+    }
+    false
+}
+
+priv fn s20_eval_has_chain(
+    vm: Vm,
+    dom: html.Arena,
+    from_nid: html.NodeId,
+    comb: u8,
+    comps: Vec<str>,
+    combs: Vec<u8>,
+    idx: u64,
+    depth: u32,
+) -> bool {
+    if idx >= comps.len() { return true }
+    let cands: Vec<html.NodeId> = []
+    if comb == '>' {
+        for k in dom.children_ids(from_nid) {
+            if k.index() < dom.nodes.len() && dom.nodes[k.index()].kind is .Element(_) {
+                cands.push(k)
+            }
+        }
+    } else if comb == ' ' {
+        let stack: Vec<html.NodeId> = []
+        for k in dom.children_ids(from_nid) { stack.push(k) }
+        let g: u32 = 0
+        while !stack.is_empty() && g < 4096 {
+            g += 1
+            let last = stack.len() - 1
+            let cur = stack[last]
+            stack.truncate(last)
+            if cur.index() >= dom.nodes.len() { continue }
+            if dom.nodes[cur.index()].kind is .Element(_) {
+                cands.push(cur)
+            }
+            for k in dom.children_ids(cur) { stack.push(k) }
+        }
+    } else if comb == '+' || comb == '~' {
+        let ns = dom.nodes[from_nid.index()].next_sibling
+        let g: u32 = 0
+        while ns is .Some(sn) && g < 1024 {
+            g += 1
+            if sn.index() < dom.nodes.len() && dom.nodes[sn.index()].kind is .Element(_) {
+                cands.push(sn)
+                if comb == '+' { break }
+            }
+            ns = if sn.index() < dom.nodes.len() { dom.nodes[sn.index()].next_sibling } else { .None }
+        }
+    }
+    for cand in cands {
+        if s20_compound_matches_with_vm(vm, dom, cand, comps[idx], .None, depth + 1) {
+            if idx + 1 >= comps.len() {
+                return true
+            }
+            if s20_eval_has_chain(vm, dom, cand, combs[idx], comps, combs, idx + 1, depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn s20_complex_matches_with_vm(
+    vm: Vm,
+    dom: html.Arena,
+    nid: html.NodeId,
+    comps: Vec<str>,
+    combs: Vec<u8>,
+    idx: u64,
+    scope_root: Option<html.NodeId>,
+    depth: u32,
+) -> bool {
+    if !s20_compound_matches_with_vm(vm, dom, nid, comps[idx], scope_root, depth + 1) {
+        return false
+    }
+    if idx == 0 { return true }
+    let comb = combs[idx - 1]
+    if comb == '>' {
+        if dom.nodes[nid.index()].parent is .Some(p) {
+            return s20_complex_matches_with_vm(vm, dom, p, comps, combs, idx - 1, scope_root, depth + 1)
+        }
+        return false
+    }
+    if comb == ' ' {
+        let cur = dom.nodes[nid.index()].parent
+        let g: u32 = 0
+        while cur is .Some(p) && g < 256 {
+            g += 1
+            if p.index() < dom.nodes.len() && dom.nodes[p.index()].kind is .Element(_) {
+                if s20_complex_matches_with_vm(vm, dom, p, comps, combs, idx - 1, scope_root, depth + 1) {
+                    return true
+                }
+            }
+            cur = if p.index() < dom.nodes.len() { dom.nodes[p.index()].parent } else { .None }
+        }
+        return false
+    }
+    if comb == '+' || comb == '~' {
+        let ps = dom.nodes[nid.index()].prev_sibling
+        let g: u32 = 0
+        while ps is .Some(sn) && g < 1024 {
+            g += 1
+            if sn.index() < dom.nodes.len() && dom.nodes[sn.index()].kind is .Element(_) {
+                if s20_complex_matches_with_vm(vm, dom, sn, comps, combs, idx - 1, scope_root, depth + 1) {
+                    return true
+                }
+                if comb == '+' { return false }
+            }
+            ps = if sn.index() < dom.nodes.len() { dom.nodes[sn.index()].prev_sibling } else { .None }
+        }
+        return false
+    }
+    false
+}
+
+priv fn s20_selector_matches_with_vm(
+    vm: Vm,
+    dom: html.Arena,
+    nid: html.NodeId,
+    sel: str,
+    scope_root: Option<html.NodeId>,
+) -> bool {
+    for raw_part in css_split_top_level(sel, ',') {
+        let part = raw_part.trim()
+        if part.is_empty() { continue }
+        let (comps, combs) = s20_split_complex_selector(part)
+        if comps.is_empty() { continue }
+        if s20_complex_matches_with_vm(vm, dom, nid, comps, combs, comps.len() - 1, scope_root, 0) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn css_collect_element_cascaded_map_depth(
     dom: html.Arena,
     nid: html.NodeId,
