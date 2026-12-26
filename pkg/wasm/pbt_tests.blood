@@ -1,0 +1,370 @@
+namespace wasm
+
+// ============================================================================
+// Wave 6B: Native Blood VM Property-Based Tests (`--engine vm --tag pbt`)
+// Pure safe Blood (`caps: []`, zero `unsafe`, zero FFI).
+// ============================================================================
+
+priv fn pbt_push_uleb(mut out: Vec<u8>, val: u32) {
+    let v = val
+    while true {
+        let b = (v & 0x7F).to_u8()
+        v = v >> 7
+        if v != 0 {
+            out.push(b | 0x80)
+        } else {
+            out.push(b)
+            break
+        }
+    }
+}
+
+priv fn pbt_push_sleb32(mut out: Vec<u8>, val: i32) {
+    let v = val
+    while true {
+        let b = (v & 0x7F).to_u8()
+        v = v >> 7
+        let done = (v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0)
+        if done {
+            out.push(b)
+            break
+        }
+        out.push(b | 0x80)
+    }
+}
+
+priv fn pbt_push_sleb64(mut out: Vec<u8>, val: i64) {
+    let v = val
+    while true {
+        let b = (v & 0x7F).to_u8()
+        v = v >> 7
+        let done = (v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0)
+        if done {
+            out.push(b)
+            break
+        }
+        out.push(b | 0x80)
+    }
+}
+
+priv fn pbt_push_section(mut out: Vec<u8>, id: u8, payload: [u8]) {
+    out.push(id)
+    pbt_push_uleb(mut out, payload.len().to_u32())
+    for b in payload {
+        out.push(b)
+    }
+}
+
+priv fn pbt_build_single_func_module(
+    param_byte: u8,
+    result_byte: u8,
+    extra_locals: u32,
+    export_name: str,
+    body: [u8],
+) -> Vec<u8> {
+    let out: Vec<u8> = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
+
+    // Type section: 1 type (param_byte, param_byte) -> (result_byte)
+    let ty_sec: Vec<u8> = [0x01, 0x60, 0x02, param_byte, param_byte, 0x01, result_byte]
+    pbt_push_section(mut out, 1, ty_sec.view_of())
+
+    // Function section: 1 func of type 0
+    let fn_sec: Vec<u8> = [0x01, 0x00]
+    pbt_push_section(mut out, 3, fn_sec.view_of())
+
+    // Export section: 1 export -> func 0
+    let exp_sec: Vec<u8> = [0x01]
+    let nbs: [u8] = export_name
+    pbt_push_uleb(mut exp_sec, nbs.len().to_u32())
+    for b in nbs {
+        exp_sec.push(b)
+    }
+    exp_sec.push(0x00)
+    exp_sec.push(0x00)
+    pbt_push_section(mut out, 7, exp_sec.view_of())
+
+    // Code section: 1 body
+    let func_body: Vec<u8> = []
+    if extra_locals > 0 {
+        func_body.push(0x01)
+        pbt_push_uleb(mut func_body, extra_locals)
+        func_body.push(param_byte)
+    } else {
+        func_body.push(0x00)
+    }
+    for b in body {
+        func_body.push(b)
+    }
+    func_body.push(0x0B)
+
+    let code_sec: Vec<u8> = [0x01]
+    pbt_push_uleb(mut code_sec, func_body.len().to_u32())
+    for b in func_body {
+        code_sec.push(b)
+    }
+    pbt_push_section(mut out, 10, code_sec.view_of())
+    out
+}
+
+@tag("pbt")
+test "pbt wasm decode and validate never panic on arbitrary byte slices" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let payload = t.bytes(128)
+    let raw: Vec<u8> = []
+    if t.bool() {
+        // Prefix valid Wasm magic + version half the time to stress section decoders & validator
+        raw.push(0x00); raw.push(0x61); raw.push(0x73); raw.push(0x6D)
+        raw.push(0x01); raw.push(0x00); raw.push(0x00); raw.push(0x00)
+    }
+    for b in payload {
+        raw.push(b)
+    }
+
+    let valid_flag = validate_bytes(raw.view_of())
+    let dec_res = try decode(raw.view_of())
+    match dec_res {
+        .Ok(m) => {
+            let val_res = try validate(move m)
+            match val_res {
+                .Ok(_) => assert valid_flag
+                .Err(_) => assert !valid_flag
+            }
+        }
+        .Err(_) => assert !valid_flag
+    }
+}
+
+@overflow(wrap)
+priv fn pbt_apply_i32_op(op_idx: u64, lhs: i32, rhs: i32) -> (u8, i32) {
+    match op_idx {
+        0 => (0x6Au8, lhs + rhs)                                                               // i32.add
+        1 => (0x6Bu8, lhs - rhs)                                                               // i32.sub
+        2 => (0x6Cu8, lhs * rhs)                                                               // i32.mul
+        3 => (0x73u8, (lhs.cast_unsigned() ^ rhs.cast_unsigned()).cast_signed())               // i32.xor
+        4 => (0x71u8, (lhs.cast_unsigned() & rhs.cast_unsigned()).cast_signed())               // i32.and
+        5 => (0x72u8, (lhs.cast_unsigned() | rhs.cast_unsigned()).cast_signed())               // i32.or
+        6 => (0x77u8, lhs.cast_unsigned().rotate_left(rhs.cast_unsigned() & 31u32).cast_signed())  // i32.rotl
+        _ => (0x78u8, lhs.cast_unsigned().rotate_right(rhs.cast_unsigned() & 31u32).cast_signed()) // i32.rotr
+    }
+}
+
+@overflow(wrap)
+priv fn pbt_apply_i64_op(op_idx: u64, lhs: i64, rhs: i64) -> (u8, i64) {
+    match op_idx {
+        0 => (0x7Cu8, lhs + rhs)                                                               // i64.add
+        1 => (0x7Du8, lhs - rhs)                                                               // i64.sub
+        2 => (0x7Eu8, lhs * rhs)                                                               // i64.mul
+        3 => (0x85u8, (lhs.cast_unsigned() ^ rhs.cast_unsigned()).cast_signed())               // i64.xor
+        4 => (0x83u8, (lhs.cast_unsigned() & rhs.cast_unsigned()).cast_signed())               // i64.and
+        5 => (0x84u8, (lhs.cast_unsigned() | rhs.cast_unsigned()).cast_signed())               // i64.or
+        6 => (0x89u8, lhs.cast_unsigned().rotate_left(rhs.cast_unsigned() & 63u64).cast_signed())  // i64.rotl
+        _ => (0x8Au8, lhs.cast_unsigned().rotate_right(rhs.cast_unsigned() & 63u64).cast_signed()) // i64.rotr
+    }
+}
+
+@overflow(wrap)
+priv fn pbt_i64_add_wrap(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+@tag("pbt")
+test "pbt wasm random i32 arithmetic control-flow and locals match Blood wrap oracle and emit_blood" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Draw inputs a, b (locals 0, 1) and maintain oracle locals [0..4]
+    let a = t.int_span(-2147483648, 2147483647).to_i32()
+    let b = t.int_span(-2147483648, 2147483647).to_i32()
+    let locs: [i32; 4] = [a, b, 0i32, 0i32]
+
+    let body: Vec<u8> = []
+    // Initialize local 2 = a, local 3 = b
+    body.push(0x20); body.push(0x00)
+    body.push(0x21); body.push(0x02)
+    locs[2] = a
+    body.push(0x20); body.push(0x01)
+    body.push(0x21); body.push(0x03)
+    locs[3] = b
+
+    let steps = t.uint_span(2, 8)
+    for _ in 0..steps {
+        let dst = t.uint_span(2, 3)
+        if t.pick(4) == 0 {
+            // Structured if/else (result i32)
+            let c_lhs = t.pick(4)
+            let c_rhs = t.pick(4)
+            let cmp_op = t.pick(3)
+            body.push(0x20); body.push(c_lhs.to_u8())
+            body.push(0x20); body.push(c_rhs.to_u8())
+            let cond = if cmp_op == 0 {
+                body.push(0x48) // i32.lt_s
+                locs[c_lhs] < locs[c_rhs]
+            } else if cmp_op == 1 {
+                body.push(0x46) // i32.eq
+                locs[c_lhs] == locs[c_rhs]
+            } else {
+                body.push(0x4B) // i32.gt_u
+                locs[c_lhs].cast_unsigned() > locs[c_rhs].cast_unsigned()
+            }
+            body.push(0x04); body.push(0x7F) // if (result i32)
+
+            let t_src = t.pick(4)
+            let t_imm = t.int_span(-100000, 100000).to_i32()
+            let t_op = t.pick(8)
+            body.push(0x20); body.push(t_src.to_u8())
+            body.push(0x41); pbt_push_sleb32(mut body, t_imm)
+            let (t_code, t_val) = pbt_apply_i32_op(t_op, locs[t_src], t_imm)
+            body.push(t_code)
+
+            body.push(0x05) // else
+
+            let e_src = t.pick(4)
+            let e_imm = t.int_span(-100000, 100000).to_i32()
+            let e_op = t.pick(8)
+            body.push(0x20); body.push(e_src.to_u8())
+            body.push(0x41); pbt_push_sleb32(mut body, e_imm)
+            let (e_code, e_val) = pbt_apply_i32_op(e_op, locs[e_src], e_imm)
+            body.push(e_code)
+
+            body.push(0x0B) // end
+            body.push(0x21); body.push(dst.to_u8())
+            locs[dst] = if cond { t_val } else { e_val }
+        } else {
+            // Binary op on two locals (or local + const) stored into dst
+            let lhs_idx = t.pick(4)
+            body.push(0x20); body.push(lhs_idx.to_u8())
+            let rhs_val: i32 = if t.bool() {
+                let rhs_idx = t.pick(4)
+                body.push(0x20); body.push(rhs_idx.to_u8())
+                locs[rhs_idx]
+            } else {
+                let imm = t.int_span(-1000000, 1000000).to_i32()
+                body.push(0x41); pbt_push_sleb32(mut body, imm)
+                imm
+            }
+            let op_idx = t.pick(8)
+            let (opcode, res) = pbt_apply_i32_op(op_idx, locs[lhs_idx], rhs_val)
+            body.push(opcode)
+            body.push(0x21); body.push(dst.to_u8())
+            locs[dst] = res
+        }
+    }
+
+    // Final return: local.get 2 ^ local.get 3
+    body.push(0x20); body.push(0x02)
+    body.push(0x20); body.push(0x03)
+    body.push(0x73) // i32.xor
+    let expected = (locs[2].cast_unsigned() ^ locs[3].cast_unsigned()).cast_signed()
+
+    let bytes = pbt_build_single_func_module(0x7F, 0x7F, 2, "eval", body.view_of())
+    let m = decode(bytes.view_of())?
+    let compiled = validate(move m)?
+    let store = Store.new()
+    let inst = instantiate(mut store, move compiled, [])?
+    let out = inst.call(mut store, "eval", [.I32(a), .I32(b)])?
+    assert out.len() == 1
+    assert out[0] == .I32(expected)
+
+    // Deterministic zero-unsafe Blood AOT emission
+    let cfg = EmitConfig { package_name: "pbt_i32", namespace_name: "pbt_i32" }
+    let em1 = emit_blood_from_bytes(bytes.view_of(), cfg)?
+    let em2 = emit_blood_from_bytes(bytes.view_of(), cfg)?
+    assert em1 == em2
+    assert em1.manifest.contains("caps: []")
+    assert !em1.source.contains("unsafe")
+    assert !em1.source.contains("extern")
+    assert em1.structured_funcs >= 1
+}
+
+@tag("pbt")
+test "pbt wasm random i64 arithmetic control-flow and locals match Blood wrap oracle and emit_blood" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let a = t.int_span(-1000000000000, 1000000000000)
+    let b = t.int_span(-1000000000000, 1000000000000)
+    let locs: [i64; 4] = [a, b, a, b]
+
+    let body: Vec<u8> = []
+    body.push(0x20); body.push(0x00)
+    body.push(0x21); body.push(0x02)
+    body.push(0x20); body.push(0x01)
+    body.push(0x21); body.push(0x03)
+
+    let steps = t.uint_span(2, 7)
+    for _ in 0..steps {
+        let dst = t.uint_span(2, 3)
+        if t.pick(4) == 0 {
+            let c_lhs = t.pick(4)
+            let c_rhs = t.pick(4)
+            body.push(0x20); body.push(c_lhs.to_u8())
+            body.push(0x20); body.push(c_rhs.to_u8())
+            let cond = if t.bool() {
+                body.push(0x53) // i64.lt_s
+                locs[c_lhs] < locs[c_rhs]
+            } else {
+                body.push(0x51) // i64.eq
+                locs[c_lhs] == locs[c_rhs]
+            }
+            body.push(0x04); body.push(0x7E) // if (result i64)
+
+            let t_src = t.pick(4)
+            let t_imm = t.int_span(-1000000000, 1000000000)
+            let t_op = t.pick(8)
+            body.push(0x20); body.push(t_src.to_u8())
+            body.push(0x42); pbt_push_sleb64(mut body, t_imm)
+            let (t_code, t_val) = pbt_apply_i64_op(t_op, locs[t_src], t_imm)
+            body.push(t_code)
+
+            body.push(0x05) // else
+
+            let e_src = t.pick(4)
+            let e_imm = t.int_span(-1000000000, 1000000000)
+            let e_op = t.pick(8)
+            body.push(0x20); body.push(e_src.to_u8())
+            body.push(0x42); pbt_push_sleb64(mut body, e_imm)
+            let (e_code, e_val) = pbt_apply_i64_op(e_op, locs[e_src], e_imm)
+            body.push(e_code)
+
+            body.push(0x0B)
+            body.push(0x21); body.push(dst.to_u8())
+            locs[dst] = if cond { t_val } else { e_val }
+        } else {
+            let lhs_idx = t.pick(4)
+            body.push(0x20); body.push(lhs_idx.to_u8())
+            let rhs_val: i64 = if t.bool() {
+                let rhs_idx = t.pick(4)
+                body.push(0x20); body.push(rhs_idx.to_u8())
+                locs[rhs_idx]
+            } else {
+                let imm = t.int_span(-1000000000, 1000000000)
+                body.push(0x42); pbt_push_sleb64(mut body, imm)
+                imm
+            }
+            let op_idx = t.pick(8)
+            let (opcode, res) = pbt_apply_i64_op(op_idx, locs[lhs_idx], rhs_val)
+            body.push(opcode)
+            body.push(0x21); body.push(dst.to_u8())
+            locs[dst] = res
+        }
+    }
+
+    body.push(0x20); body.push(0x02)
+    body.push(0x20); body.push(0x03)
+    body.push(0x7C) // i64.add
+    let expected = pbt_i64_add_wrap(locs[2], locs[3])
+
+    let bytes = pbt_build_single_func_module(0x7E, 0x7E, 2, "eval64", body.view_of())
+    let m = decode(bytes.view_of())?
+    let compiled = validate(move m)?
+    let store = Store.new()
+    let inst = instantiate(mut store, move compiled, [])?
+    let out = inst.call(mut store, "eval64", [.I64(a), .I64(b)])?
+    assert out.len() == 1
+    assert out[0] == .I64(expected)
+
+    let cfg = EmitConfig { package_name: "pbt_i64", namespace_name: "pbt_i64" }
+    let em1 = emit_blood_from_bytes(bytes.view_of(), cfg)?
+    let em2 = emit_blood_from_bytes(bytes.view_of(), cfg)?
+    assert em1 == em2
+    assert em1.manifest.contains("caps: []")
+    assert !em1.source.contains("unsafe")
+    assert !em1.source.contains("extern")
+    assert em1.structured_funcs >= 1
+}
