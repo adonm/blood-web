@@ -1,6 +1,6 @@
 # blood-web Roadmap
 
-`blood-web` is a pure-Blood (**zero `unsafe`**, `9/13` core packages strictly `caps: []`, single audited `dl_loader` FFI boundary in `pkg/js-blood-aot`, **`349k` LoC verified `13/13 PASS` by `blood-web-dev audit-safety`**) web-platform engine workspace.
+`blood-web` is a pure-Blood (**zero `unsafe`**, `9/13` core packages strictly `caps: []`, single audited `dl_loader` FFI boundary in `pkg/js-blood-aot`, **`352k` LoC verified `13/13 PASS` by `blood-web-dev audit-safety`**) web-platform engine workspace.
 
 Our twin north stars:
 1. **Standards Conformance:** 97%+ WPT Round 2 (**97.1%**, `2,213/2,280`, target 98%+), 99%+ WPT Expanded (currently **98.3%**, `1,126/1,145`, `100.0%` subtests), 99.9%+ TC39 Test262, 100% `html5lib` & WHATWG URL.
@@ -92,11 +92,8 @@ Incorporating Blood-native property testing and high-leverage architectural idea
 
 - [x] **21-PBT-Core (`e510efc`, `674fe5e`, `4ef4ac8`):** VM-first `blood-web-dev test-changed` & `blood-web-dev pbt` CLI (`--engine vm --tag pbt`, 7 pure non-JS packages in **22s** warm, `pbt` in **4s**) + **29 Blood-native `@tag("pbt")` `(seed: u64, mut t: std.Tape)` VM-lane oracle suites** across `html`, `css`, `layout`, `paint`, `web-cap`, `wasm`, `webidl`, `browser-ipc`, and `web-storage` (`9,568+` `--fuzz 3s` trials, already caught & fixed a real CSSOM `var()` longhand collapse bug in `17beedb`).
 - [x] **21-PBT-JS (`e239be5`):** **5 Blood-native `--engine vm` `@tag("pbt")` differential suites** in `pkg/js/pbt_tests.blood` (`34` total workspace-wide: RegVM vs StackVM parity, ASCII/rope vs UTF-16 equivalence, flat inline-slot heap + transition IC + sticky minor GC, `SecureMap` `Map`/`Set` + dense `Array`, and lexer/parser/VM crash-freedom; `140` `--fuzz 3s` cases / `34,859` edges, `0` lint).
-- [ ] **21A (In Flight — `s20-agent-diff-audit`) — Agent-Native Diff Snapshots, Monotonic Refs, Occlusion Refusal & Visual `browser_audit` (`pkg/automation`):**
-  - Token-minimal semantic diffs (`+` added, `-` removed, `~` mutated, `!` console/network/focus/overflow warnings) returned on actions instead of re-dumping full trees.
-  - Monotonic never-reused `@eN` element refs + `"text=..."` locators.
-  - Layout-backed actionability checks refusing clicks/typing on hidden, disabled, zero-size, or `FragmentTree`-occluded controls with exact reasons.
-  - `browser_audit` MCP/API command flagging occluded interactive controls, horizontal overflow, `overflow: hidden` clipping, missing accessible names, and zero-size controls.
+- [x] **21A (`bd2730d`) — Agent-Native Diff Snapshots, Monotonic Refs, Occlusion Refusal & Visual `browser_audit` (`pkg/automation`):**
+  - Token-minimal semantic diffs (`+`/`-`/`~`/`!`, >90% byte reduction, **276.9 µs** on 1,000-node pages), monotonic never-reused `@eN` refs + `"text=..."` locators, layout-backed actionability checks refusing hidden/disabled/zero-size/occluded clicks & typing, and `browser_audit` (**84.5 µs** on 1,000-node pages across 5 issue categories) wired into 13-tool MCP & CDP (`26/26` `pkg/automation` + `tools/blood-headless` tests, `0` lint).
 - [x] **21B (`4415053`) — Standalone `tools/blood-headless` CLI & Drop-In Playwright/Puppeteer BiDi/CDP/MCP Server:**
   - Single pure-Blood binary (`0` `unsafe`/`extern`, `10/10` tests) supporting `blood-headless mcp` (stdio MCP), `blood-headless cdp`, `blood-headless bidi`, `blood-headless driver [--port 4444]` (`std.sys.Poll`-multiplexed loopback HTTP/1.1 + RFC 6455 WebSocket server with DNS-rebinding `Host`/`Origin` 403 guards for drop-in Playwright/Puppeteer/Selenium WebDriver BiDi & CDP), and `blood-headless run <file> then <action>...` chained agent CLI.
 - [ ] **21C — Pure-Safe JS Tier-0.5, General AOT Range/SIMD & Resumable VM Snapshots (`pkg/js` + `pkg/js-blood-aot` → `adonm/blood-js`, queued right after 20E):**
