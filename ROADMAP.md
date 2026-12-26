@@ -38,12 +38,20 @@ Applying lessons from **Zipp**, **Ladybird LibJS**, **QuickJS**, **Nova**, **Jav
 - [x] **17A (`s17-bench-pgo`, `8e821db`):** Pure-Blood `tools/js-bench/` (13 JS+DOM workloads, ABBA comparative harness vs `node`/`bun`/`deno`/`qjs`, `13/13 ALL_CORRECT=1`) + 0-stale 2-stage PGO+ThinLTO pipeline (**1.237× / +19.14%** geomean speedup; **1.51×** DOM).
 - [x] **17B (`s17-vm-hotpath`, `5925e12`):** `@cold` unwind outlining, `@overflow(wrap)`, zero-clone views + `@budget(max_heap_allocs: 0)`, compact indexed `IcEntry` + 4-way polymorphic/proto/method ICs, cold `Object`/`Env` side-tables, Cons rope strings, and interleaved generational nursery GC — **2.141× (+53.3%)** geomean speedup on `blood-pgo` (`proto-method-hot` **8.77×**, `promise-microtask` **2.90×**, `map-set-heavy` **2.51×**, `json-roundtrip` **2.75 ms** vs Node V8 **5.25 ms**; microbench `str_concat` **104.24×**, `proto_method` **17.97×**, `-80%` RSS).
 
-### Wave 2 (In Flight — `s17-nanbox-regvm`)
-- [ ] **17C (`s17-nanbox-regvm`):**
-  - **8-byte NaN-boxed `u64` `Value` + immediate `i32` (SMI)** via zero-`unsafe` `std.f64.to_bits` / `std.f64.from_bits` (cutting `Value` size in half from 16B+ `enum` to 8B across stack, object slots, arrays, and constants).
-  - **Interned `AtomId(u32)` property & identifier keys** (QuickJS/Zipp pattern — replacing `Map<str, u32>` hashing in `Shape`, `Env`, and opcodes with `u32` IDs + slot-indexed lexical `Env`s).
-  - **Explicit-frame 3-address Register VM** (`Vec<u64>` register file + structured `Instr` enum ready for JIT consumption) + **Zipp-style second "lite" `@overflow(wrap)` hot-loop interpreter** for arithmetic/locals/IC-hit loads/direct calls.
-  - **Pre-built VM startup heap snapshot** (`bind.Pack`, Lightpanda/V8 pattern) for near-instant tab & WPT cold start.
+### Wave 2 (3/4 Completed on `s15-integration`, 17C Finalizing)
+- [ ] **17C (In Flight — `s17-nanbox-regvm`):**
+  - **8-byte NaN-boxed `u64` `Value` + immediate `i32` (SMI)** via zero-`unsafe` `std.f64.to_bits` / `std.f64.from_bits` (`pkg/js/nanval.blood`).
+  - **Interned `AtomId(u32)` property & identifier keys** (`Shape` + `Chunk.name_atoms`).
+  - **Explicit-frame 3-address Register VM** (`pkg/js/regvm.blood`, 36-byte `RegFrame`, fused `AddI32`/`MulAddI32RI`/`AddReturnR`, `IncRLt*Jump`, `CallBoundR`, O(1) `StrRope`, zero-Vec Promise microtasks) + **Zipp-style `@overflow(wrap)` lite loop**.
+  - **Wave-1 cross-track fixes** (interleaved safepoint GC rooting, iterative `getHTML`, `flex: 0 → 0%`, `css-variables`/`random`).
+
+### Wave 3B (Queued Immediately After `17C` Merges — Tier-0 Turbo + Tier-2 Live Wiring)
+- [ ] **17D — Tier-0 Turbo (`blood-browser` / Zipp pure-Blood patterns):**
+  - **Compact 32-bit `u32` register bytecode** (`code: [u32]` with biased immediate operands `0..127` regs / `128..255` small int literals) for tight LLVM dispatch I-cache.
+  - **Zero-frame fast entries:** `numeric_leaf` (straight-line `(a, b) => a - b` callbacks in `Array.sort`/`map`/`reduce` without frame push), `inline_expr` (ESM bundle export getters), and `NATIVE_NODE_GETTER` → `node_projection` (pure read-only DOM & `TypedArray.length` getters bypassing call-window setup).
+  - **Unified flat `Vec<u64>` word heap + inline object slots** (eliminating per-object `Vec<Value>` mallocs; in-place `copy_within` for dense array `shift`/`splice`).
+  - **Lazy per-function bytecode compilation** (parse to flat resolved AST, compile each function only on first call — huge win on large SPA bundles).
+  - **Watched prototype transition ICs (`cache_transition`) + shape-prefix `for..in` enumeration (`enumeration_shape`)** + **prebuilt VM startup heap snapshot** (`bind.Pack`).
 
 ---
 
@@ -52,17 +60,33 @@ Applying lessons from **Zipp**, **Ladybird LibJS**, **QuickJS**, **Nova**, **Jav
 ### Wave 1 (Completed on `s15-integration`)
 - [x] **18A (`s18-simd-html`, `48f83ec`):** Zero-`unsafe` `std.simd` (`u8x32` + `boolx32.bitmask()`) HTML5 tokenizer/scanner + zero-clone tree builder — **1.33×–2.78×** faster (`script_style` **987 MB/s**, `text_heavy` **939 MB/s**, `attr_heavy` **393 MB/s**, `-41%` to `-70%` allocs, `-100%` buffer copies) at **1,792/1,792 (100%)** `html5lib`.
 - [x] **18B (`s18-webidl-codegen`, `7b75055`):** Production build-time WebIDL → Blood binding generator (30 interfaces, 303 `HostMemberSpec`s / 196 JIT-direct eligible, packed `sequence<T>`, O(n) `record<K,V>`, zero-alloc `BufferSourceView`, `[CEReactions]`, `[Reflect]`, overload tables — generated 6,349-line module passes `blood check` + `0` lint).
-- [x] **18T (`s18-blood-tools`, `1481ea1`):** 100% pure-Blood `tools/dev/` workspace CLI, reflink worktree seeder, and parallel `PoolTasks` WPT runner (**2.01× faster** than Python `wpt_cli.py`, exact 42/42 & diff parity); retired all Python/Bash scripts under `scripts/`.
+- [x] **18T (`s18-blood-tools`, `1481ea1` + `aec012e`):** 100% pure-Blood `tools/dev/` workspace CLI, reflink worktree seeder, and parallel `PoolTasks` WPT runner (**2.01× faster** than Python `wpt_cli.py`, exact 42/42 & diff parity); retired all Python/Bash scripts under `scripts/`.
 
-### Wave 2 (In Flight — File-Disjoint Tracks)
-- [ ] **18C (`s18-css-parallel`):** Stylo-style **invalidation sets**, **sibling style sharing**, **safe parallel restyle** via Blood's `std.tasks.par_for_chunks_mut`, and zero-`unsafe` `std.simd` (`u8x32`) CSS tokenizer/scanner in `pkg/css/`. (Followed in Wave 3 by unifying `pkg/js/css_*.blood` onto `pkg/css/` + migrating DOM bindings to `pkg/webidl` codegen.)
-- [ ] **18D (`s18-fragment-tree`):** Separate persistent Box Tree from an **immutable, damage-tracked Fragment Tree** (Servo / LayoutNG / Moli pattern) in `pkg/layout/` + **zero-paint headless mode** in `pkg/paint/` so DOM reads only re-layout dirty subtrees.
+### Wave 2 (Completed on `s15-integration`!)
+- [x] **18C (`s18-css-parallel`, `752b5ba`):** Zero-`unsafe` `u8x32` SIMD CSS tokenizer (**2.89×**, **318.8 MB/s**), Stylo `InvalidationSet` incremental restyle (**467.8×**, `5.04 µs`), zero-alloc attribute-aware sibling sharing (**2.34×**), full 2,000-node cascade (**1.58×**), and safe parallel restyle (`resolve_styles_parallel(...) needs { std.tasks.Tasks }`).
+- [x] **18D (`s18-fragment-tree`, `9ee3684`):** Immutable, damage-tracked `FragmentTree` (`pkg/layout/fragment.blood`) with O(1) subtree reuse (**517.7×** headless geometry query, **118.2×** flex/grid/table incremental relayout, **73.4×** single-subtree relayout, **1.51×** full 500-box layout) + zero-paint `paint.Mode.HeadlessNoPaint` (**`1.34 ns`**, ~90,884× vs Full) & `HitTestOnly` (**2.35×**).
+
+### Wave 3A (In Flight — 5 Parallel File-Disjoint Tracks!)
+- [ ] **18E (`s19-css-splice`):** **In-place CSS `RuleIndex` splicing** (`pkg/css/splice.blood`) — mutating `insertRule`/`deleteRule`/`rule.style` edits `RuleIndex` in place and restyles *only* elements matching the spliced rule instead of rebuilding sheets (verified by randomized splice-vs-full-cascade equivalence fuzz tests).
+- [ ] **19-Browser (`s19-browser-wiring`):** Wire Sprint 18C `RuleIndex` invalidation + parallel CSS and Sprint 18D `layout.Cache`/`FragmentTree` + `paint.Mode.HeadlessNoPaint` directly into `pkg/browser/`.
+- [ ] **19-Harness (`s19-harness-wpt-unlock`):** Pure-Blood `tools/dev/` & `tools/wpt-runner/` standard WPT unlocks (`800×600` viewport, `AssertionError`/`fetch_json`, `<meta name="variant">`, `<link>`/`@import`/module fixtures) targeting **+25–35** official WPT files.
+- [ ] **19-SIMD-WebCap (`s19-simd-webcap`):** Zero-`unsafe` `std.simd` (`u8x32`) acceleration for WHATWG URL parsing, percent-encoding/decoding, and ASCII-fast-path charset/UTF-8 decoding in `pkg/web-cap/`.
 
 ---
 
 ## Sprint 19 — Tier 0 + Tier 2: JS → Pure Safe Blood (`caps: []`) → LLVM `-O3` (`pkg/js-blood-aot`)
 
-Primary architecture: **Tier 0** (world-class pure-Blood NaN-boxed Register VM + Lite Loop, 0 ms compile) + **Tier 2** (**JS → Pure Safe Blood (`caps: []`, zero `unsafe`) → LLVM `-O3` `cdylib` with content-addressed disk cache + AOT mode**) — delivering full LLVM `-O3` + AVX2/NEON peak throughput with **zero hand-written assembly**, **zero W^X `mprotect` attack surface**, full cross-arch portability (x86-64, ARM64, Wasm), and **compile-time Blood safety/capability verification of every JIT-compiled JS function**:
+Primary architecture: **Tier 0** (world-class pure-Blood NaN-boxed Register VM + Lite Loop, 0 ms compile) + **Tier 2** (**JS → Pure Safe Blood (`caps: []`, zero `unsafe`) → LLVM `-O3` `cdylib` with BLAKE3-256 disk cache + static AOT mode**) — delivering full LLVM `-O3` + AVX2/NEON peak throughput with **zero hand-written assembly**, **zero W^X `mprotect` attack surface**, full cross-arch portability (x86-64, ARM64, Wasm), and **compile-time Blood safety/capability verification of every JIT-compiled JS function**:
 
-- [ ] **19T2 (In Flight — `s19-blood-aot`):** Build `pkg/js-blood-aot` — typed JS/RegIR + IC-snapshot → pure safe Blood (`caps: []`) emitter (unboxed `i32`/`f64`, `@overflow(wrap)`, `std.simd` hints, NaN-boxed guards returning exact `DEOPT_AT(pc)` exits, shape-guarded slot loads, direct `HostMember` DOM calls), content-addressed disk cache (`blood build --emit cdylib --opt 3`, `< 1 ms` warm reload), minimal `dlopen` loader, AOT static-module mode, and end-to-end native execution + benchmark proofs vs Node/Bun.
-- [ ] **19B (Wave 3):** Wire `pkg/js-blood-aot` onto Sprint 17C's 3-address Register VM IC feedback snapshots with off-thread background compilation, disk cache persistence, OSR loop entry, direct DOM `HostMember` fast-entries (Sprint 18B `HostMemberSpec`), and continuous lockstep **Tier-0 vs Tier-2 parity CI** across Test262 + WPT + `tools/js-bench`.
+- [x] **19T2 (`s19-blood-aot`, `0ca5fde`):** Built `pkg/js-blood-aot` — typed RegIR + verifier + structured `while` emitter (100% emitted modules pass `caps: []`, zero `unsafe`, `blood check`, `0` lint), BLAKE3-256 disk cache (**42 µs** lookup + **157 µs** `dlopen` warm reload!), live LLVM `-O3` proofs (`Float64Array` 100k SAXPY **33.9 µs / 5.9 GFLOP/s**, 1M shape-guarded slot loop **3.13 ms / 3.13 ns/iter**, `sum(10M)` **23.15 ms / 10×**, exact `DEOPT_AT(pc)` with preserved registers).
+- [ ] **19T2-Fast (In Flight — `s19-tier2-fastcompile`):** Persistent pre-warmed Tier-2 `BLOOD_DB` + `BLOOD_DAEMON=1` (slashing cold compile time), multi-function `ModuleSpec` batching with cross-function inlining, explicit `std.simd` (`f64x4`/`i32x4`) emitter, JS/RegChunk lowerer, and head-to-head Tier-2 vs Node/Bun speed proofs.
+- [ ] **19B (Wave 3B):** Wire `pkg/js-blood-aot` onto Sprint 17C's 3-address Register VM IC feedback snapshots with off-thread background compilation, disk cache persistence, OSR loop entry, direct DOM `HostMember` fast-entries (Sprint 18B `HostMemberSpec`), and continuous lockstep **Tier-0 vs Tier-2 parity CI** across Test262 + WPT + `tools/js-bench`.
+
+---
+
+## Sprint 20 — Unification, Pure-Blood Wasm, Linker Ordering & Headless Automation
+
+- [ ] **20A — Unify CSS & Migrate DOM Bindings to `pkg/webidl`:** Deduplicate `pkg/js/css_*.blood` (`33.8k` LoC) onto `pkg/css/` as single source of truth; expand `.idl` specs and replace hand-written DOM/Web API glue with generated `pkg/webidl` modules; split `vm.blood` & `es_builtins.blood`.
+- [ ] **20B — Pure-Blood WebAssembly VM + Wasm SIMD (`pkg/js` / `pkg/wasm`):** Zero-`unsafe`, `caps: []` WebAssembly validator + interpreter + Wasm SIMD128 (and optional Tier-2 Wasm → Safe Blood → LLVM `-O3` lowering!).
+- [ ] **20C — Linker Hot-Function Ordering (`tools/dev`):** Pure-Blood symbol-ordering collector + `ld.lld --symbol-ordering-file` (`BLOOD_DIRECT_LD=0`) paired with `--pgo --lto thin` to pack hot functions contiguously and halve mapped code pages on cold start (`~12 MB → ~6 MB`).
+- [ ] **20D — Headless Automation & AI-Agent Surface (`pkg/browser` / `tools/`):** Built-in **CDP**, **WebDriver BiDi**, **MCP server**, structured **Markdown/JSON extraction**, and one-page-per-process worker pooling on top of `paint.Mode.HeadlessNoPaint` + `caps: []` engine isolation.
