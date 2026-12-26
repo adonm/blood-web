@@ -1031,14 +1031,20 @@ priv fn drain_microtasks_fetch(
     mut dom: html.Arena,
     has_dom: bool,
 ) -> () needs { Fetch } fails { Error } {
+    if vm.performing_microtask_checkpoint { return }
+    vm.performing_microtask_checkpoint = true
+    defer { vm.performing_microtask_checkpoint = false }
     while !vm.microtasks.is_empty() {
         vm.instructions += 1
         if vm.instructions > vm.max_instructions {
             fail Error.FuelExhausted
         }
         let .Some(task) = vm.microtasks.try_remove(0) else { break }
+        let saved_gc_roots = vm.gc_active_roots.len()
+        defer { vm.gc_active_roots.truncate(saved_gc_roots) }
         match move task {
             .Callback(cb) => {
+                vm.gc_active_roots.push(cb)
                 let res = try invoke_value(mut vm, cb, .Undefined, [], mut dom, has_dom)
                 match move res {
                     .Ok(_) => {}
@@ -1054,9 +1060,40 @@ priv fn drain_microtasks_fetch(
                 }
             }
             .PromiseReactionJob { handler, is_reject, settled_val, child } => {
+                vm.gc_active_roots.push(.Promise(child))
+                vm.gc_active_roots.push(settled_val)
+                if handler is .Some(cb_r) { vm.gc_active_roots.push(cb_r) }
                 match handler {
                     .Some(cb) => {
-                        let res = try invoke_value(mut vm, cb, .Undefined, [settled_val], mut dom, has_dom)
+                        let res: Result<Value, ExecError> = if cb is .Function(cfid) && vm.realm_by_env.is_empty() && vm.call_depth < MAX_CALL_DEPTH {
+                            let fidx = cfid.raw.to_u64()
+                            if fidx < vm.heap.functions.len()
+                                && vm.heap.functions[fidx].alive
+                                && vm.heap.functions[fidx].native_id == 0u32
+                                && !vm.heap.functions[fidx].is_class_ctor
+                                && !vm.heap.functions[fidx].is_async
+                                && !vm.heap.functions[fidx].is_generator
+                            {
+                                let fn_cid = vm.heap.functions[fidx].chunk_id
+                                if ensure_reg_chunk(mut vm, fn_cid.to_u64())
+                                    && vm.reg_chunks[fn_cid.to_u64()].is_fast_frame
+                                    && vm.reg_chunks[fn_cid.to_u64()].this_slot.is_none()
+                                {
+                                    let entry_cd = vm.call_depth
+                                    vm.call_depth += 1u32
+                                    let penv = vm.heap.functions[fidx].env ?? vm.global_env
+                                    let r = try exec_reg_chunk_1arg(mut vm, fn_cid, settled_val.to_nan(), penv, entry_cd, mut dom, has_dom)
+                                    vm.call_depth = entry_cd
+                                    r
+                                } else {
+                                    try invoke_value(mut vm, cb, .Undefined, [settled_val], mut dom, has_dom)
+                                }
+                            } else {
+                                try invoke_value(mut vm, cb, .Undefined, [settled_val], mut dom, has_dom)
+                            }
+                        } else {
+                            try invoke_value(mut vm, cb, .Undefined, [settled_val], mut dom, has_dom)
+                        }
                         match move res {
                             .Ok(v) => {
                                 let rres = try resolve_promise_vm(mut vm, child, v, mut dom, has_dom)
@@ -1095,6 +1132,8 @@ priv fn drain_microtasks_fetch(
                         fn_env: vm.global_env
                         promise: PromiseId { raw: 0 }
                     })
+                    vm.gc_active_roots.push(.Promise(frame.promise))
+                    vm.gc_active_roots.push(value)
                     let res = try run_async_frame(mut vm, move frame, .Some(value), is_throw, mut dom, has_dom)
                     match move res {
                         .Ok(_) => {}
@@ -1104,6 +1143,8 @@ priv fn drain_microtasks_fetch(
                 }
             }
             .ResumeAsyncGen { gid, value, is_throw } => {
+                vm.gc_active_roots.push(.Generator(gid))
+                vm.gc_active_roots.push(value)
                 let res = try async_gen_on_settled(mut vm, gid, value, is_throw, mut dom, has_dom)
                 match move res {
                     .Ok(_) => {}
@@ -4121,9 +4162,9 @@ priv fn call_phase12_native(
         }
         let aidx = rules_aid.raw.to_u64()
         if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
-            let next: Vec<Value> = Vec.with_capacity(cur_len + 1)
+            let next: Vec<NanVal> = Vec.with_capacity(cur_len + 1)
             for i in 0..idx_u { next.push(vm.heap.arrays[aidx].items[i]) }
-            next.push(parsed_rules[0])
+            next.push(parsed_rules[0].to_nan())
             for i in idx_u..cur_len { next.push(vm.heap.arrays[aidx].items[i]) }
             vm.heap.arrays[aidx].items = move next
         }
@@ -4159,7 +4200,8 @@ priv fn call_phase12_native(
         }
         let aidx = rules_aid.raw.to_u64()
         if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
-            if vm.heap.arrays[aidx].items.try_remove(idx_u) is .Some(.Object(del_oid)) {
+            if vm.heap.arrays[aidx].items.try_remove(idx_u) is .Some(del_v) && del_v.is_obj() {
+                let del_oid = del_v.as_obj()
                 vm.heap.set_prop(del_oid, "parentRule", .Null)
                 vm.heap.set_prop(del_oid, "parentStyleSheet", .Null)
             }
