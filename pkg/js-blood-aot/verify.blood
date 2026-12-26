@@ -20,6 +20,11 @@ pub enum VerifyError {
     DeoptPcOutOfRange { block: u32, pc: u32 }
     CallSelfArityMismatch { block: u32, expected: u32, got: u32 }
     InvalidBrandRange { block: u32, brand_min: u32, brand_max: u32 }
+    EmptyModule
+    InvalidEntryFn { entry_fn: u32, fn_count: u32 }
+    CallFnOutsideModule { block: u32, fn_idx: u32 }
+    InvalidCalleeFn { block: u32, fn_idx: u32, fn_count: u32 }
+    CallFnArityMismatch { block: u32, fn_idx: u32, expected: u32, got: u32 }
 }
 
 /// Check whether `name` is a safe Blood/C identifier fragment (`[A-Za-z_][A-Za-z0-9_]*`).
@@ -64,7 +69,13 @@ priv fn check_target(from_block: u32, target: u32, valid_ids: Set<u32>) fails { 
     }
 }
 
-priv fn verify_op(block_id: u32, op: Op, reg_count: u32, arg_count: u32) fails { VerifyError } {
+priv fn verify_op(
+    block_id: u32,
+    op: Op,
+    reg_count: u32,
+    arg_count: u32,
+    module_arities: [u32],
+) fails { VerifyError } {
     match op {
         .ConstI32 { dst, .. } => check_reg(block_id, dst, reg_count)?
         .ConstF64 { dst, .. } => check_reg(block_id, dst, reg_count)?
@@ -243,11 +254,69 @@ priv fn verify_op(block_id: u32, op: Op, reg_count: u32, arg_count: u32) fails {
                 check_reg(block_id, a, reg_count)?
             }
         }
+        .AddI32Wrap { dst, lhs, rhs }
+        | .SubI32Wrap { dst, lhs, rhs }
+        | .MulI32Wrap { dst, lhs, rhs }
+        | .Ushr { dst, lhs, rhs } => {
+            check_reg(block_id, dst, reg_count)?
+            check_reg(block_id, lhs, reg_count)?
+            check_reg(block_id, rhs, reg_count)?
+        }
+        .LoadSlotIndexed { dst, idx_reg, deopt_pc, .. } => {
+            check_reg(block_id, dst, reg_count)?
+            check_reg(block_id, idx_reg, reg_count)?
+            check_pc(block_id, deopt_pc)?
+        }
+        .CheckShape { dst, obj_reg, deopt_pc, .. } => {
+            check_reg(block_id, dst, reg_count)?
+            check_reg(block_id, obj_reg, reg_count)?
+            check_pc(block_id, deopt_pc)?
+        }
+        .VecF64Dot { dst, len_reg, deopt_pc, .. } => {
+            check_reg(block_id, dst, reg_count)?
+            check_reg(block_id, len_reg, reg_count)?
+            check_pc(block_id, deopt_pc)?
+        }
+        .VecF64Saxpy { dst, len_reg, alpha_reg, deopt_pc, .. } => {
+            check_reg(block_id, dst, reg_count)?
+            check_reg(block_id, len_reg, reg_count)?
+            check_reg(block_id, alpha_reg, reg_count)?
+            check_pc(block_id, deopt_pc)?
+        }
+        .VecF64DotAdd { dst, len_reg, delta_reg, deopt_pc, .. } => {
+            check_reg(block_id, dst, reg_count)?
+            check_reg(block_id, len_reg, reg_count)?
+            check_reg(block_id, delta_reg, reg_count)?
+            check_pc(block_id, deopt_pc)?
+        }
+        .VecI32Sum { dst, len_reg, deopt_pc, .. } => {
+            check_reg(block_id, dst, reg_count)?
+            check_reg(block_id, len_reg, reg_count)?
+            check_pc(block_id, deopt_pc)?
+        }
+        .CallFn { dst, fn_idx, arg_regs, deopt_pc, .. } => {
+            check_reg(block_id, dst, reg_count)?
+            check_pc(block_id, deopt_pc)?
+            for a in arg_regs {
+                check_reg(block_id, a, reg_count)?
+            }
+            if module_arities.len == 0u64 {
+                fail .CallFnOutsideModule { block: block_id, fn_idx }
+            }
+            let n_fns = module_arities.len.to_u32()
+            if fn_idx >= n_fns {
+                fail .InvalidCalleeFn { block: block_id, fn_idx, fn_count: n_fns }
+            }
+            let expected = module_arities[fn_idx.to_u64()]
+            let got = arg_regs.len().to_u32()
+            if got != expected {
+                fail .CallFnArityMismatch { block: block_id, fn_idx, expected, got }
+            }
+        }
     }
 }
 
-/// Strictly verify a `FnSpec` before optimization or Blood emission.
-pub fn verify_fn(spec: FnSpec) fails { VerifyError } {
+priv fn verify_fn_impl(spec: FnSpec, module_arities: [u32]) fails { VerifyError } {
     if !is_valid_ident(spec.name) {
         fail .InvalidFunctionName { name: spec.name.clone() }
     }
@@ -288,7 +357,7 @@ pub fn verify_fn(spec: FnSpec) fails { VerifyError } {
 
     for b in spec.blocks {
         for op in b.ops {
-            verify_op(b.id, op, spec.reg_count, spec.arg_count)?
+            verify_op(b.id, op, spec.reg_count, spec.arg_count, module_arities)?
         }
         match b.term {
             .Jump { target } => check_target(b.id, target, valid_ids)?
@@ -300,5 +369,32 @@ pub fn verify_fn(spec: FnSpec) fails { VerifyError } {
             .Return { reg, .. } => check_reg(b.id, reg, spec.reg_count)?
             .Deopt { pc } => check_pc(b.id, pc)?
         }
+    }
+}
+
+/// Strictly verify a standalone `FnSpec` before optimization or Blood emission.
+pub fn verify_fn(spec: FnSpec) fails { VerifyError } {
+    let empty: Vec<u32> = []
+    verify_fn_impl(spec, empty)?
+}
+
+/// Strictly verify a multi-function `ModuleSpec` (including cross-function `CallFn` targets & arities).
+pub fn verify_module(mspec: ModuleSpec) fails { VerifyError } {
+    if !is_valid_ident(mspec.name) {
+        fail .InvalidFunctionName { name: mspec.name.clone() }
+    }
+    if mspec.fns.is_empty() {
+        fail .EmptyModule
+    }
+    let fn_count = mspec.fns.len().to_u32()
+    if mspec.entry_fn >= fn_count {
+        fail .InvalidEntryFn { entry_fn: mspec.entry_fn, fn_count }
+    }
+    let arities: Vec<u32> = []
+    for f in mspec.fns {
+        arities.push(f.arg_count)
+    }
+    for f in mspec.fns {
+        verify_fn_impl(f, arities)?
     }
 }
