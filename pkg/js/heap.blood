@@ -755,6 +755,8 @@ pub struct Heap {
     pub atom_to_str: Vec<str> = []
     priv str_to_atom: std.SecureMap<str, AtomId> = std.SecureMap.with_key(default_heap_sip_key())
     pub small_int_strs: Vec<StrId> = []
+    pub ascii_char_ids: Vec<StrId> = []
+    priv empty_str_cache: u32 = 4294967295u32
     priv sym_registry: std.SecureMap<str, SymId> = std.SecureMap.with_key(default_heap_sip_key())
     priv str_hashes: Vec<u64> = []
     priv free_objects: Vec<u32> = []
@@ -928,6 +930,13 @@ pub fn Heap.alloc_shared_shape(mut h: Heap, keys: Vec<str>) -> ShapeId {
 @inline(always)
 pub fn Heap.obj_is_proto(h: Heap, idx: u64) -> bool {
     (h.objects[idx].obj_flags & OBJ_FLAG_IS_PROTO) != 0u8
+}
+
+pub fn Heap.mark_obj_proto(mut h: Heap, oid: ObjId) {
+    let idx = oid.raw.to_u64()
+    if idx < h.objects.len() {
+        h.objects[idx].obj_flags |= OBJ_FLAG_IS_PROTO
+    }
 }
 
 @inline(always)
@@ -1333,15 +1342,357 @@ pub fn Heap.obj_set_slot_raw(mut h: Heap, oidx: u64, slot: u64, raw: u64) {
 
 priv fn bytes_are_ascii(s: str) -> bool {
     let b: [u8] = s
-    let n = b.len()
-    for i in 0..n {
-        if b[i] >= 0x80u8 { return false }
+    let n = b.len
+    let pos: u64 = 0u64
+    while pos + 32u64 <= n {
+        let chunk = std.simd.u8x32.load_slice(b, pos)
+        let hi_mask = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(chunk, 0x80u8, 0xFFu8))
+        if hi_mask != 0u32 { return false }
+        pos += 32u64
+    }
+    while pos < n {
+        if b[pos] >= 0x80u8 { return false }
+        pos += 1u64
     }
     true
 }
 
+@inline(always)
+priv fn is_ascii_js_ws(b: u8) -> bool {
+    b == 0x20u8 || (b >= 0x09u8 && b <= 0x0Du8)
+}
+
+/// Zero-allocation SIMD `u8x32` ASCII substring search starting at `from`.
+priv fn ascii_find_bytes_from(hay: str, needle: str, from: u64) -> Option<u64> {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let hn = hb.len
+    let nn = nb.len
+    if nn == 0u64 {
+        return if from <= hn { .Some(from) } else { .None }
+    }
+    if from + nn > hn { return .None }
+    let limit = hn - nn + 1u64
+    let b0 = nb[0]
+    let pos = from
+    if nn == 1u64 {
+        while pos + 32u64 <= hn {
+            let c0 = std.simd.u8x32.load_slice(hb, pos)
+            let m = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(c0, b0, b0))
+            if m != 0u32 {
+                return .Some(pos + std.u32.trailing_zeros(m).to_u64())
+            }
+            pos += 32u64
+        }
+        while pos < hn {
+            if hb[pos] == b0 { return .Some(pos) }
+            pos += 1u64
+        }
+        return .None
+    }
+    let blast = nb[nn - 1u64]
+    while pos + 32u64 <= limit {
+        let c0 = std.simd.u8x32.load_slice(hb, pos)
+        let m = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(c0, b0, b0))
+        if m != 0u32 {
+            let cl = std.simd.u8x32.load_slice(hb, pos + nn - 1u64)
+            let ml = std.simd.boolx32.bitmask(std.simd.u8x32.in_range(cl, blast, blast))
+            m = m & ml
+        }
+        while m != 0u32 {
+            let tz = std.u32.trailing_zeros(m).to_u64()
+            let cand = pos + tz
+            let ok = if nn <= 2u64 {
+                true
+            } else {
+                for j in 1u64..(nn - 1u64) {
+                    if hb[cand + j] != nb[j] { break false }
+                } else {
+                    true
+                }
+            }
+            if ok { return .Some(cand) }
+            m = m & (m - 1u32)
+        }
+        pos += 32u64
+    }
+    while pos < limit {
+        if hb[pos] == b0 && hb[pos + nn - 1u64] == blast {
+            let ok = if nn <= 2u64 {
+                true
+            } else {
+                for j in 1u64..(nn - 1u64) {
+                    if hb[pos + j] != nb[j] { break false }
+                } else {
+                    true
+                }
+            }
+            if ok { return .Some(pos) }
+        }
+        pos += 1u64
+    }
+    .None
+}
+
+priv fn ascii_last_index_of(hay: str, needle: str, max_pos: u64) -> Option<u64> {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let hn = hb.len
+    let nn = nb.len
+    let clamped = if max_pos > hn { hn } else { max_pos }
+    if nn == 0u64 { return .Some(clamped) }
+    if nn > hn { return .None }
+    let start = std.num.min(clamped, hn - nn)
+    let b0 = nb[0]
+    let blast = nb[nn - 1u64]
+    loop (i: u64 = start + 1u64) {
+        if i == 0u64 { break }
+        let k = i - 1u64
+        if hb[k] == b0 && hb[k + nn - 1u64] == blast {
+            let ok = if nn <= 2u64 {
+                true
+            } else {
+                for j in 1u64..(nn - 1u64) {
+                    if hb[k + j] != nb[j] { break false }
+                } else {
+                    true
+                }
+            }
+            if ok { return .Some(k) }
+        }
+        continue(k)
+    }
+    .None
+}
+
+@inline(always)
+priv fn ascii_starts_with_at(hay: str, needle: str, pos: u64) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let hn = hb.len
+    let nn = nb.len
+    if pos + nn > hn { return false }
+    for j in 0u64..nn {
+        if hb[pos + j] != nb[j] { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn ascii_ends_with_at(hay: str, needle: str, end_pos: u64) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let nn = nb.len
+    if nn > end_pos || end_pos > hb.len { return false }
+    let start = end_pos - nn
+    for j in 0u64..nn {
+        if hb[start + j] != nb[j] { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn ascii_trim_bounds(s: str, trim_left: bool, trim_right: bool) -> (u64, u64) {
+    let b: [u8] = s
+    let lo: u64 = 0u64
+    let hi = b.len
+    if trim_left {
+        while lo < hi && is_ascii_js_ws(b[lo]) { lo += 1u64 }
+    }
+    if trim_right {
+        while hi > lo && is_ascii_js_ws(b[hi - 1u64]) { hi -= 1u64 }
+    }
+    (lo, hi)
+}
+
+/// Zero-allocation UTF-16 code unit count for non-ASCII strings.
+priv fn utf16_len_of_str(s: str) -> u64 {
+    let n: u64 = 0u64
+    for c: u32 in s.chars() {
+        if c > 0xFFFFu32 && !(c >= 0x10F000u32 && c <= 0x10F7FFu32) {
+            n += 2u64
+        } else {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Zero-allocation single UTF-16 code unit lookup for non-ASCII strings.
+priv fn utf16_unit_at_str(s: str, target: u64) -> Option<u16> {
+    let pos: u64 = 0u64
+    for c: u32 in s.chars() {
+        if c >= 0x10F000u32 && c <= 0x10F7FFu32 {
+            if pos == target {
+                return .Some((0xD800u32 + (c - 0x10F000u32)).to_u16())
+            }
+            pos += 1u64
+        } else if c <= 0xFFFFu32 {
+            if pos == target {
+                return .Some(c.to_u16())
+            }
+            pos += 1u64
+        } else {
+            let v = c - 0x10000u32
+            if pos == target {
+                return .Some((0xD800u32 + (v >> 10u32)).to_u16())
+            }
+            if pos + 1u64 == target {
+                return .Some((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+            }
+            pos += 2u64
+        }
+    }
+    .None
+}
+
+/// Zero-Vec-allocation UTF-16 slice `[start..end)` directly from a UTF-8 `str`.
+priv fn utf16_slice_str_direct(s: str, start: u64, end: u64) -> str {
+    if start >= end { return "" }
+    let out = ""
+    let pos: u64 = 0u64
+    let pending_hi: u32 = 0u32
+    for c: u32 in s.chars() {
+        if pos >= end { break }
+        if c >= 0x10F000u32 && c <= 0x10F7FFu32 {
+            if pos >= start {
+                let u = 0xD800u32 + (c - 0x10F000u32)
+                if pending_hi != 0u32 {
+                    if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+                        let cp = 0x10000u32 + ((pending_hi - 0xD800u32) << 10u32) + (u - 0xDC00u32)
+                        std.text.push_scalar(mut out, cp)
+                        pending_hi = 0u32
+                    } else {
+                        std.text.push_scalar(mut out, 0x10F000u32 + (pending_hi - 0xD800u32))
+                        if u >= 0xD800u32 && u <= 0xDBFFu32 {
+                            pending_hi = u
+                        } else {
+                            pending_hi = 0u32
+                            std.text.push_scalar(mut out, c)
+                        }
+                    }
+                } else if u >= 0xD800u32 && u <= 0xDBFFu32 {
+                    pending_hi = u
+                } else {
+                    std.text.push_scalar(mut out, c)
+                }
+            }
+            pos += 1u64
+        } else if c <= 0xFFFFu32 {
+            if pos >= start {
+                if pending_hi != 0u32 {
+                    std.text.push_scalar(mut out, 0x10F000u32 + (pending_hi - 0xD800u32))
+                    pending_hi = 0u32
+                }
+                std.text.push_scalar(mut out, c)
+            }
+            pos += 1u64
+        } else {
+            let v = c - 0x10000u32
+            let hi = 0xD800u32 + (v >> 10u32)
+            let lo = 0xDC00u32 + (v & 0x3FFu32)
+            if pos >= start && pos + 2u64 <= end {
+                if pending_hi != 0u32 {
+                    std.text.push_scalar(mut out, 0x10F000u32 + (pending_hi - 0xD800u32))
+                    pending_hi = 0u32
+                }
+                std.text.push_scalar(mut out, c)
+            } else {
+                if pos >= start && pos < end {
+                    if pending_hi != 0u32 {
+                        std.text.push_scalar(mut out, 0x10F000u32 + (pending_hi - 0xD800u32))
+                    }
+                    pending_hi = hi
+                }
+                if pos + 1u64 >= start && pos + 1u64 < end {
+                    if pending_hi != 0u32 {
+                        let cp = 0x10000u32 + ((pending_hi - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                        std.text.push_scalar(mut out, cp)
+                        pending_hi = 0u32
+                    } else {
+                        std.text.push_scalar(mut out, 0x10F000u32 + (lo - 0xD800u32))
+                    }
+                }
+            }
+            pos += 2u64
+        }
+    }
+    if pending_hi != 0u32 {
+        std.text.push_scalar(mut out, 0x10F000u32 + (pending_hi - 0xD800u32))
+    }
+    out
+}
+
+/// Pre-interned empty string StrId (O(1), 0 allocations after first call).
+@inline(always)
+pub fn Heap.empty_str_id(mut h: Heap) -> StrId {
+    if h.empty_str_cache != 4294967295u32 {
+        return StrId { raw: h.empty_str_cache }
+    }
+    h.init_empty_str_id()
+}
+
+@cold
+priv fn Heap.init_empty_str_id(mut h: Heap) -> StrId {
+    let id = StrId { raw: h.strings.len().to_u32() }
+    h.strings.push("")
+    while h.str_flags.len() < h.strings.len() {
+        h.str_flags.push(STR_FLAG_UNKNOWN)
+    }
+    h.str_flags[id.raw.to_u64()] = STR_FLAG_FLAT_ASCII
+    h.empty_str_cache = id.raw
+    id
+}
+
+/// Pre-interned 128-entry single-char ASCII StrId table (O(1), 0 allocations, 0 hash lookups).
+@inline(always)
+pub fn Heap.ascii_char_id(mut h: Heap, b: u8) -> StrId {
+    if !h.ascii_char_ids.is_empty() {
+        return h.ascii_char_ids[b.to_u64()]
+    }
+    h.init_ascii_char_ids(b)
+}
+
+@cold
+priv fn Heap.init_ascii_char_ids(mut h: Heap, b: u8) -> StrId {
+    let tbl: Vec<StrId> = Vec.with_capacity(128)
+    for c in 0u64..128u64 {
+        let s = std.text.from_scalar(c.to_u32())
+        let id = StrId { raw: h.strings.len().to_u32() }
+        h.strings.push(move s)
+        while h.str_flags.len() < h.strings.len() {
+            h.str_flags.push(STR_FLAG_UNKNOWN)
+        }
+        h.str_flags[id.raw.to_u64()] = STR_FLAG_FLAT_ASCII
+        tbl.push(id)
+    }
+    h.ascii_char_ids = move tbl
+    h.ascii_char_ids[b.to_u64()]
+}
+
+/// Fast `i32` SMI to ASCII `StrId` (0 allocs for `0..256`, single alloc for any other `i32`).
+@inline(always)
+pub fn Heap.smi_to_str(mut h: Heap, n: i32) -> StrId {
+    if n >= 0i32 && n < 256i32 {
+        if h.small_int_str(n) is .Some(sid) {
+            return sid
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(12)
+    buf.push_i64(n.to_i64())
+    let out = (try buf.to_str()).ok() ?? ""
+    h.alloc_str_owned_ascii(move out)
+}
+
 pub fn Heap.alloc_str(mut h: Heap, s: str) -> StrId {
-    let can_intern = s.len() <= 24
+    let slen = s.len()
+    if slen == 0u64 {
+        return h.empty_str_id()
+    }
+    if slen == 1u64 && s.byte(0) < 0x80u8 {
+        return h.ascii_char_id(s.byte(0))
+    }
+    let can_intern = slen <= 24u64
     if can_intern {
         if h.str_index.index_of_str_opt(s) is .Some(si) {
             let id = h.str_index.values_view()[si]
@@ -1352,6 +1703,11 @@ pub fn Heap.alloc_str(mut h: Heap, s: str) -> StrId {
         }
     }
     let id = StrId { raw: h.strings.len().to_u32() }
+    let flag = if slen <= 64u64 {
+        if bytes_are_ascii(s) { STR_FLAG_FLAT_ASCII } else { STR_FLAG_FLAT_NONASCII }
+    } else {
+        STR_FLAG_UNKNOWN
+    }
     if can_intern && h.str_index.len() < 4096 {
         h.strings.push(s.clone())
         h.str_index.insert(s.clone(), id)
@@ -1361,16 +1717,278 @@ pub fn Heap.alloc_str(mut h: Heap, s: str) -> StrId {
     while h.str_flags.len() < h.strings.len() {
         h.str_flags.push(STR_FLAG_UNKNOWN)
     }
+    h.str_flags[id.raw.to_u64()] = flag
     id
 }
 
 pub fn Heap.alloc_str_owned(mut h: Heap, move s: str) -> StrId {
+    let slen = s.len()
+    if slen == 0u64 {
+        return h.empty_str_id()
+    }
+    if slen == 1u64 && s.byte(0) < 0x80u8 {
+        return h.ascii_char_id(s.byte(0))
+    }
     let id = StrId { raw: h.strings.len().to_u32() }
     h.strings.push(move s)
     while h.str_flags.len() < h.strings.len() {
         h.str_flags.push(STR_FLAG_UNKNOWN)
     }
     id
+}
+
+pub fn Heap.alloc_str_owned_ascii(mut h: Heap, move s: str) -> StrId {
+    let slen = s.len()
+    if slen == 0u64 {
+        return h.empty_str_id()
+    }
+    if slen == 1u64 {
+        return h.ascii_char_id(s.byte(0))
+    }
+    let id = StrId { raw: h.strings.len().to_u32() }
+    h.strings.push(move s)
+    while h.str_flags.len() < h.strings.len() {
+        h.str_flags.push(STR_FLAG_UNKNOWN)
+    }
+    h.str_flags[id.raw.to_u64()] = STR_FLAG_FLAT_ASCII
+    id
+}
+
+/// Zero-copy slice allocation from a known-flat-ASCII string `h.strings[src_idx][start..end]`.
+/// Returns `empty_str_id` / `ascii_char_id` / `src_idx` / interned `StrId` with 0 allocations on hits.
+pub fn Heap.alloc_ascii_slice(mut h: Heap, src_idx: u64, start: u64, end: u64) -> StrId {
+    if start >= end {
+        return h.empty_str_id()
+    }
+    let slen = end - start
+    if slen == 1u64 {
+        return h.ascii_char_id(h.strings[src_idx].byte(start))
+    }
+    if start == 0u64 && end == h.strings[src_idx].len() {
+        return StrId { raw: src_idx.to_u32() }
+    }
+    if slen <= 24u64 {
+        let sub_v: view str = h.strings[src_idx][start..end]
+        if h.str_index.index_of_str_opt(sub_v) is .Some(si) {
+            let id = h.str_index.values_view()[si]
+            let idx = id.raw.to_u64()
+            if idx < h.strings.len() && h.strings[idx] == sub_v {
+                return id
+            }
+        }
+        let owned = sub_v.to_owned()
+        let id = StrId { raw: h.strings.len().to_u32() }
+        if h.str_index.len() < 4096 {
+            h.str_index.insert(owned.clone(), id)
+        }
+        h.strings.push(move owned)
+        while h.str_flags.len() < h.strings.len() {
+            h.str_flags.push(STR_FLAG_UNKNOWN)
+        }
+        h.str_flags[id.raw.to_u64()] = STR_FLAG_FLAT_ASCII
+        return id
+    }
+    let sub_v: view str = h.strings[src_idx][start..end]
+    let owned = sub_v.to_owned()
+    let id = StrId { raw: h.strings.len().to_u32() }
+    h.strings.push(move owned)
+    while h.str_flags.len() < h.strings.len() {
+        h.str_flags.push(STR_FLAG_UNKNOWN)
+    }
+    h.str_flags[id.raw.to_u64()] = STR_FLAG_FLAT_ASCII
+    id
+}
+
+/// Ensures `id` is flattened in-place and classified as `STR_FLAG_FLAT_ASCII` or `STR_FLAG_FLAT_NONASCII`.
+@inline(always)
+pub fn Heap.ensure_str_flat_classified(mut h: Heap, id: StrId) -> u8 {
+    let idx = id.raw.to_u64()
+    if idx >= h.strings.len() { return STR_FLAG_FLAT_ASCII }
+    if idx < h.str_flags.len() {
+        let f = h.str_flags[idx]
+        if f == STR_FLAG_FLAT_ASCII || f == STR_FLAG_FLAT_NONASCII {
+            return f
+        }
+    }
+    h.ensure_str_flat_classified_slow(id)
+}
+
+@cold
+priv fn Heap.ensure_str_flat_classified_slow(mut h: Heap, id: StrId) -> u8 {
+    let idx = id.raw.to_u64()
+    if idx >= h.strings.len() { return STR_FLAG_FLAT_ASCII }
+    while h.str_flags.len() < h.strings.len() {
+        h.str_flags.push(STR_FLAG_UNKNOWN)
+    }
+    let f = h.str_flags[idx]
+    if f >= STR_FLAG_ROPE_ASCII {
+        h.ensure_flat_str(id)
+        return h.str_flags[idx]
+    }
+    if f == STR_FLAG_UNKNOWN {
+        let nf = if bytes_are_ascii(h.strings[idx]) { STR_FLAG_FLAT_ASCII } else { STR_FLAG_FLAT_NONASCII }
+        h.str_flags[idx] = nf
+        return nf
+    }
+    f
+}
+
+/// Zero-copy string equality (no cloning for flat strings; O(1) length reject for ropes).
+@inline(always)
+pub fn Heap.str_eq(h: Heap, a: StrId, b: StrId) -> bool {
+    if a == b { return true }
+    let aidx = a.raw.to_u64()
+    let bidx = b.raw.to_u64()
+    if aidx >= h.strings.len() || bidx >= h.strings.len() {
+        return h.get_str(a) == h.get_str(b)
+    }
+    if !h.has_ropes {
+        return h.strings[aidx].len() == h.strings[bidx].len() && h.strings[aidx] == h.strings[bidx]
+    }
+    let a_rope = aidx < h.str_flags.len() && h.str_flags[aidx] >= STR_FLAG_ROPE_ASCII
+    let b_rope = bidx < h.str_flags.len() && h.str_flags[bidx] >= STR_FLAG_ROPE_ASCII
+    if !a_rope && !b_rope {
+        return h.strings[aidx].len() == h.strings[bidx].len() && h.strings[aidx] == h.strings[bidx]
+    }
+    h.str_byte_len(a) == h.str_byte_len(b) && h.get_str(a) == h.get_str(b)
+}
+
+/// Push flat or rope string bytes directly into `buf` without intermediate clones.
+pub fn Heap.push_str_into_bytes(h: Heap, id: StrId, mut buf: std.bytes.Bytes) {
+    let idx = id.raw.to_u64()
+    if idx >= h.strings.len() { return }
+    if !h.has_ropes || idx >= h.str_flags.len() || h.str_flags[idx] < STR_FLAG_ROPE_ASCII {
+        buf.push_str(h.strings[idx])
+        return
+    }
+    let work: Vec<StrId> = Vec.with_capacity(32)
+    work.push(id)
+    while work.try_pop() is .Some(cur) {
+        let cidx = cur.raw.to_u64()
+        if cidx >= h.strings.len() { continue }
+        if cidx < h.str_flags.len() && h.str_flags[cidx] >= STR_FLAG_ROPE_ASCII && cidx < h.str_rope_idx.len() {
+            let rslot = h.str_rope_idx[cidx].to_u64()
+            if rslot < h.str_rope_nodes.len() {
+                let r = h.str_rope_nodes[rslot]
+                work.push(r.right)
+                work.push(r.left)
+                continue
+            }
+        }
+        buf.push_str(h.strings[cidx])
+    }
+}
+
+/// Zero-copy SIMD-accelerated ASCII `String.prototype.split` returning a dense `ArrId`.
+pub fn Heap.split_ascii(mut h: Heap, src_idx: u64, sep_idx: u64, limit: Option<u64>) -> ArrId {
+    if limit == .Some(0u64) {
+        return h.alloc_array()
+    }
+    let slen = h.strings[src_idx].len()
+    let sep_len = h.strings[sep_idx].len()
+    if sep_len == 0u64 {
+        let take = match limit {
+            .Some(lim) => std.num.min(lim, slen)
+            .None => slen
+        }
+        let items: Vec<NanVal> = Vec.with_capacity(take)
+        for i in 0u64..take {
+            let b = h.strings[src_idx].byte(i)
+            items.push(NanVal.from_str(h.ascii_char_id(b)))
+        }
+        return h.alloc_array_with_nan(move items)
+    }
+    let items: Vec<NanVal> = Vec.with_capacity(16)
+    let cur: u64 = 0u64
+    loop {
+        if limit is .Some(lim) && items.len() >= lim { break }
+        let found = ascii_find_bytes_from(h.strings[src_idx], h.strings[sep_idx], cur)
+        match found {
+            .Some(pos) => {
+                let sid = h.alloc_ascii_slice(src_idx, cur, pos)
+                items.push(NanVal.from_str(sid))
+                cur = pos + sep_len
+            }
+            .None => {
+                let sid = h.alloc_ascii_slice(src_idx, cur, slen)
+                items.push(NanVal.from_str(sid))
+                break
+            }
+        }
+    }
+    h.alloc_array_with_nan(move items)
+}
+
+/// Single-allocation zero-clone `Array.prototype.join` for dense plain arrays of primitives/strings.
+pub fn Heap.join_dense_array(mut h: Heap, aidx: u64, sep_sid: Option<StrId>) -> Option<StrId> {
+    if aidx >= h.arrays.len() || !h.arrays[aidx].alive { return .None }
+    let items_len = h.arrays[aidx].items.len()
+    if items_len == 0u64 {
+        return .Some(h.empty_str_id())
+    }
+    let sep_len: u64 = 1u64
+    let sep_is_ascii = true
+    let sep_idx: u64 = 0u64
+    let has_sep_sid = false
+    if sep_sid is .Some(ssid) {
+        let sf = h.ensure_str_flat_classified(ssid)
+        sep_idx = ssid.raw.to_u64()
+        sep_len = h.strings[sep_idx].len()
+        sep_is_ascii = sf == STR_FLAG_FLAT_ASCII
+        has_sep_sid = true
+    }
+    let total: u64 = sep_len * (items_len - 1u64)
+    let all_ascii = sep_is_ascii
+    for i in 0u64..items_len {
+        let el = h.arrays[aidx].items[i]
+        if el.is_str() {
+            let sid = el.as_str()
+            let sidx = sid.raw.to_u64()
+            total += h.str_byte_len(sid)
+            if all_ascii {
+                if sidx < h.str_flags.len() {
+                    let fl = h.str_flags[sidx]
+                    if fl != STR_FLAG_FLAT_ASCII && fl != STR_FLAG_ROPE_ASCII {
+                        all_ascii = false
+                    }
+                } else {
+                    all_ascii = false
+                }
+            }
+        } else if el.is_undef() || el.is_null() {
+            // empty
+        } else if el.is_smi() {
+            total += 11u64
+        } else if el.is_bool() {
+            total += 5u64
+        } else {
+            return .None
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..items_len {
+        if i > 0u64 && sep_len > 0u64 {
+            if has_sep_sid {
+                buf.push_str(h.strings[sep_idx])
+            } else {
+                buf.push_byte(0x2Cu8)
+            }
+        }
+        let el = h.arrays[aidx].items[i]
+        if el.is_str() {
+            h.push_str_into_bytes(el.as_str(), mut buf)
+        } else if el.is_smi() {
+            buf.push_i64(el.as_smi().to_i64())
+        } else if el.is_bool() {
+            buf.push_str(if el.raw == NAN_TRUE.raw { "true" } else { "false" })
+        }
+    }
+    let out = (try buf.to_str()).ok() ?? ""
+    if all_ascii {
+        .Some(h.alloc_str_owned_ascii(move out))
+    } else {
+        .Some(h.alloc_str_owned(move out))
+    }
 }
 
 pub fn Heap.alloc_str_real_unicode(mut h: Heap, s: str) -> StrId {
@@ -5467,7 +6085,7 @@ pub fn Value.strict_eq(l: Value, r: Value, heap: Heap) -> bool {
             _ => false
         }
         .Str(a) => match r {
-            .Str(b) => a == b || (heap.str_byte_len(a) == heap.str_byte_len(b) && heap.get_str(a) == heap.get_str(b))
+            .Str(b) => heap.str_eq(a, b)
             _ => false
         }
         .Object(a) => match r {

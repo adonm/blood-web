@@ -6598,6 +6598,140 @@ test "Sprint 17D Tier-0 Turbo v2: inline-slot pool, overflow, SecureMap, transit
     assert vm2.ic_hits >= 100u64
 }
 
+test "Wave 5A: ES2025 UTF-16 surrogate pairs, lone surrogates, non-ASCII search/trim/split/join" {
+    let vm = Vm.new()
+    let src = """
+        // Astral plane surrogate pair (U+1F600 = D83D DE00)
+        const s = "a\\u{1F600}b";
+        const lenOk = s.length === 4 && s["length"] === 4;
+        const ccOk = s.charCodeAt(0) === 97 && s.charCodeAt(1) === 0xD83D && s.charCodeAt(2) === 0xDE00 && s.charCodeAt(3) === 98 && Number.isNaN(s.charCodeAt(4)) && Number.isNaN(s.charCodeAt(-1));
+        const caOk = s.charAt(0) === "a" && s.charAt(1).charCodeAt(0) === 0xD83D && s.charAt(2).charCodeAt(0) === 0xDE00 && s.charAt(3) === "b" && s.charAt(4) === "" && s[0] === "a" && s[3] === "b";
+        const slOk = s.slice(1, 3) === "\\u{1F600}" && s.slice(1, 2).charCodeAt(0) === 0xD83D && s.slice(2, 3).charCodeAt(0) === 0xDE00 && s.substring(3, 1) === "\\u{1F600}";
+        // Combining lone surrogates via +
+        const combined = "\\uD83D" + "\\uDE00";
+        const combOk = combined.length === 2 && combined === "\\u{1F600}" && combined.charCodeAt(0) === 0xD83D && combined.charCodeAt(1) === 0xDE00;
+        // Non-ASCII needle against ASCII haystack
+        const ascii = "hello world hello";
+        const naSearchOk = ascii.indexOf("é") === -1 && !ascii.includes("😀") && !ascii.startsWith("é") && !ascii.endsWith("é") && ascii.lastIndexOf("é") === -1;
+        // Non-ASCII JS whitespace trim
+        const ws = "\\u00A0\\uFEFF \\t hello \\u2028\\u3000";
+        const trimOk = ws.trim() === "hello" && ws.trimStart() === "hello \\u2028\\u3000" && ws.trimEnd() === "\\u00A0\\uFEFF \\t hello";
+        // Mixed ASCII/Unicode & sparse/holey Array.prototype.join
+        const holey = ["a", , "b"];
+        Array.prototype[1] = "X";
+        const hJoin = holey.join("-");
+        delete Array.prototype[1];
+        const uJoin = ["café", 42, true, null, undefined, "🚀"].join("|");
+        const joinOk = hJoin === "a-X-b" && uJoin === "café|42|true|||🚀";
+        lenOk + "|" + ccOk + "|" + caOk + "|" + slOk + "|" + combOk + "|" + naSearchOk + "|" + trimOk + "|" + joinOk;
+        """
+    let res = try vm.eval_standalone(src)
+    let .Ok(val) = move res else { assert false; return }
+    assert val.to_display(vm.heap) == "true|true|true|true|true|true|true|true"
+}
+
+test "Wave 5A: rope concat, in-place flatten, ASCII fast paths, and String.prototype IC invalidation" {
+    let vm = Vm.new()
+    let src = """
+        // Build a large rope via repeated +
+        let rope = "";
+        for (let i = 0; i < 80; i++) {
+            rope += "key_" + i + "=val_" + (i + 300) + "\\n";
+        }
+        const ropeLen = rope.length;
+        // Repeated charCodeAt/charAt/s[i]/slice/substring/indexOf/lastIndexOf/includes/startsWith/endsWith/trim/split on rope
+        let hash = 2166136261 | 0;
+        for (let i = 0; i < rope.length; i++) {
+            const cc = rope.charCodeAt(i);
+            const ch = rope.charAt(i);
+            if (ch !== rope[i]) throw new Error("charAt/index mismatch");
+            hash = Math.imul(hash ^ cc, 16777619) | 0;
+        }
+        const lines = rope.split("\\n");
+        const idxOk = rope.indexOf("key_42=val_342") > 0
+            && rope.indexOf("key_42=val_342", 10) === rope.indexOf("key_42=val_342")
+            && rope.lastIndexOf("key_79=val_379") > 0
+            && rope.includes("=val_310")
+            && !rope.includes("missing_needle")
+            && rope.startsWith("key_0=val_300")
+            && rope.startsWith("val_300", 6)
+            && rope.endsWith("val_379\\n")
+            && rope.endsWith("key_0", 5);
+        const trimOk = "  \\t\\n  hello world \\r\\n ".trim() === "hello world"
+            && "already".trim() === "already"
+            && "   ".trim() === ""
+            && " a ".trimStart() === "a "
+            && " a ".trimEnd() === " a";
+        const sliceOk = lines[0].slice(0, 5) === "key_0"
+            && lines[0].slice(-7) === "val_300"
+            && lines[0].substring(5, 0) === "key_0"
+            && lines.length === 81
+            && lines.slice(0, 3).join("|") === "key_0=val_300|key_1=val_301|key_2=val_302";
+        // Monkey-patching String.prototype must invalidate CallMethodR native string IC
+        function readFirst(x) { return x.charCodeAt(0); }
+        let before = 0;
+        for (let i = 0; i < 10; i++) before += readFirst("A");
+        const orig = String.prototype.charCodeAt;
+        String.prototype.charCodeAt = function() { return 999; };
+        const after = readFirst("A");
+        String.prototype.charCodeAt = orig;
+        const restored = readFirst("A");
+        const icInvOk = before === 650 && after === 999 && restored === 65;
+        (ropeLen > 1000) + "|" + (hash !== 0) + "|" + idxOk + "|" + trimOk + "|" + sliceOk + "|" + icInvOk;
+        """
+    let res = try vm.eval_standalone(src)
+    let .Ok(val) = move res else { assert false; return }
+    assert val.to_display(vm.heap) == "true|true|true|true|true|true"
+}
+
+test "Wave 5A: zero heap allocation budget on hot string lexer loop" {
+    let vm = Vm.new()
+    let setup = """
+        let payload = "";
+        for (let r = 0; r < 10; r++) {
+            payload += "const item = a < b && c > 0; return item; ";
+        }
+        const KEYWORDS = { const: 1, return: 2, item: 3 };
+        function hotStringScan() {
+            const n = payload.length;
+            let acc = 2166136261 | 0;
+            let i = 0;
+            while (i < n) {
+                const cc = payload.charCodeAt(i);
+                const ch = payload.charAt(i);
+                const ch2 = payload[i];
+                if (ch === ch2 && (ch === "&" || ch === "<" || ch === ">")) {
+                    acc = Math.imul(acc ^ (cc + 7), 16777619) | 0;
+                } else {
+                    acc = Math.imul(acc ^ cc, 16777619) | 0;
+                }
+                i++;
+            }
+            if (payload.startsWith("const") && payload.endsWith("; ") && payload.includes("return")) {
+                const pos = payload.indexOf("return", 10);
+                const kw = payload.slice(pos, pos + 6);
+                const trimmed = kw.trim();
+                acc = (acc ^ (KEYWORDS[trimmed] || 0) ^ pos) | 0;
+            }
+            return acc;
+        }
+        hotStringScan();
+        """
+    let _ = try vm.eval_standalone(setup)
+    let .Ok(invoke_cid) = try compile_source("hotStringScan()", mut vm.ast, mut vm.chunks, mut vm.heap) else {
+        assert false
+        return
+    }
+    let dom = html.Arena.new()
+    let warm = run_precompiled_zero_alloc_unbounded(mut vm, invoke_cid, mut dom)
+    assert warm is .Number(_)
+    vm.instructions = 0
+    let hits_before = vm.ic_hits
+    let hot_val = run_precompiled_zero_alloc(mut vm, invoke_cid, mut dom)
+    assert hot_val == warm
+    assert vm.ic_hits > hits_before + 800
+}
+
 
 
 
