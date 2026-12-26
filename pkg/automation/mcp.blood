@@ -189,6 +189,27 @@ priv fn mcp_tools_list(id: RpcId) -> str {
     )
     write_tool_schema(
         mut w,
+        "browser_set_style",
+        "Mutate inline CSS styles on an element via incremental CSSOM restyle + FragmentTree relayout.",
+        "{\"selector\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"node_id\":{\"type\":\"number\"},\"property\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"css_text\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"}}",
+        [],
+    )
+    write_tool_schema(
+        mut w,
+        "browser_query_selector",
+        "Query DOM element(s) by CSS selector or @eN ref and return node IDs, tags, text, and FragmentTree boxes.",
+        "{\"selector\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"},\"session_id\":{\"type\":\"string\"}}",
+        ["selector"],
+    )
+    write_tool_schema(
+        mut w,
+        "browser_get_layout_metrics",
+        "Return viewport dimensions, content size, scroll offsets, and last incremental frame telemetry.",
+        "{\"session_id\":{\"type\":\"string\"}}",
+        [],
+    )
+    write_tool_schema(
+        mut w,
         "browser_close_page",
         "Close a headless page session by session_id (or the active page).",
         "{\"session_id\":{\"type\":\"string\"}}",
@@ -220,6 +241,9 @@ priv fn mcp_tools_call(
         "browser_eval_js" => mcp_tool_eval_js(mut pool, id, args_opt)
         "browser_click" => mcp_tool_click(mut pool, id, args_opt)
         "browser_type" => mcp_tool_type(mut pool, id, args_opt)
+        "browser_set_style" => mcp_tool_set_style(mut pool, id, args_opt)
+        "browser_query_selector" => mcp_tool_query_selector(mut pool, id, args_opt)
+        "browser_get_layout_metrics" => mcp_tool_get_layout_metrics(pool, id, args_opt)
         "browser_close_page" => mcp_tool_close_page(mut pool, id, args_opt)
         _ => mcp_error(id, -32602, "Unknown tool: $tool_name")
     }
@@ -428,6 +452,203 @@ priv fn mcp_tool_type(
     w.begin_object()
     w.field_bool("typed", true)
     w.field_str("text", text)
+    w.field_str("session_id", sid)
+    w.end_object()
+    mcp_tool_result(id, w.finish(), false)
+}
+
+priv fn mcp_tool_set_style(
+    mut pool: SessionPool,
+    id: RpcId,
+    args_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(sid) = resolve_mcp_session(pool, args_opt) else {
+        return mcp_tool_result(id, "No active page session", true)
+    }
+    let .Some(a) = args_opt else {
+        return mcp_tool_result(id, "Missing style mutation arguments", true)
+    }
+    let target_opt: Option<html.NodeId> = match val_opt_u64(a, "node_id") {
+        .Some(raw) => .Some(html.NodeId { raw: raw.to_u32() })
+        .None => match opt_str_or(val_opt_str(a, "selector"), val_opt_str(a, "ref")) {
+            .Some(sel) if !sel.trim().is_empty() => {
+                if sel.trim().starts_with("@") {
+                    if pool.find_page_index(sid) is .Some(pidx) {
+                        ensure_session_ref_map_fresh(mut pool, pidx)
+                    }
+                }
+                pool.query_selector(sid, sel)
+            }
+            _ => .None
+        }
+    }
+    let .Some(nid) = target_opt else {
+        return mcp_tool_result(id, "Target element not found; provide 'selector', 'ref', or 'node_id'", true)
+    }
+
+    let stats_opt: Option<browser.RenderStats> = if val_opt_str(a, "property") is .Some(prop) {
+        let val = val_opt_str(a, "value") ?? ""
+        pool.set_style_for_node(sid, nid, prop, val)
+    } else if opt_str_or(val_opt_str(a, "css_text"), val_opt_str(a, "style")) is .Some(css_text) {
+        pool.set_style_text_for_node(sid, nid, css_text)
+    } else {
+        return mcp_tool_result(id, "Provide either ('property', 'value') or 'css_text'", true)
+    }
+
+    let .Some(st) = stats_opt else {
+        return mcp_tool_result(id, "Failed to apply style mutation on node ${nid.raw}", true)
+    }
+    let css_now = match pool.find_page_index(sid) {
+        .Some(pidx) => match pool.pages[pidx].state.tabs[0].dom.nodes[nid.index()].kind {
+            .Element(el) => el.attr("style") ?? ""
+            _ => ""
+        }
+        .None => ""
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_u64("node_id", nid.raw.to_u64())
+    w.field_str("css_text", css_now)
+    if pool.get_box_model(sid, nid) is .Some(bm) {
+        w.key("box")
+        w.begin_object()
+        w.field_f32("x", bm.x)
+        w.field_f32("y", bm.y)
+        w.field_f32("width", bm.width)
+        w.field_f32("height", bm.height)
+        w.end_object()
+    }
+    w.key("stats")
+    w.begin_object()
+    w.field_bool("incremental_style", st.incremental_style)
+    w.field_bool("incremental_layout", st.incremental_layout)
+    w.field_u64("full_rebuilds", st.full_rebuilds)
+    w.field_u64("reused_subtrees", st.reused_subtrees)
+    w.field_u64("relaid_out_blocks", st.relaid_out_blocks)
+    w.end_object()
+    w.field_str("session_id", sid)
+    w.end_object()
+    mcp_tool_result(id, w.finish(), false)
+}
+
+priv fn mcp_tool_query_selector(
+    mut pool: SessionPool,
+    id: RpcId,
+    args_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(sid) = resolve_mcp_session(pool, args_opt) else {
+        return mcp_tool_result(id, "No active page session", true)
+    }
+    let .Some(a) = args_opt else {
+        return mcp_tool_result(id, "Missing required argument: selector", true)
+    }
+    let .Some(selector) = val_opt_str(a, "selector") else {
+        return mcp_tool_result(id, "Missing required argument: selector", true)
+    }
+    let .Some(pidx) = pool.find_page_index(sid) else {
+        return mcp_tool_result(id, "Page session not found: $sid", true)
+    }
+    if selector.trim().starts_with("@") {
+        ensure_session_ref_map_fresh(mut pool, pidx)
+    }
+    let find_all = val_opt_bool(a, "all") ?? false
+    let hits: Vec<html.NodeId> = if find_all {
+        pool.query_selector_all(sid, selector)
+    } else {
+        match pool.query_selector(sid, selector) {
+            .Some(nid) => [nid]
+            .None => []
+        }
+    }
+
+    let tab = pool.pages[pidx].state.tabs[0]
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("selector", selector)
+    w.field_u64("count", hits.len())
+    w.field_u64("node_id", if hits.is_empty() { 0u64 } else { hits[0].raw.to_u64() })
+    w.key("matches")
+    w.begin_array()
+    for nid in hits {
+        let ni = nid.index()
+        w.begin_object()
+        w.field_u64("node_id", nid.raw.to_u64())
+        if ni < tab.dom.nodes.len() {
+            match tab.dom.nodes[ni].kind {
+                .Element(el) => {
+                    w.field_str("tag", el.tag)
+                    w.field_str("text", normalize_ws(tab.dom.text_content(nid)))
+                }
+                .Text(t) => {
+                    w.field_str("tag", "#text")
+                    w.field_str("text", normalize_ws(t))
+                }
+                _ => {
+                    w.field_str("tag", "#node")
+                    w.field_str("text", "")
+                }
+            }
+        }
+        if tab.bounding_box(nid) is .Some(r) {
+            w.key("box")
+            w.begin_object()
+            w.field_f32("x", r.x)
+            w.field_f32("y", r.y)
+            w.field_f32("width", r.width)
+            w.field_f32("height", r.height)
+            w.end_object()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("session_id", sid)
+    w.end_object()
+    mcp_tool_result(id, w.finish(), false)
+}
+
+priv fn mcp_tool_get_layout_metrics(
+    pool: SessionPool,
+    id: RpcId,
+    args_opt: Option<view std.json.Value>,
+) -> str {
+    let .Some(sid) = resolve_mcp_session(pool, args_opt) else {
+        return mcp_tool_result(id, "No active page session", true)
+    }
+    let .Some(lm) = pool.get_layout_metrics(sid) else {
+        return mcp_tool_result(id, "Page session not found: $sid", true)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("viewport")
+    w.begin_object()
+    w.field_f32("width", lm.viewport_width)
+    w.field_f32("height", lm.viewport_height)
+    w.end_object()
+    w.key("content_size")
+    w.begin_object()
+    w.field_f32("width", lm.content_width)
+    w.field_f32("height", lm.content_height)
+    w.end_object()
+    w.key("scroll")
+    w.begin_object()
+    w.field_f32("x", lm.scroll_x)
+    w.field_f32("y", lm.scroll_y)
+    w.end_object()
+    w.field_f32("zoom", lm.zoom)
+    if pool.last_frame_stats(sid) is .Some(st) {
+        w.key("frame_stats")
+        w.begin_object()
+        w.field_bool("incremental_style", st.incremental_style)
+        w.field_bool("incremental_layout", st.incremental_layout)
+        w.field_u64("full_rebuilds", st.full_rebuilds)
+        w.field_u64("dirty_nodes", st.dirty_nodes)
+        w.field_u64("reused_subtrees", st.reused_subtrees)
+        w.field_u64("relaid_out_blocks", st.relaid_out_blocks)
+        w.field_f64("restyle_ms", st.restyle_ms)
+        w.field_f64("layout_ms", st.layout_ms)
+        w.end_object()
+    }
     w.field_str("session_id", sid)
     w.end_object()
     mcp_tool_result(id, w.finish(), false)

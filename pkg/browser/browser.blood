@@ -46,6 +46,8 @@ pub struct RenderStats {
     pub reused_subtrees: u64 = 0
     pub relaid_out_blocks: u64 = 0
     pub paint_only_skips: u64 = 0
+    pub restyle_ms: f64 = 0.0
+    pub layout_ms: f64 = 0.0
     pub paint_mode: paint.Mode = .Full
 }
 
@@ -83,7 +85,7 @@ pub struct TabState {
     pub styles: css.Tree = css.Tree { styles: [] }
     pub parsed_sheets: Vec<css.Stylesheet> = []
     pub rule_index: Option<css.RuleIndex> = .None
-    pub layout_cache: layout.Cache = layout.Cache.new()
+    pub layout_state: layout.IncrementalLayoutState = layout.IncrementalLayoutState.new()
     pub doc: layout.DisplayDoc
     pub display_list: paint.DisplayList
     pub paint_mode: paint.Mode = .Full
@@ -100,6 +102,7 @@ pub struct TabState {
     pub error: Option<str> = .None
     pub zoom: f32 = 1.0
     priv cache_viewport_width: f32 = 0.0
+    priv cache_viewport_height: f32 = 0.0
     priv cache_dark_mode: bool = true
     priv cache_style_hash: u64 = 0
     priv cache_has_custom_metrics: bool = false
@@ -132,9 +135,9 @@ pub fn TabState.font_face_urls(t: TabState) -> Vec<ResolvedFontFace> {
     t.font_faces.clone()
 }
 
-/// O(1) DOM-node bounding box query via the tab's retained `FragmentTree` (works in `HeadlessNoPaint` mode).
+/// O(1) DOM-node bounding box query via the tab's retained `IncrementalLayoutState` (works in `HeadlessNoPaint` mode).
 pub fn TabState.bounding_box(t: TabState, nid: html.NodeId) -> Option<layout.Rect> {
-    if t.layout_cache.bounding_box(nid) is .Some(r) {
+    if t.layout_state.bounding_box(nid) is .Some(r) {
         return .Some(r)
     }
     for blk in t.doc.blocks {
@@ -145,21 +148,31 @@ pub fn TabState.bounding_box(t: TabState, nid: html.NodeId) -> Option<layout.Rec
     .None
 }
 
-/// O(1) CSSOM View `ElementBoxMetrics` query via the tab's retained `FragmentTree`.
-pub fn TabState.element_box_metrics(t: TabState, nid: html.NodeId) -> Option<layout.ElementBoxMetrics> {
-    t.layout_cache.element_box_metrics(nid)
+/// O(1) DOM-node `Fragment` query via the tab's retained `IncrementalLayoutState`.
+pub fn TabState.fragment_for_node(t: TabState, nid: html.NodeId) -> Option<layout.Fragment> {
+    t.layout_state.fragment_for_node(nid)
 }
 
-/// Hit-test a viewport point `(x, y)` against the tab's `FragmentTree` (with `DisplayList` fallback),
+/// O(1) CSSOM View `ElementBoxMetrics` query via the tab's retained `IncrementalLayoutState`.
+pub fn TabState.element_box_metrics(t: TabState, nid: html.NodeId) -> Option<layout.ElementBoxMetrics> {
+    t.layout_state.cache.element_box_metrics(nid)
+}
+
+/// Hit-test a viewport point `(x, y)` against the tab's `IncrementalLayoutState` (with `DisplayList` fallback),
 /// preserving full hit-testing even in zero-paint `HeadlessNoPaint` mode.
 pub fn TabState.hit_test(t: TabState, x: f32, y: f32) -> Option<html.NodeId> {
-    if t.layout_cache.hit_test(x, y) is .Some(nid) {
+    if t.layout_state.hit_test(x, y) is .Some(nid) {
         return .Some(nid)
     }
     if t.display_list.hit_test_dom_id(x, y) is .Some(raw) {
         return .Some(html.NodeId { raw })
     }
     .None
+}
+
+/// Telemetry from the most recent frame / incremental restyle+relayout on this tab.
+pub fn TabState.last_frame_stats(t: TabState) -> RenderStats {
+    t.last_render_stats
 }
 
 @derive(Eq, Show)
@@ -182,7 +195,7 @@ pub struct PipelineResult {
     pub styles: css.Tree = css.Tree { styles: [] }
     pub parsed_sheets: Vec<css.Stylesheet> = []
     pub rule_index: Option<css.RuleIndex> = .None
-    pub layout_cache: layout.Cache = layout.Cache.new()
+    pub layout_state: layout.IncrementalLayoutState = layout.IncrementalLayoutState.new()
     pub doc: layout.DisplayDoc
     pub display_list: paint.DisplayList
     pub paint_mode: paint.Mode = .Full
@@ -193,6 +206,7 @@ pub struct PipelineResult {
     pub meta_refresh: Option<MetaRefresh> = .None
     pub metrics: PageMetrics
     priv cache_viewport_width: f32 = 0.0
+    priv cache_viewport_height: f32 = 0.0
     priv cache_dark_mode: bool = true
     priv cache_style_hash: u64 = 0
     priv cache_has_custom_metrics: bool = false
@@ -249,7 +263,7 @@ priv fn tab_from_built(
         styles: move built.styles
         parsed_sheets: move built.parsed_sheets
         rule_index: move built.rule_index
-        layout_cache: move built.layout_cache
+        layout_state: move built.layout_state
         doc: move built.doc
         display_list: move built.display_list
         paint_mode
@@ -263,6 +277,7 @@ priv fn tab_from_built(
         history: [url.clone()]
         zoom
         cache_viewport_width: built.cache_viewport_width
+        cache_viewport_height: built.cache_viewport_height
         cache_dark_mode: built.cache_dark_mode
         cache_style_hash: built.cache_style_hash
         cache_has_custom_metrics: built.cache_has_custom_metrics
@@ -279,6 +294,7 @@ pub struct State {
     pub next_tab_id: u32 = 2
     pub dark_mode: bool = true
     pub viewport_width: f32 = 860.0
+    pub viewport_height: f32 = 0.0
     pub font_metrics: layout.FontMetricsSpec = layout.FontMetricsSpec {}
     pub user_agent: str = DEFAULT_USER_AGENT
     pub internal_scheme: str = ""
@@ -1008,25 +1024,24 @@ priv fn node_may_propagate_vars_or_container(
     false
 }
 
-priv fn build_layout_doc_with_cache(
-    mut cache: layout.Cache,
+priv fn build_layout_doc_with_state(
+    mut layout_state: layout.IncrementalLayoutState,
     dom: html.Arena,
     styles: css.Tree,
     base_url: web_cap.Url,
     viewport_width: f32,
+    viewport_height: f32,
     font_metrics: layout.FontMetricsSpec,
 ) -> (layout.DisplayDoc, layout.PassStats, bool) {
     let default_fm = layout.FontMetricsSpec {}
     if font_metrics == default_fm {
-        let pass = layout.layout_document_with_cache(
-            mut cache,
+        layout_state.url = base_url.to_std_url()
+        let pass = layout_state.layout(
             dom,
             styles,
-            base_url.to_std_url(),
-            viewport_width,
-            0.0,
+            layout.Viewport { width: viewport_width, height: viewport_height },
         )
-        let doc = cache.to_display_doc()
+        let doc = layout_state.to_display_doc()
         (move doc, pass, true)
     } else {
         let doc = layout.build_display_doc_with_metrics(
@@ -1055,6 +1070,7 @@ priv fn State.tab_incremental_cache_ready(s: State, idx: u64) -> bool {
         && !s.tabs[idx].cache_has_shadow
         && s.tabs[idx].styles.styles.len() == s.tabs[idx].dom.nodes.len()
         && s.tabs[idx].cache_viewport_width == s.viewport_width
+        && s.tabs[idx].cache_viewport_height == s.viewport_height
         && s.tabs[idx].cache_dark_mode == s.dark_mode
         && s.font_metrics == default_fm
         && !s.tabs[idx].cache_has_custom_metrics
@@ -1102,7 +1118,7 @@ priv fn State.rerender_tab_canvas_only(mut s: State, idx: u64) {
         incremental_layout: true
         full_rebuilds: 0
         dirty_nodes: 0
-        reused_subtrees: s.tabs[idx].layout_cache.tree.root_frags.len()
+        reused_subtrees: s.tabs[idx].layout_state.cache.tree.root_frags.len()
         relaid_out_blocks: 0
         paint_only_skips: 0
         paint_mode: eff_mode
@@ -1173,13 +1189,14 @@ priv fn State.rerender_tab_from_live_dom(mut s: State, idx: u64) {
         )
     }
 
-    let layout_cache = std.mem.replace(mut s.tabs[idx].layout_cache, layout.Cache.new())
-    let lay = build_layout_doc_with_cache(
-        mut layout_cache,
+    let layout_state = std.mem.replace(mut s.tabs[idx].layout_state, layout.IncrementalLayoutState.new())
+    let lay = build_layout_doc_with_state(
+        mut layout_state,
         s.tabs[idx].dom,
         styles,
         base_url,
         s.viewport_width,
+        s.viewport_height,
         s.font_metrics,
     )
     let doc = move lay.0
@@ -1216,7 +1233,7 @@ priv fn State.rerender_tab_from_live_dom(mut s: State, idx: u64) {
     s.tabs[idx].styles = move styles
     s.tabs[idx].parsed_sheets = move parsed_sheets
     s.tabs[idx].rule_index = move rule_index_opt
-    s.tabs[idx].layout_cache = move layout_cache
+    s.tabs[idx].layout_state = move layout_state
     s.tabs[idx].doc = move doc
     s.tabs[idx].display_list = move dl
     s.tabs[idx].canvas_cmds = move canvas_cmds
@@ -1224,6 +1241,7 @@ priv fn State.rerender_tab_from_live_dom(mut s: State, idx: u64) {
     s.tabs[idx].font_faces = move font_faces
     s.tabs[idx].meta_refresh = move meta_refresh
     s.tabs[idx].cache_viewport_width = s.viewport_width
+    s.tabs[idx].cache_viewport_height = s.viewport_height
     s.tabs[idx].cache_dark_mode = s.dark_mode
     s.tabs[idx].cache_style_hash = style_hash
     s.tabs[idx].cache_has_custom_metrics = !used_cache
@@ -1250,7 +1268,7 @@ priv fn State.finish_incremental_layout_and_paint(
     move styles: css.Tree,
     move parsed_sheets: Vec<css.Stylesheet>,
     move index: css.RuleIndex,
-    move layout_cache: layout.Cache,
+    move layout_state: layout.IncrementalLayoutState,
     layout_dirty: Vec<html.NodeId>,
     dirty_count: u64,
     any_form_dirty: bool,
@@ -1264,13 +1282,11 @@ priv fn State.finish_incremental_layout_and_paint(
         s.tabs[idx].headless_no_paint,
         s.tabs[idx].paint_mode,
     )
-    let pass = layout.relayout_incremental(
-        mut layout_cache,
+    let pass = layout_state.relayout_dirty_subtrees(
         s.tabs[idx].dom,
         styles,
+        layout.Viewport { width: s.viewport_width, height: s.viewport_height },
         layout_dirty,
-        s.viewport_width,
-        0.0,
     )
     let canvas_cmds = if s.tabs[idx].vm is .Some(vm) {
         if vm.canvas_cmds.is_empty() && s.tabs[idx].canvas_cmds.is_empty() {
@@ -1297,10 +1313,10 @@ priv fn State.finish_incremental_layout_and_paint(
         } else {
             for dn in layout_dirty {
                 let ni = dn.index()
-                if ni < layout_cache.tree.node_to_frag.len() {
-                    let fraw = layout_cache.tree.node_to_frag[ni]
-                    if fraw != layout.NO_FRAG && fraw.to_u64() < layout_cache.tree.fragments.len() {
-                        let bi = layout_cache.tree.fragments[fraw.to_u64()].block_id.index()
+                if ni < layout_state.cache.tree.node_to_frag.len() {
+                    let fraw = layout_state.cache.tree.node_to_frag[ni]
+                    if fraw != layout.NO_FRAG && fraw.to_u64() < layout_state.cache.tree.fragments.len() {
+                        let bi = layout_state.cache.tree.fragments[fraw.to_u64()].block_id.index()
                         if has_only_text_children(s.tabs[idx].dom, dn) && !s.tabs[idx].patched_para_blocks.contains(bi) {
                             s.tabs[idx].patched_para_blocks.push(bi)
                         }
@@ -1309,7 +1325,7 @@ priv fn State.finish_incremental_layout_and_paint(
             }
         }
         if pass.relaid_out_blocks > 0 || pass.paint_only_skips > 0 || pass.full_rebuilds > 0 {
-            let next_doc = layout_cache.to_display_doc()
+            let next_doc = layout_state.to_display_doc()
             for bi in s.tabs[idx].patched_para_blocks {
                 sync_paragraph_runs_for_block(mut next_doc, bi)
             }
@@ -1334,10 +1350,10 @@ priv fn State.finish_incremental_layout_and_paint(
         } else {
             for dn in layout_dirty {
                 let ni = dn.index()
-                if ni < layout_cache.tree.node_to_frag.len() {
-                    let fraw = layout_cache.tree.node_to_frag[ni]
-                    if fraw != layout.NO_FRAG && fraw.to_u64() < layout_cache.tree.fragments.len() {
-                        let bi = layout_cache.tree.fragments[fraw.to_u64()].block_id.index()
+                if ni < layout_state.cache.tree.node_to_frag.len() {
+                    let fraw = layout_state.cache.tree.node_to_frag[ni]
+                    if fraw != layout.NO_FRAG && fraw.to_u64() < layout_state.cache.tree.fragments.len() {
+                        let bi = layout_state.cache.tree.fragments[fraw.to_u64()].block_id.index()
                         if has_only_text_children(s.tabs[idx].dom, dn) && !s.tabs[idx].patched_para_blocks.contains(bi) {
                             s.tabs[idx].patched_para_blocks.push(bi)
                         }
@@ -1346,8 +1362,8 @@ priv fn State.finish_incremental_layout_and_paint(
             }
         }
         dl.ops.clear()
-        dl.viewport_width = layout_cache.tree.viewport_width
-        dl.content_height = layout_cache.tree.content_height
+        dl.viewport_width = layout_state.cache.tree.viewport_width
+        dl.content_height = layout_state.cache.tree.content_height
         dl.background = s.tabs[idx].doc.canvas_background ?? palette.bg
         dl.svg_count = 0
         dl.image_count = 0
@@ -1359,7 +1375,7 @@ priv fn State.finish_incremental_layout_and_paint(
     s.tabs[idx].styles = move styles
     s.tabs[idx].parsed_sheets = move parsed_sheets
     s.tabs[idx].rule_index = .Some(move index)
-    s.tabs[idx].layout_cache = move layout_cache
+    s.tabs[idx].layout_state = move layout_state
     s.tabs[idx].display_list = move dl
     s.tabs[idx].canvas_cmds = move canvas_cmds
     if !keep_snapshot {
@@ -1373,6 +1389,8 @@ priv fn State.finish_incremental_layout_and_paint(
         reused_subtrees: pass.reused_subtrees
         relaid_out_blocks: pass.relaid_out_blocks
         paint_only_skips: pass.paint_only_skips
+        restyle_ms: 0.0
+        layout_ms: 0.0
         paint_mode: eff_mode
     }
     s.tabs[idx].last_render_stats = stats
@@ -1413,7 +1431,7 @@ priv fn State.restyle_and_relayout_invalidation_core(
             incremental_layout: true
             full_rebuilds: 0
             dirty_nodes: 0
-            reused_subtrees: s.tabs[idx].layout_cache.tree.root_frags.len()
+            reused_subtrees: s.tabs[idx].layout_state.cache.tree.root_frags.len()
             relaid_out_blocks: 0
             paint_only_skips: 0
             paint_mode: eff_mode
@@ -1438,7 +1456,7 @@ priv fn State.restyle_and_relayout_invalidation_core(
         s.rerender_tab_from_live_dom(idx)
         return s.tabs[idx].last_render_stats
     }
-    let layout_cache = std.mem.replace(mut s.tabs[idx].layout_cache, layout.Cache.new())
+    let layout_state = std.mem.replace(mut s.tabs[idx].layout_state, layout.IncrementalLayoutState.new())
 
     let dirty = index.collect_invalidated_nodes(s.tabs[idx].dom, mutated_node, inv)
     let fallback = false
@@ -1462,7 +1480,7 @@ priv fn State.restyle_and_relayout_invalidation_core(
         s.tabs[idx].styles = move styles
         s.tabs[idx].parsed_sheets = move parsed_sheets
         s.tabs[idx].rule_index = .Some(move index)
-        s.tabs[idx].layout_cache = move layout_cache
+        s.tabs[idx].layout_state = move layout_state
         s.rerender_tab_from_live_dom(idx)
         return s.tabs[idx].last_render_stats
     }
@@ -1501,7 +1519,7 @@ priv fn State.restyle_and_relayout_invalidation_core(
             s.tabs[idx].styles = move styles
             s.tabs[idx].parsed_sheets = move parsed_sheets
             s.tabs[idx].rule_index = .Some(move index)
-            s.tabs[idx].layout_cache = move layout_cache
+            s.tabs[idx].layout_state = move layout_state
             s.rerender_tab_from_live_dom(idx)
             return s.tabs[idx].last_render_stats
         }
@@ -1542,7 +1560,7 @@ priv fn State.restyle_and_relayout_invalidation_core(
         move styles,
         move parsed_sheets,
         move index,
-        move layout_cache,
+        move layout_state,
         layout_dirty,
         dirty_count,
         any_form_dirty,
@@ -1574,7 +1592,7 @@ priv fn State.restyle_and_relayout_dirty_core(
             incremental_layout: true
             full_rebuilds: 0
             dirty_nodes: 0
-            reused_subtrees: s.tabs[idx].layout_cache.tree.root_frags.len()
+            reused_subtrees: s.tabs[idx].layout_state.cache.tree.root_frags.len()
             relaid_out_blocks: 0
             paint_only_skips: 0
             paint_mode: eff_mode
@@ -1610,7 +1628,7 @@ priv fn State.restyle_and_relayout_dirty_core(
         s.rerender_tab_from_live_dom(idx)
         return s.tabs[idx].last_render_stats
     }
-    let layout_cache = std.mem.replace(mut s.tabs[idx].layout_cache, layout.Cache.new())
+    let layout_state = std.mem.replace(mut s.tabs[idx].layout_state, layout.IncrementalLayoutState.new())
 
     let old_styles: Vec<css.ComputedStyle> = Vec.with_capacity(dirty_nodes.len())
     for dn in dirty_nodes {
@@ -1645,7 +1663,7 @@ priv fn State.restyle_and_relayout_dirty_core(
             s.tabs[idx].styles = move styles
             s.tabs[idx].parsed_sheets = move parsed_sheets
             s.tabs[idx].rule_index = .Some(move index)
-            s.tabs[idx].layout_cache = move layout_cache
+            s.tabs[idx].layout_state = move layout_state
             s.rerender_tab_from_live_dom(idx)
             return s.tabs[idx].last_render_stats
         }
@@ -1675,7 +1693,7 @@ priv fn State.restyle_and_relayout_dirty_core(
         move styles,
         move parsed_sheets,
         move index,
-        move layout_cache,
+        move layout_state,
         layout_dirty,
         dirty_count,
         any_form_dirty,
@@ -1706,12 +1724,12 @@ pub fn State.restyle_and_relayout_headless_invalidation(
     s.restyle_and_relayout_invalidation_core(s.active_tab, mutated_node, inv, false, false)
 }
 
-/// Materialize `TabState.doc` from the active tab's `layout_cache` after headless fragment-only updates.
+/// Materialize `TabState.doc` from the active tab's `layout_state` after headless fragment-only updates.
 pub fn State.sync_active_doc(mut s: State) {
     let idx = s.active_tab
     if idx >= s.tabs.len() { return }
-    let layout_cache = std.mem.replace(mut s.tabs[idx].layout_cache, layout.Cache.new())
-    let next_doc = layout_cache.to_display_doc()
+    let layout_state = std.mem.replace(mut s.tabs[idx].layout_state, layout.IncrementalLayoutState.new())
+    let next_doc = layout_state.to_display_doc()
     for bi in s.tabs[idx].patched_para_blocks {
         sync_paragraph_runs_for_block(mut next_doc, bi)
     }
@@ -1721,7 +1739,16 @@ pub fn State.sync_active_doc(mut s: State) {
     s.tabs[idx].metrics.links = next_doc.links.len()
     s.tabs[idx].metrics.images_found = next_doc.images.len()
     s.tabs[idx].doc = move next_doc
-    s.tabs[idx].layout_cache = move layout_cache
+    s.tabs[idx].layout_state = move layout_state
+}
+
+/// Telemetry from the most recent frame / incremental restyle+relayout on the active tab.
+pub fn State.last_frame_stats(s: State) -> RenderStats {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() {
+        return RenderStats {}
+    }
+    s.tabs[idx].last_render_stats
 }
 
 /// Incrementally restyle and relayout the active tab for a localized `DomMutation`
@@ -1820,7 +1847,7 @@ pub fn State.reparse_active_with(
     s.tabs[idx].styles = move built.styles
     s.tabs[idx].parsed_sheets = move built.parsed_sheets
     s.tabs[idx].rule_index = move built.rule_index
-    s.tabs[idx].layout_cache = move built.layout_cache
+    s.tabs[idx].layout_state = move built.layout_state
     s.tabs[idx].title = built.doc.title.clone()
     s.tabs[idx].doc = move built.doc
     s.tabs[idx].display_list = move built.display_list
@@ -1831,6 +1858,7 @@ pub fn State.reparse_active_with(
     s.tabs[idx].meta_refresh = move built.meta_refresh
     s.tabs[idx].metrics = move built.metrics
     s.tabs[idx].cache_viewport_width = built.cache_viewport_width
+    s.tabs[idx].cache_viewport_height = built.cache_viewport_height
     s.tabs[idx].cache_dark_mode = built.cache_dark_mode
     s.tabs[idx].cache_style_hash = built.cache_style_hash
     s.tabs[idx].cache_has_custom_metrics = built.cache_has_custom_metrics
@@ -1883,6 +1911,21 @@ pub fn State.set_viewport_width(mut s: State, width: f32) -> bool {
         return false
     }
     s.viewport_width = clamped
+    s.relayout_active()
+    true
+}
+
+/// Update both viewport width and height on `State`, re-laying out the active tab if changed.
+pub fn State.set_viewport(mut s: State, width: f32, height: f32) -> bool {
+    let clamped_w = std.f32.clamp(width, 320.0, 8192.0)
+    let clamped_h = if height <= 0.0 { 0.0 } else { std.f32.clamp(height, 200.0, 8192.0) }
+    if std.f32.abs(clamped_w - s.viewport_width) < 1.0
+        && std.f32.abs(clamped_h - s.viewport_height) < 1.0
+    {
+        return false
+    }
+    s.viewport_width = clamped_w
+    s.viewport_height = clamped_h
     s.relayout_active()
     true
 }
@@ -2002,7 +2045,7 @@ pub fn State.dispatch_dom_click_at(mut s: State, x: f32, y: f32) -> bool {
     if idx >= s.tabs.len() { return false }
     let dom_id = match s.tabs[idx].display_list.hit_test_dom_id(x, y) {
         .Some(raw) => raw
-        .None => match s.tabs[idx].layout_cache.hit_test(x, y) {
+        .None => match s.tabs[idx].layout_state.hit_test(x, y) {
             .Some(nid) => nid.raw
             .None => return false
         }
@@ -2104,232 +2147,68 @@ priv fn State.tick_incremental_core(
         s.rerender_tab_canvas_only(idx)
         return true
     }
-    if !s.tab_incremental_cache_ready(idx)
-        || s.tabs[idx].dom.nodes.len() != s.tabs[idx].tick_snapshots.len()
-    {
-        s.rerender_tab_from_live_dom(idx)
-        return true
-    }
-
-    let n = s.tabs[idx].dom.nodes.len()
-    let changed_idxs: Vec<u64> = []
-    let new_snaps: Vec<DomNodeSnapshot> = []
-    for i in 0..n {
-        let cur = snapshot_dom_node(s.tabs[idx].dom, i)
-        if cur.node_hash != s.tabs[idx].tick_snapshots[i].node_hash {
-            changed_idxs.push(i)
-            new_snaps.push(move cur)
-            if changed_idxs.len() > 32 {
-                break
-            }
-        }
-    }
-    if changed_idxs.is_empty() {
-        if tick.canvas_mutated {
-            s.rerender_tab_canvas_only(idx)
-        }
-        return true
-    }
-    if changed_idxs.len() > 32 {
-        s.rerender_tab_from_live_dom(idx)
-        return true
-    }
-
-    let fallback = false
-    let mutated_els: Vec<html.NodeId> = []
-    let mutated_invs: Vec<css.InvalidationSet> = []
-    let text_dirty: Vec<html.NodeId> = []
-    let any_form_dirty = false
-
-    let .Some(index) = std.mem.replace(mut s.tabs[idx].rule_index, .None) else {
-        s.rerender_tab_from_live_dom(idx)
-        return true
-    }
-
-    for ci in 0..changed_idxs.len() {
-        let ni = changed_idxs[ci]
-        let old_snap = s.tabs[idx].tick_snapshots[ni]
-        let cur_snap = new_snaps[ci]
-        match s.tabs[idx].dom.nodes[ni].kind {
-            .Document | .Comment(_) => {
-                fallback = true
-                break
-            }
-            .Text(_) => {
-                match s.tabs[idx].dom.nodes[ni].parent {
-                    .Some(pid) => {
-                        if s.tabs[idx].dom.nodes[pid.index()].kind is .Element(pel) {
-                            if is_full_fallback_tag(pel.tag) {
-                                fallback = true
-                                break
-                            }
-                            if is_form_tag(pel.tag) { any_form_dirty = true }
-                            text_dirty.push(pid)
-                        } else {
-                            fallback = true
-                            break
-                        }
-                    }
-                    .None => {
-                        fallback = true
-                        break
-                    }
-                }
-            }
-            .Element(el) => {
-                if is_full_fallback_tag(el.tag) {
-                    fallback = true
-                    break
-                }
-                if is_form_tag(el.tag) { any_form_dirty = true }
-                let inv = css.InvalidationSet.empty()
-                if cur_snap.class_val != old_snap.class_val {
-                    diff_class_tokens_invalidation(index, old_snap.class_val, cur_snap.class_val, mut inv)
-                }
-                if cur_snap.id_val != old_snap.id_val {
-                    if !old_snap.id_val.is_empty() {
-                        union_invalidation(mut inv, index.invalidation_for_id(old_snap.id_val))
-                    }
-                    if !cur_snap.id_val.is_empty() {
-                        union_invalidation(mut inv, index.invalidation_for_id(cur_snap.id_val))
-                    }
-                }
-                if cur_snap.style_hash != old_snap.style_hash {
-                    union_invalidation(mut inv, index.invalidation_for_attr("style"))
-                }
-                if cur_snap.other_attr_hash != old_snap.other_attr_hash {
-                    if cur_snap.attr_count < old_snap.attr_count {
-                        fallback = true
-                        break
-                    }
-                    for a in el.attrs {
-                        if !(a.name == "class" || a.name == "id" || a.name == "style"
-                            || web_cap.eq_ignore_ascii_case(a.name, "class")
-                            || web_cap.eq_ignore_ascii_case(a.name, "id")
-                            || web_cap.eq_ignore_ascii_case(a.name, "style"))
-                        {
-                            union_invalidation(mut inv, index.invalidation_for_attr(a.name))
-                        }
-                    }
-                }
-                if inv.affects_whole_doc {
-                    fallback = true
-                    break
-                }
-                mutated_els.push(html.NodeId { raw: ni.to_u32() })
-                mutated_invs.push(move inv)
-            }
-        }
-    }
-
-    s.tabs[idx].rule_index = .Some(move index)
-    if fallback {
-        s.rerender_tab_from_live_dom(idx)
-        return true
-    }
-
-    for ci in 0..changed_idxs.len() {
-        let ni = changed_idxs[ci]
-        s.tabs[idx].tick_snapshots[ni] = new_snaps[ci].clone()
-    }
-
-    if text_dirty.is_empty() && mutated_els.len() == 1 {
-        let _ = s.restyle_and_relayout_invalidation_core(idx, mutated_els[0], mutated_invs[0], true, true)
-        return true
-    }
-    if text_dirty.is_empty() && mutated_els.len() > 1 {
-        let palette = if s.dark_mode { css.Palette.dark() } else { css.Palette.light() }
-        let media = css.MediaContext { viewport_width: s.viewport_width, dark_mode: s.dark_mode }
-        let has_cp = s.tabs[idx].cache_has_custom_props
-        let has_cq = s.tabs[idx].cache_has_container_queries
-        let styles = std.mem.replace(mut s.tabs[idx].styles, css.Tree { styles: [] })
-        let parsed_sheets = std.mem.replace(mut s.tabs[idx].parsed_sheets, [])
-        let .Some(ridx) = std.mem.replace(mut s.tabs[idx].rule_index, .None) else {
-            s.tabs[idx].styles = move styles
-            s.tabs[idx].parsed_sheets = move parsed_sheets
-            s.rerender_tab_from_live_dom(idx)
-            return true
-        }
-        let layout_cache = std.mem.replace(mut s.tabs[idx].layout_cache, layout.Cache.new())
-
-        let seen: Set<u64> = Set.new()
-        let layout_dirty: Vec<html.NodeId> = []
-        let multi_fallback = false
-        for mi in 0..mutated_els.len() {
-            let mnode = mutated_els[mi]
-            let minv = mutated_invs[mi]
-            if minv.is_empty() { continue }
-            let d_list = ridx.collect_invalidated_nodes(s.tabs[idx].dom, mnode, minv)
-            let old_st_list: Vec<css.ComputedStyle> = Vec.with_capacity(d_list.len())
-            for dn in d_list {
-                if dn == html.ROOT_NODE || dn.index() >= s.tabs[idx].dom.nodes.len() {
-                    multi_fallback = true
-                    break
-                }
-                old_st_list.push(styles.styles[dn.index()].clone())
-            }
-            if multi_fallback { break }
-            css.restyle_for_invalidation_with_index(
-                mut styles,
-                s.tabs[idx].dom,
-                mnode,
-                minv,
-                mut parsed_sheets,
-                ridx,
-                palette,
-                media,
-            )
-            for di in 0..d_list.len() {
-                let dn = d_list[di]
-                let old_st = old_st_list[di]
-                let new_st = styles.styles[dn.index()]
-                if root_or_body_requires_full_fallback(s.tabs[idx].dom, dn, old_st, new_st) {
-                    multi_fallback = true
-                    break
-                }
-                if !seen.contains(dn.index()) {
-                    let _ = seen.insert(dn.index())
-                    layout_dirty.push(dn)
-                }
-                if inherited_style_changed(old_st, new_st)
-                    || node_may_propagate_vars_or_container(s.tabs[idx].dom, dn, has_cp, has_cq)
-                {
-                    append_element_descendants(s.tabs[idx].dom, dn, mut seen, mut layout_dirty)
-                }
-            }
-            if multi_fallback { break }
-        }
-        if multi_fallback {
-            s.tabs[idx].styles = move styles
-            s.tabs[idx].parsed_sheets = move parsed_sheets
-            s.tabs[idx].rule_index = .Some(move ridx)
-            s.tabs[idx].layout_cache = move layout_cache
-            s.rerender_tab_from_live_dom(idx)
-            return true
-        }
-        let dcnt = layout_dirty.len()
-        let _ = s.finish_incremental_layout_and_paint(
-            idx,
-            move styles,
-            move parsed_sheets,
-            move ridx,
-            move layout_cache,
-            layout_dirty,
-            dcnt,
-            any_form_dirty,
-            true,
-            true,
-        )
-        return true
-    }
-
-    // Text mutations (plus any element mutations) -> incremental dirty relayout (falls back if paragraph text changed).
-    let all_dirty = move text_dirty
-    for mnode in mutated_els {
-        all_dirty.push(mnode)
-    }
-    let _ = s.restyle_and_relayout_dirty_core(idx, all_dirty, true, true)
+    let _ = rerender_tab_incremental_diff(mut s, idx, tick.canvas_mutated, true)
     true
+}
+
+priv fn state_tab_incremental_cache_ready(s: State, idx: u64) -> bool {
+    s.tab_incremental_cache_ready(idx)
+}
+
+priv fn state_rerender_tab_canvas_only(mut s: State, idx: u64) {
+    s.rerender_tab_canvas_only(idx)
+}
+
+priv fn state_rerender_tab_from_live_dom(mut s: State, idx: u64) {
+    s.rerender_tab_from_live_dom(idx)
+}
+
+priv fn state_finish_incremental_layout_and_paint(
+    mut s: State,
+    idx: u64,
+    move styles: css.Tree,
+    move parsed_sheets: Vec<css.Stylesheet>,
+    move index: css.RuleIndex,
+    move layout_state: layout.IncrementalLayoutState,
+    layout_dirty: Vec<html.NodeId>,
+    dirty_count: u64,
+    any_form_dirty: bool,
+    sync_doc: bool,
+    keep_snapshot: bool,
+) -> RenderStats {
+    s.finish_incremental_layout_and_paint(
+        idx,
+        move styles,
+        move parsed_sheets,
+        move index,
+        move layout_state,
+        layout_dirty,
+        dirty_count,
+        any_form_dirty,
+        sync_doc,
+        keep_snapshot,
+    )
+}
+
+priv fn state_restyle_and_relayout_invalidation_core(
+    mut s: State,
+    idx: u64,
+    mutated_node: html.NodeId,
+    inv: css.InvalidationSet,
+    sync_doc: bool,
+    keep_snapshot: bool,
+) -> RenderStats {
+    s.restyle_and_relayout_invalidation_core(idx, mutated_node, inv, sync_doc, keep_snapshot)
+}
+
+priv fn state_restyle_and_relayout_dirty_core(
+    mut s: State,
+    idx: u64,
+    dirty_nodes: Vec<html.NodeId>,
+    sync_doc: bool,
+    keep_snapshot: bool,
+) -> RenderStats {
+    s.restyle_and_relayout_dirty_core(idx, dirty_nodes, sync_doc, keep_snapshot)
 }
 
 /// Advance the active tab's JS event loop (offline `Fetch.Offline`) and incrementally restyle + relayout
@@ -2416,7 +2295,7 @@ priv fn State.apply_built_page_at(
     s.tabs[idx].styles = move built.styles
     s.tabs[idx].parsed_sheets = move built.parsed_sheets
     s.tabs[idx].rule_index = move built.rule_index
-    s.tabs[idx].layout_cache = move built.layout_cache
+    s.tabs[idx].layout_state = move built.layout_state
     s.tabs[idx].doc = move built.doc
     s.tabs[idx].display_list = move built.display_list
     s.tabs[idx].last_render_stats = built.render_stats
@@ -2428,6 +2307,7 @@ priv fn State.apply_built_page_at(
     s.tabs[idx].loading = false
     s.tabs[idx].error = .None
     s.tabs[idx].cache_viewport_width = built.cache_viewport_width
+    s.tabs[idx].cache_viewport_height = built.cache_viewport_height
     s.tabs[idx].cache_dark_mode = built.cache_dark_mode
     s.tabs[idx].cache_style_hash = built.cache_style_hash
     s.tabs[idx].cache_has_custom_metrics = built.cache_has_custom_metrics
@@ -3803,13 +3683,14 @@ priv fn finalize_pipeline_result(
     paint_mode: paint.Mode,
 ) -> PipelineResult {
     let palette = if dark_mode { css.Palette.dark() } else { css.Palette.light() }
-    let layout_cache = layout.Cache.new()
-    let lay = build_layout_doc_with_cache(
-        mut layout_cache,
+    let layout_state = layout.IncrementalLayoutState.with_url(final_base.to_std_url())
+    let lay = build_layout_doc_with_state(
+        mut layout_state,
         dom,
         styles,
         final_base,
         viewport_width,
+        0.0,
         font_metrics,
     )
     let doc = move lay.0
@@ -3844,6 +3725,8 @@ priv fn finalize_pipeline_result(
         reused_subtrees: pass.reused_subtrees
         relaid_out_blocks: pass.relaid_out_blocks
         paint_only_skips: pass.paint_only_skips
+        restyle_ms: 0.0
+        layout_ms: 0.0
         paint_mode
     }
 
@@ -3853,7 +3736,7 @@ priv fn finalize_pipeline_result(
         styles: move styles
         parsed_sheets: move parsed_sheets
         rule_index: .Some(move rule_index)
-        layout_cache: move layout_cache
+        layout_state: move layout_state
         doc: move doc
         display_list: move display_list
         paint_mode
@@ -3864,6 +3747,7 @@ priv fn finalize_pipeline_result(
         meta_refresh: move meta_refresh
         metrics: move metrics
         cache_viewport_width: viewport_width
+        cache_viewport_height: 0.0
         cache_dark_mode: dark_mode
         cache_style_hash: style_hash
         cache_has_custom_metrics: !used_cache
