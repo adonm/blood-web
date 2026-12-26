@@ -1988,6 +1988,10 @@ priv fn install_s13_dom_extensions(mut heap: Heap, _sym_tag: SymId) {
 
     // Performance inheriting EventTarget
     let (_, _, perf_proto) = s12_define_iface(mut heap, global_env, global_obj, _sym_tag, "Performance", NAT_S13_PERFORMANCE_CTOR, 0, et_proto_opt)
+    bind_builtin_method(mut heap, perf_proto, "getEntries", NAT_S20_PERF_GET_ENTRIES, 0)
+    bind_builtin_method(mut heap, perf_proto, "getEntriesByType", NAT_S20_PERF_GET_ENTRIES_BY_TYPE, 1)
+    bind_builtin_method(mut heap, perf_proto, "getEntriesByName", NAT_S20_PERF_GET_ENTRIES_BY_NAME, 1)
+    bind_builtin_method(mut heap, perf_proto, "clearResourceTimings", NAT_S20_PERF_CLEAR_RES_TIMINGS, 0)
     if heap.env_get(global_env, "performance") is .Some(.Object(perf_oid)) {
         heap.set_proto(perf_oid, .Some(perf_proto))
     }
@@ -2039,9 +2043,10 @@ priv fn install_s13_dom_extensions(mut heap: Heap, _sym_tag: SymId) {
         bind_builtin_getter(mut heap, doc_p2, "applets", NAT_S14_DOC_APPLETS_GET)
     }
 
-    // HTMLFormElement.prototype.reset
+    // HTMLFormElement.prototype.reset & submit
     if lookup_global_ctor_proto(mut heap, global_env, "HTMLFormElement") is .Some((_, _, form_p)) {
         bind_builtin_method(mut heap, form_p, "reset", NAT_S14_FORM_RESET, 0)
+        bind_builtin_method(mut heap, form_p, "submit", NAT_S20_FORM_SUBMIT, 0)
     }
 
     // XMLHttpRequest inheriting EventTarget
@@ -2295,7 +2300,11 @@ priv fn s13_doc_write(
             }
         }
     }
-    let is_implicit_open = doc_nid != html.ROOT_NODE && existing_html.is_some()
+    let is_already_open = vm.heap.get_own_prop(doc_oid, "\0doc_write_open") == .Some(.Bool(true))
+    let is_implicit_open = doc_nid != html.ROOT_NODE && existing_html.is_some() && !is_already_open
+    if existing_html.is_none() || is_implicit_open {
+        vm.heap.set_prop(doc_oid, "\0doc_write_open", .Bool(true))
+    }
     let prev_dmi = dmi_cnt
     vm.heap.set_prop(doc_oid, "\0throw_dmi_counter", .Number(prev_dmi + 1.0))
     let write_res: Result<(), ExecError> = try {
@@ -3157,7 +3166,14 @@ priv fn call_s13_dom_native(
         let .Object(cp_oid) = receiver else {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on CaretPosition"))
         }
-        return .Some(vm.heap.get_own_prop(cp_oid, "\0cp_rect") ?? .Null)
+        if vm.heap.get_own_prop(cp_oid, "\0cp_rect") is .Some(.Object(ro)) {
+            let rx = (vm.heap.get_own_prop(ro, "x") ?? .Number(0.0)).to_number(vm.heap)
+            let ry = (vm.heap.get_own_prop(ro, "y") ?? .Number(0.0)).to_number(vm.heap)
+            let rw = (vm.heap.get_own_prop(ro, "width") ?? .Number(0.0)).to_number(vm.heap)
+            let rh = (vm.heap.get_own_prop(ro, "height") ?? .Number(0.0)).to_number(vm.heap)
+            return .Some(.Object(s12_make_dom_rect(mut vm, rx, ry, rw, rh, true)))
+        }
+        return .Some(.Null)
     }
     if native_id == NAT_S14_DOC_ALL_GET {
         if !has_dom { return .Some(.Array(vm.heap.alloc_array())) }
@@ -4450,7 +4466,9 @@ priv fn s13_xml_serialize_rec(
         .Comment(c) => "<!--$c-->"
         .Document => {
             let out = ""
-            let next_cer = if dom_is_document_node(vm, dom, nid) {
+            let next_cer = if dom_is_shadow_root_in(vm, dom, nid) {
+                s13_node_effective_cer(vm, dom, nid)
+            } else if dom_is_document_node(vm, dom, nid) {
                 s13_doc_effective_cer(vm, dom_owner_doc_oid(vm, nid))
             } else {
                 ctx_cer
@@ -4462,35 +4480,103 @@ priv fn s13_xml_serialize_rec(
         }
         .Element(el) => {
             let ns = if el.r#namespace.is_empty() { "http://www.w3.org/1999/xhtml" } else { el.r#namespace.clone() }
-            let out = "<${el.tag}"
-            let has_xmlns = el.attr("xmlns").is_some()
-            if ns != inherited_ns && !has_xmlns {
-                out.push(" xmlns=\"${s13_xml_escape_attr(ns)}\"")
+            let pref_opt = vm.node_el_prefix.lookup(nid.raw)
+            let qname = match pref_opt {
+                .Some(p) if !p.is_empty() => "$p:${el.tag}"
+                _ => el.tag.clone()
+            }
+            let out = "<$qname"
+            let child_inh_ns = inherited_ns.clone()
+            match pref_opt {
+                .Some(p) if !p.is_empty() => {
+                    let xmlns_p = "xmlns:$p"
+                    if el.attr(xmlns_p).is_none() {
+                        out.push(" $xmlns_p=\"${s13_xml_escape_attr(ns)}\"")
+                    }
+                }
+                _ => {
+                    let has_xmlns = el.attr("xmlns").is_some()
+                    if ns != inherited_ns && !has_xmlns {
+                        out.push(" xmlns=\"${s13_xml_escape_attr(ns)}\"")
+                    }
+                    child_inh_ns = ns.clone()
+                }
             }
             let el_cer = s13_node_effective_cer(vm, dom, nid)
             let is_el_global = match el_cer {
                 .Some(c) => !s13_cer_is_scoped(vm, c)
                 .None => false
             }
+            let has_null_ns_cer = match vm.node_attrs.lookup(nid.raw) {
+                .Some(entries) => {
+                    for e in entries {
+                        if e.local_name == "customelementregistry" && e.r#namespace.is_none() {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                }
+                .None => el.attr("customelementregistry").is_some()
+            }
             let emit_cer_attr = el.is_html_namespace()
                 && !is_el_global
                 && !s13_cer_eq(el_cer, ctx_cer)
-                && el.attr("customelementregistry").is_none()
-            for a in el.attrs {
-                out.push(" ${a.name}=\"${s13_xml_escape_attr(a.value)}\"")
-            }
+                && !has_null_ns_cer
             if emit_cer_attr {
                 out.push(" customelementregistry=\"\"")
             }
-            let kids = dom.children_ids(nid)
+            if vm.node_attrs.lookup(nid.raw) is .Some(entries) {
+                let emitted_ns_pfxs: Vec<str> = []
+                if pref_opt is .Some(ep) && !ep.is_empty() {
+                    emitted_ns_pfxs.push(ep)
+                }
+                for e in entries {
+                    if e.name.starts_with("xmlns:") && e.name.len() > 6 {
+                        let pv: view str = e.name[6..e.name.len()]
+                        emitted_ns_pfxs.push(pv.to_owned())
+                    }
+                }
+                for e in entries {
+                    if e.r#namespace is .Some(ans)
+                        && ans != "http://www.w3.org/2000/xmlns/"
+                        && ans != "http://www.w3.org/XML/1998/namespace"
+                    {
+                        if e.prefix is .Some(ap) && !ap.is_empty() {
+                            let seen_ap = for sp in emitted_ns_pfxs {
+                                if sp == ap { break true }
+                            } else { false }
+                            if !seen_ap {
+                                emitted_ns_pfxs.push(ap.clone())
+                                out.push(" xmlns:$ap=\"${s13_xml_escape_attr(ans)}\"")
+                            }
+                        }
+                    }
+                    out.push(" ${e.name}=\"${s13_xml_escape_attr(e.value)}\"")
+                }
+            } else {
+                for a in el.attrs {
+                    out.push(" ${a.name}=\"${s13_xml_escape_attr(a.value)}\"")
+                }
+            }
+            let is_html_tpl = el.is_html_namespace() && el.tag == "template"
+            let kids = if is_html_tpl {
+                match dom.nodes[nid.index()].template_content {
+                    .Some(tc) => dom.children_ids(tc)
+                    .None => dom.children_ids(nid)
+                }
+            } else {
+                dom.children_ids(nid)
+            }
+            let kids_cer: Option<ObjId> = if is_html_tpl { .None } else { el_cer }
             if kids.is_empty() {
-                out.push("/>")
+                out.push("></$qname>")
             } else {
                 out.push(">")
                 for kid in kids {
-                    out.push(s13_xml_serialize_rec(vm, dom, kid, el_cer, ns, depth + 1))
+                    out.push(s13_xml_serialize_rec(vm, dom, kid, kids_cer, child_inh_ns, depth + 1))
                 }
-                out.push("</${el.tag}>")
+                out.push("</$qname>")
             }
             out
         }
@@ -4516,6 +4602,7 @@ priv fn s13_inert_template_doc_for(mut vm: Vm, mut dom: html.Arena, doc_oid: Obj
     let (inert_oid, _) = alloc_sub_document(mut vm, mut dom, false, "text/html", "about:blank")
     vm.heap.set_prop(inert_oid, "\0ce_reg_state", .Null)
     vm.heap.set_prop(doc_oid, "\0inert_tpl_doc", .Object(inert_oid))
+    vm.heap.set_prop(inert_oid, "\0inert_tpl_owner_doc", .Object(doc_oid))
     inert_oid
 }
 
@@ -4719,6 +4806,12 @@ priv fn s13_post_click_activation(
         if ael.attr("disabled").is_some() { return }
         if it == "submit" || it == "image" {
             if s13_find_form_owner(vm, dom, anid) is .Some(form_nid) && dom_is_shadow_connected(vm, dom, form_nid) {
+                let no_val = dom.get_element_attr(form_nid, "novalidate").is_some()
+                    || ael.attr("formnovalidate").is_some()
+                if !no_val {
+                    let valid_ok = s20_validate_form_controls(mut vm, mut dom, form_nid, has_dom)?
+                    if !valid_ok { return }
+                }
                 let sub_ev = make_event_object(mut vm, "submit", true, true, false, false, .Undefined, true)
                 let _ = dom_dispatch_event(mut vm, form_nid, [.Object(sub_ev)], mut dom, has_dom)?
             }
@@ -4742,6 +4835,12 @@ priv fn s13_post_click_activation(
         let bt = std.text.ascii_lower_str(ael.attr("type") ?? "submit")
         if bt == "submit" || (bt != "button" && bt != "reset") {
             if s13_find_form_owner(vm, dom, anid) is .Some(form_nid) && dom_is_shadow_connected(vm, dom, form_nid) {
+                let no_val = dom.get_element_attr(form_nid, "novalidate").is_some()
+                    || ael.attr("formnovalidate").is_some()
+                if !no_val {
+                    let valid_ok = s20_validate_form_controls(mut vm, mut dom, form_nid, has_dom)?
+                    if !valid_ok { return }
+                }
                 let sub_ev = make_event_object(mut vm, "submit", true, true, false, false, .Undefined, true)
                 let _ = dom_dispatch_event(mut vm, form_nid, [.Object(sub_ev)], mut dom, has_dom)?
             }
@@ -5725,7 +5824,22 @@ priv fn s14_dom_style_get_null_ns(vm: Vm, dom: html.Arena, nid: html.NodeId, pro
     found
 }
 
-priv fn s14_serialize_node_with_is(vm: Vm, dom: html.Arena, nid: html.NodeId, depth: u32, mut out: std.bytes.Bytes) {
+priv fn s20_cer_opt_eq(a: Option<ObjId>, b: Option<ObjId>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x.raw == y.raw
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+priv fn s14_serialize_node_with_is(
+    vm: Vm,
+    dom: html.Arena,
+    nid: html.NodeId,
+    ctx_cer: Option<ObjId>,
+    depth: u32,
+    mut out: std.bytes.Bytes,
+) {
     if depth >= 128 || nid.index() >= dom.nodes.len() { return }
     match dom.nodes[nid.index()].kind {
         .Text(t) => s12_escape_html_text(t, mut out)
@@ -5736,12 +5850,24 @@ priv fn s14_serialize_node_with_is(vm: Vm, dom: html.Arena, nid: html.NodeId, de
         }
         .Document => {
             for c in dom.children_ids(nid) {
-                s14_serialize_node_with_is(vm, dom, c, depth + 1, mut out)
+                s14_serialize_node_with_is(vm, dom, c, ctx_cer, depth + 1, mut out)
             }
         }
         .Element(el) => {
             out.push_byte('<')
             out.push_str(el.tag)
+            let is_html = el.is_html_namespace()
+            let el_cer = s13_node_effective_cer(vm, dom, nid)
+            let has_cer_attr = el.attr("customelementregistry").is_some()
+            if is_html && !has_cer_attr {
+                let el_is_global = match el_cer {
+                    .Some(c) => !s13_cer_is_scoped(vm, c)
+                    .None => false
+                }
+                if !el_is_global && !s20_cer_opt_eq(el_cer, ctx_cer) {
+                    out.push_str(" customelementregistry=\"\"")
+                }
+            }
             let has_is_attr = el.attr("is").is_some()
             if !has_is_attr {
                 if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
@@ -5769,13 +5895,19 @@ priv fn s14_serialize_node_with_is(vm: Vm, dom: html.Arena, nid: html.NodeId, de
                 out.push_byte('"')
             }
             out.push_byte('>')
-            let is_html = el.is_html_namespace()
             if is_html && s12_is_void_html_tag(el.tag) { return }
             let raw_text = is_html && (el.tag == "script" || el.tag == "style" || el.tag == "xmp" || el.tag == "iframe" || el.tag == "noembed" || el.tag == "noframes" || el.tag == "plaintext")
             if is_html && el.tag == "template" {
                 if dom.nodes[nid.index()].template_content is .Some(tc) {
+                    let tc_cer: Option<ObjId> = match vm.node_extra_props.lookup(tc.raw) {
+                        .Some(ep) => match vm.heap.get_own_prop(ep, "\0ce_registry") {
+                            .Some(.Object(r)) => .Some(r)
+                            _ => .None
+                        }
+                        .None => .None
+                    }
                     for c in dom.children_ids(tc) {
-                        s14_serialize_node_with_is(vm, dom, c, depth + 1, mut out)
+                        s14_serialize_node_with_is(vm, dom, c, tc_cer, depth + 1, mut out)
                     }
                 }
             } else {
@@ -5786,7 +5918,7 @@ priv fn s14_serialize_node_with_is(vm: Vm, dom: html.Arena, nid: html.NodeId, de
                             continue
                         }
                     }
-                    s14_serialize_node_with_is(vm, dom, c, depth + 1, mut out)
+                    s14_serialize_node_with_is(vm, dom, c, el_cer, depth + 1, mut out)
                 }
             }
             out.push_str("</")
@@ -5797,16 +5929,47 @@ priv fn s14_serialize_node_with_is(vm: Vm, dom: html.Arena, nid: html.NodeId, de
 }
 
 priv fn s14_serialize_html_with_is(vm: Vm, dom: html.Arena, nid: html.NodeId, outer: bool) -> str {
-    if !vm.ce_any_is_used {
-        return if outer { dom.serialize_html(nid) } else { dom_get_inner_html(dom, nid) }
-    }
     let out = std.bytes.Bytes.new()
     if outer {
-        s14_serialize_node_with_is(vm, dom, nid, 0, mut out)
+        let outer_ctx_cer: Option<ObjId> = if nid.index() < dom.nodes.len() {
+            match dom.nodes[nid.index()].parent {
+                .Some(p) => {
+                    if p.index() < dom.nodes.len() && (dom.nodes[p.index()].kind is .Element(_) || dom_is_shadow_root_in(vm, dom, p)) {
+                        s13_node_effective_cer(vm, dom, p)
+                    } else {
+                        s13_doc_effective_cer(vm, dom_owner_doc_oid(vm, nid))
+                    }
+                }
+                .None => s13_doc_effective_cer(vm, dom_owner_doc_oid(vm, nid))
+            }
+        } else {
+            s13_doc_effective_cer(vm, vm.document_obj)
+        }
+        s14_serialize_node_with_is(vm, dom, nid, outer_ctx_cer, 0, mut out)
     } else {
+        let is_tpl = nid.index() < dom.nodes.len() && match dom.nodes[nid.index()].kind {
+            .Element(el) => el.is_html_namespace() && el.tag == "template"
+            _ => false
+        }
+        if is_tpl {
+            if dom.nodes[nid.index()].template_content is .Some(tc) {
+                let tc_cer: Option<ObjId> = match vm.node_extra_props.lookup(tc.raw) {
+                    .Some(ep) => match vm.heap.get_own_prop(ep, "\0ce_registry") {
+                        .Some(.Object(r)) => .Some(r)
+                        _ => .None
+                    }
+                    .None => .None
+                }
+                for c in dom.children_ids(tc) {
+                    s14_serialize_node_with_is(vm, dom, c, tc_cer, 0, mut out)
+                }
+            }
+            return out.into_str_lossy()
+        }
         let is_raw = if nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el) {
             el.is_html_namespace() && (el.tag == "script" || el.tag == "style" || el.tag == "xmp" || el.tag == "iframe" || el.tag == "noembed" || el.tag == "noframes" || el.tag == "plaintext")
         } else { false }
+        let inner_ctx_cer = s13_node_effective_cer(vm, dom, nid)
         for c in dom.children_ids(nid) {
             if is_raw && c.index() < dom.nodes.len() {
                 if dom.nodes[c.index()].kind is .Text(t) {
@@ -5814,7 +5977,7 @@ priv fn s14_serialize_html_with_is(vm: Vm, dom: html.Arena, nid: html.NodeId, ou
                     continue
                 }
             }
-            s14_serialize_node_with_is(vm, dom, c, 0, mut out)
+            s14_serialize_node_with_is(vm, dom, c, inner_ctx_cer, 0, mut out)
         }
     }
     out.into_str_lossy()
