@@ -38,6 +38,7 @@ pub linear struct Tier2Engine {
     priv fn_entries: Vec<CompiledFnEntry>
     priv loop_entries: Map<u64, CompiledLoopEntry>
     priv ineligible_loops: Set<u64>
+    priv eligible_outer_loops: Set<u64>
     priv prewarmed: bool
 }
 
@@ -63,6 +64,7 @@ pub fn Tier2Engine.new(cache_dir: str, opt_tier: OptTier) -> Tier2Engine {
         fn_entries: []
         loop_entries: Map.new()
         ineligible_loops: Set.new()
+        eligible_outer_loops: Set.new()
         prewarmed: false
     }
 }
@@ -344,6 +346,9 @@ priv fn Tier2Engine.exec_compiled_loop(
     let f64_writebacks: Vec<(js.Uint8ArrayId, u32)> = []
     let u8_writebacks: Vec<(js.Uint8ArrayId, u32)> = []
     let writeback_objs = false
+    let dense_arr_writeback_id: Option<js.ArrId> = .None
+    let dense_arr_local_reg: Option<u32> = .None
+    let dense_arr_is_local_new = false
 
     match entry_view.plan.kind {
         .PureRegLoop { .. } => {}
@@ -366,6 +371,7 @@ priv fn Tier2Engine.exec_compiled_loop(
             let aid = arr_nv.as_arr()
             if !vm.array_is_dense_packed(aid) { return false }
             let arr_len = vm.array_dense_len(aid)
+            slots.reserve(arr_len * 6u64)
             // Reserve slots[0..arr_len] for the dense object handle array.
             for _ in 0u64..arr_len {
                 slots.push(0u64)
@@ -395,7 +401,17 @@ priv fn Tier2Engine.exec_compiled_loop(
                 t2_regs[sreg.to_u64()] = bv
                 env_writebacks.push((vn.clone(), sreg))
             }
-            for (reg_i, expected_len, base_off) in f64_regs {
+            let total_f64: u64 = 0u64
+            for (_, elen, _, _) in f64_regs { total_f64 += elen.to_u64() }
+            for (_, elen, _, _) in f64_vars { total_f64 += elen.to_u64() }
+            f64_buf.reserve(total_f64)
+            let total_u8: u64 = 0u64
+            for (_, elen, _, _) in u8_regs { total_u8 += elen.to_u64() }
+            for (_, elen, _, _) in u8_vars { total_u8 += elen.to_u64() }
+            slots.reserve(total_u8)
+
+            let seen_bufs: Set<u32> = Set.new()
+            for (reg_i, expected_len, base_off, is_written) in f64_regs {
                 let ru = reg_i.to_u64()
                 if sess.bp + ru >= sess.regs.len() { return false }
                 let nv = sess.regs[sess.bp + ru]
@@ -403,21 +419,29 @@ priv fn Tier2Engine.exec_compiled_loop(
                 let uid = nv.as_uint8_array()
                 let .Some(meta) = vm.typed_array_meta(uid) else { return false }
                 if meta.kind != .Float64 || meta.length != expected_len.to_u64() { return false }
+                if seen_bufs.contains(meta.buffer.raw) { return false }
+                seen_bufs.insert(meta.buffer.raw)
                 if f64_buf.len() != base_off.to_u64() { return false }
                 if !vm.read_f64_typed_array_into(uid, mut f64_buf) { return false }
-                f64_writebacks.push((uid, base_off))
+                if is_written {
+                    f64_writebacks.push((uid, base_off))
+                }
             }
-            for (vn, expected_len, base_off) in f64_vars {
+            for (vn, expected_len, base_off, is_written) in f64_vars {
                 let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
                 if !nv.is_uint8_array() { return false }
                 let uid = nv.as_uint8_array()
                 let .Some(meta) = vm.typed_array_meta(uid) else { return false }
                 if meta.kind != .Float64 || meta.length != expected_len.to_u64() { return false }
+                if seen_bufs.contains(meta.buffer.raw) { return false }
+                seen_bufs.insert(meta.buffer.raw)
                 if f64_buf.len() != base_off.to_u64() { return false }
                 if !vm.read_f64_typed_array_into(uid, mut f64_buf) { return false }
-                f64_writebacks.push((uid, base_off))
+                if is_written {
+                    f64_writebacks.push((uid, base_off))
+                }
             }
-            for (reg_i, expected_len, base_off) in u8_regs {
+            for (reg_i, expected_len, base_off, is_written) in u8_regs {
                 let ru = reg_i.to_u64()
                 if sess.bp + ru >= sess.regs.len() { return false }
                 let nv = sess.regs[sess.bp + ru]
@@ -425,47 +449,163 @@ priv fn Tier2Engine.exec_compiled_loop(
                 let uid = nv.as_uint8_array()
                 let .Some(meta) = vm.typed_array_meta(uid) else { return false }
                 if meta.kind != .Uint8 || meta.length != expected_len.to_u64() { return false }
+                if seen_bufs.contains(meta.buffer.raw) { return false }
+                seen_bufs.insert(meta.buffer.raw)
                 if slots.len() != base_off.to_u64() { return false }
-                let raw_bytes: Vec<u64> = []
-                if !vm.read_u8_typed_array_into(uid, mut raw_bytes) { return false }
-                for rb in raw_bytes {
-                    slots.push(box_int32(rb.to_i32()))
+                let bidx = meta.buffer.raw.to_u64()
+                if meta.byte_offset + meta.length > vm.heap.array_buffers[bidx].bytes.len() { return false }
+                let bytes: [u8] = vm.heap.array_buffers[bidx].bytes
+                let off = meta.byte_offset
+                for i in 0u64..meta.length {
+                    slots.push(box_int32(bytes[off + i].to_i32()))
                 }
-                u8_writebacks.push((uid, base_off))
+                if is_written {
+                    u8_writebacks.push((uid, base_off))
+                }
             }
-            for (vn, expected_len, base_off) in u8_vars {
+            for (vn, expected_len, base_off, is_written) in u8_vars {
                 let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
                 if !nv.is_uint8_array() { return false }
                 let uid = nv.as_uint8_array()
                 let .Some(meta) = vm.typed_array_meta(uid) else { return false }
                 if meta.kind != .Uint8 || meta.length != expected_len.to_u64() { return false }
+                if seen_bufs.contains(meta.buffer.raw) { return false }
+                seen_bufs.insert(meta.buffer.raw)
                 if slots.len() != base_off.to_u64() { return false }
-                let raw_bytes: Vec<u64> = []
-                if !vm.read_u8_typed_array_into(uid, mut raw_bytes) { return false }
-                for rb in raw_bytes {
-                    slots.push(box_int32(rb.to_i32()))
+                let bidx = meta.buffer.raw.to_u64()
+                if meta.byte_offset + meta.length > vm.heap.array_buffers[bidx].bytes.len() { return false }
+                let bytes: [u8] = vm.heap.array_buffers[bidx].bytes
+                let off = meta.byte_offset
+                for i in 0u64..meta.length {
+                    slots.push(box_int32(bytes[off + i].to_i32()))
                 }
-                u8_writebacks.push((uid, base_off))
+                if is_written {
+                    u8_writebacks.push((uid, base_off))
+                }
+            }
+        }
+        .ProtoMethodLoop { obj_vars, proto_guards, expected_proto_epoch, mutates_objects, env_i32_vars, .. } => {
+            if vm.heap.proto_epoch != expected_proto_epoch {
+                return false
+            }
+            for (h_oid, h_slot, exp_fn_raw) in proto_guards {
+                let hidx = h_oid.to_u64()
+                let hsu = h_slot.to_u64()
+                if hidx >= vm.heap.objects.len()
+                    || !vm.heap.objects[hidx].alive
+                    || hsu >= vm.heap.objects[hidx].slots.len()
+                    || vm.heap.objects[hidx].slots[hsu].raw != exp_fn_raw
+                {
+                    return false
+                }
+            }
+            writeback_objs = mutates_objects
+            for (vn, sreg, exp_shape, exp_proto) in obj_vars {
+                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
+                if !nv.is_obj() { return false }
+                let oid = nv.as_obj()
+                let oidx = oid.raw.to_u64()
+                if oidx >= vm.heap.objects.len() || !vm.heap.objects[oidx].alive { return false }
+                if vm.object_shape_raw(oid) != exp_shape { return false }
+                if vm.heap.objects[oidx].proto != .Some(js.ObjId { raw: exp_proto }) { return false }
+                let .Some(obv) = marshal_obj_into_slots(vm, oid, mut slots, mut obj_to_base, mut base_to_obj, mut marshaled_objs) else {
+                    return false
+                }
+                t2_regs[sreg.to_u64()] = obv
+            }
+            for (vn, sreg) in env_i32_vars {
+                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
+                let .Some(bv) = nan_to_t2(nv) else { return false }
+                t2_regs[sreg.to_u64()] = bv
+                env_writebacks.push((vn.clone(), sreg))
+            }
+        }
+        .DenseArrayPushSumLoop { arr_local_reg, arr_var_name, is_local_new, expected_proto_epoch, env_i32_vars, .. } => {
+            if vm.heap.array_proto_has_indices || vm.heap.proto_epoch != expected_proto_epoch {
+                return false
+            }
+            dense_arr_local_reg = arr_local_reg
+            dense_arr_is_local_new = is_local_new
+            for (vn, sreg) in env_i32_vars {
+                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
+                let .Some(bv) = nan_to_t2(nv) else { return false }
+                t2_regs[sreg.to_u64()] = bv
+                env_writebacks.push((vn.clone(), sreg))
+            }
+            if is_local_new {
+                // Pre-size deopt scratch buffer so mid-loop deopt can materialize `va0` back into `vm.heap.arrays`.
+                let cap = 2048u64
+                slots.reserve(cap)
+                for _ in 0u64..cap {
+                    slots.push(0u64)
+                }
+            } else {
+                let arr_nv_opt: Option<js.NanVal> = if !arr_var_name.is_empty() {
+                    vm.read_env_var_nan(sess.cur_env, arr_var_name)
+                } else if arr_local_reg is .Some(ar) {
+                    let aru = ar.to_u64()
+                    if sess.bp + aru < sess.regs.len() { .Some(sess.regs[sess.bp + aru]) } else { .None }
+                } else {
+                    .None
+                }
+                let .Some(arr_nv) = arr_nv_opt else { return false }
+                if !arr_nv.is_arr() { return false }
+                let aid = arr_nv.as_arr()
+                if !vm.array_is_dense_packed(aid) { return false }
+                let alen = vm.array_dense_len(aid)
+                let cap = alen + 2048u64
+                slots.reserve(cap)
+                for i in 0u64..alen {
+                    let ev = js.NanVal.from_raw(vm.array_dense_elem_raw(aid, i))
+                    if !ev.is_smi() { return false }
+                    slots.push(box_int32(ev.as_smi()))
+                }
+                for _ in alen..cap {
+                    slots.push(0u64)
+                }
+                let len_reg = orig_regs + 3u64
+                if len_reg < t2_regs.len() {
+                    t2_regs[len_reg] = box_int32(alen.to_i32())
+                }
+                dense_arr_writeback_id = .Some(aid)
             }
         }
     }
 
     let out = call_module(eng.modules[mod_idx], mut t2_regs, mut slots, mut f64_buf)
 
-    // Sync back any mutated heap objects, TypedArrays, and promoted env variables!
+    // Sync back any mutated heap objects, TypedArrays, dense arrays, and promoted env variables!
     if writeback_objs && !marshaled_objs.is_empty() {
         writeback_marshaled_objs(mut vm, slots, marshaled_objs, base_to_obj)
     }
     for (uid, base_off) in f64_writebacks {
         let _ = vm.write_f64_typed_array_from(uid, f64_buf, base_off.to_u64())
     }
-    if !u8_writebacks.is_empty() {
-        let u8_unboxed: Vec<u64> = Vec.with_capacity(slots.len())
-        for sb in slots {
-            u8_unboxed.push(if is_int32(sb) { (unbox_int32(sb) & 255i32).to_u64() } else { 0u64 })
+    for (uid, base_off) in u8_writebacks {
+        if vm.typed_array_meta(uid) is .Some(meta) {
+            let bidx = meta.buffer.raw.to_u64()
+            if !vm.heap.array_buffers[bidx].immutable && meta.byte_offset + meta.length <= vm.heap.array_buffers[bidx].bytes.len() {
+                let off = meta.byte_offset
+                let bo = base_off.to_u64()
+                for i in 0u64..meta.length {
+                    let sb = slots[bo + i]
+                    vm.heap.array_buffers[bidx].bytes[off + i] = if is_int32(sb) { (unbox_int32(sb) & 255i32).to_u8() } else { 0u8 }
+                }
+            }
         }
-        for (uid, base_off) in u8_writebacks {
-            let _ = vm.write_u8_typed_array_from(uid, u8_unboxed, base_off.to_u64())
+    }
+    if dense_arr_writeback_id is .Some(aid) && !slots.is_empty() && is_int32(slots[0]) {
+        let new_len = unbox_int32(slots[0])
+        if new_len >= 0i32 && (new_len.to_u64() + 1u64) <= slots.len() {
+            let aidx = aid.raw.to_u64()
+            if aidx < vm.heap.arrays.len() && vm.heap.arrays[aidx].alive {
+                let items: Vec<js.NanVal> = Vec.with_capacity(new_len.to_u64())
+                for i in 0u64..new_len.to_u64() {
+                    let sb = slots[1u64 + i]
+                    items.push(if is_int32(sb) { js.NanVal.from_smi(unbox_int32(sb)) } else { js.NAN_UNDEF })
+                }
+                vm.heap.arrays[aidx].items = move items
+            }
         }
     }
     for (vn, sreg) in env_writebacks {
@@ -488,6 +628,22 @@ priv fn Tier2Engine.exec_compiled_loop(
             live_raws.push(nv.raw)
         } else {
             live_raws.push(orig_raw)
+        }
+    }
+
+    // If a loop-local dense array deopted mid-loop, materialize `va0` from `slots` into a live `js.Array`!
+    if out is .Deopt { .. } && dense_arr_is_local_new {
+        if dense_arr_local_reg is .Some(ar) && ar.to_u64() < live_raws.len() && !slots.is_empty() && is_int32(slots[0]) {
+            let new_len = unbox_int32(slots[0])
+            if new_len >= 0i32 && (new_len.to_u64() + 1u64) <= slots.len() {
+                let items: Vec<js.NanVal> = Vec.with_capacity(new_len.to_u64())
+                for i in 0u64..new_len.to_u64() {
+                    let sb = slots[1u64 + i]
+                    items.push(if is_int32(sb) { js.NanVal.from_smi(unbox_int32(sb)) } else { js.NAN_UNDEF })
+                }
+                let new_aid = vm.heap.alloc_array_with_nan(move items)
+                live_raws[ar.to_u64()] = js.NanVal.from_arr(new_aid).raw
+            }
         }
     }
 
@@ -531,9 +687,43 @@ priv fn Tier2Engine.run_session(
                 vm.finish_reg_session(move sess)
                 return val
             }
-            .NeedTier2Call { callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env, .. } => {
+            .NeedTier2Call { caller_cid, resume_pc, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env, .. } => {
                 let t2_id = vm.chunk_tier2_id(callee_cid)
                 if t2_id == js.TIER2_NONE {
+                    // If this non-recursive leaf call sits inside an enclosing caller loop that
+                    // Tier-2 can promote as a whole loop (e.g., `prop-ic-mono`, `prop-ic-poly`,
+                    // `proto-method-hot`), skip standalone leaf promotion so ONE outer-loop Tier-2
+                    // call inlines the callee and eliminates 48+ per-call marshaling round-trips!
+                    let defer_call_to_loop = false
+                    if callee_cid != caller_cid && caller_cid < vm.reg_chunks.len() {
+                        let call_pc = if resume_pc > 0u64 { resume_pc - 1u64 } else { 0u64 }
+                        let enclosing = find_enclosing_loops_at_pc(vm.reg_chunks[caller_cid], call_pc)
+                        if !enclosing.is_empty() {
+                            let (ohdr, obe, oexit) = enclosing[0]
+                            let (osh, oih) = hash_reg_chunk_code(vm.reg_chunks[caller_cid], ohdr, obe + 1u64)
+                            let outer_cache_key = (osh ^ oih.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)) ^ (ohdr << 1u64) ^ obe
+                            if !eng.ineligible_loops.contains(outer_cache_key) {
+                                let outer_ok = eng.loop_entries.contains(outer_cache_key)
+                                    || eng.eligible_outer_loops.contains(outer_cache_key)
+                                    || lower_live_reg_loop(vm, sess, caller_cid, ohdr, obe, oexit).is_some()
+                                if outer_ok {
+                                    eng.eligible_outer_loops.insert(outer_cache_key)
+                                    vm.set_chunk_tier2_id(callee_cid, js.TIER2_INELIGIBLE)
+                                    sess.loop_backedge_hits = eng.loop_threshold
+                                    if enclosing.len() > 1u64 {
+                                        let inner_hdr = enclosing[enclosing.len() - 1u64].0
+                                        sess.skip_osr_key = (caller_cid << 32u64) | inner_hdr
+                                    }
+                                    defer_call_to_loop = true
+                                }
+                            }
+                        }
+                    }
+                    if defer_call_to_loop {
+                        vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
+                        continue
+                    }
+
                     let samples: Vec<js.NanVal> = []
                     if inline_arg0 is .Some(a0) {
                         samples.push(a0)
@@ -575,6 +765,10 @@ priv fn Tier2Engine.run_session(
                 }
             }
             .NeedTier2Loop { cid, header_pc, backedge_pc, exit_pc, .. } => {
+                if cid < vm.reg_chunks.len() && is_pass2_tail_jump(vm.reg_chunks[cid], backedge_pc) {
+                    sess.loop_backedge_hits = eng.loop_threshold
+                    continue
+                }
                 let sess_osr_key = (cid << 32u64) | header_pc
                 let (lsh, lih) = hash_reg_chunk_code(vm.reg_chunks[cid], header_pc, backedge_pc + 1u64)
                 let loop_cache_key = (lsh ^ lih.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)) ^ (header_pc << 1u64) ^ backedge_pc
@@ -583,30 +777,32 @@ priv fn Tier2Engine.run_session(
                     sess.loop_backedge_hits = 0u32
                     continue
                 }
-                if !eng.loop_entries.contains(loop_cache_key) {
-                    // If this inner loop sits inside an enclosing outer loop that is eligible
-                    // (e.g. prop-ic-mono, prop-ic-poly, typedarray-math), defer promotion to
-                    // the outer loop's very next back-edge so ONE Tier-2 call runs the full nest!
-                    let defer_to_outer = false
-                    if find_enclosing_loop(vm.reg_chunks[cid], header_pc, backedge_pc) is .Some((ohdr, obe, oexit)) {
-                        let (osh, oih) = hash_reg_chunk_code(vm.reg_chunks[cid], ohdr, obe + 1u64)
-                        let outer_cache_key = (osh ^ oih.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)) ^ (ohdr << 1u64) ^ obe
-                        if !eng.ineligible_loops.contains(outer_cache_key) {
-                            if eng.loop_entries.contains(outer_cache_key) || lower_live_reg_loop(vm, sess, cid, ohdr, obe, oexit).is_some() {
-                                defer_to_outer = true
-                            }
+                // ALWAYS check if this inner loop sits inside an enclosing outer loop that is eligible
+                // (e.g. prop-ic-mono, prop-ic-poly, typedarray-math, array-push-sum, matrix-dot-simd)
+                // BEFORE running any cached inner loop, so ONE Tier-2 call runs the full nest!
+                let defer_to_outer = false
+                if find_enclosing_loop(vm.reg_chunks[cid], header_pc, backedge_pc) is .Some((ohdr, obe, oexit)) {
+                    let (osh, oih) = hash_reg_chunk_code(vm.reg_chunks[cid], ohdr, obe + 1u64)
+                    let outer_cache_key = (osh ^ oih.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)) ^ (ohdr << 1u64) ^ obe
+                    if !eng.ineligible_loops.contains(outer_cache_key) {
+                        if eng.loop_entries.contains(outer_cache_key)
+                            || eng.eligible_outer_loops.contains(outer_cache_key)
+                            || lower_live_reg_loop(vm, sess, cid, ohdr, obe, oexit).is_some()
+                        {
+                            eng.eligible_outer_loops.insert(outer_cache_key)
+                            defer_to_outer = true
                         }
                     }
-                    if defer_to_outer {
-                        sess.skip_osr_key = sess_osr_key
-                        sess.loop_backedge_hits = eng.loop_threshold
-                        continue
-                    }
-
+                }
+                if defer_to_outer {
+                    sess.skip_osr_key = sess_osr_key
+                    sess.loop_backedge_hits = eng.loop_threshold
+                    continue
+                }
+                if !eng.loop_entries.contains(loop_cache_key) {
                     if lower_live_reg_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(plan) {
                         if eng.load_or_compile_module(plan.mspec) is .Some((mod_idx, cache_key)) {
                             eng.loop_entries.insert(loop_cache_key, CompiledLoopEntry { plan, mod_idx, cache_key })
-                            vm.set_chunk_tier2_id(cid, 0i32)
                         } else {
                             eng.ineligible_loops.insert(loop_cache_key)
                             sess.skip_osr_key = sess_osr_key
@@ -620,6 +816,7 @@ priv fn Tier2Engine.run_session(
                         continue
                     }
                 }
+                vm.set_chunk_tier2_id(cid, 0i32)
                 let ok = eng.exec_compiled_loop(mut vm, mut sess, cid, loop_cache_key, sess_osr_key)
                 if !ok {
                     sess.skip_osr_key = sess_osr_key
