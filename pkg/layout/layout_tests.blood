@@ -4326,6 +4326,610 @@ test "compute_element_boxes emits <br> and collapsed inline boxes cleanly for ro
     assert approx_eq(msc.offset_height, mr1.offset_height + mr3.offset_height + mr4.offset_height, 0.5)
 }
 
+priv fn assert_fragment_trees_bit_exact(a: FragmentTree, b: FragmentTree) {
+    assert a.content_height == b.content_height
+    assert a.fragments.len() == b.fragments.len()
+    for i in 0..a.fragments.len() {
+        let fid = FragId { raw: i.to_u32() }
+        assert a.fragments[i].dom_id == b.fragments[i].dom_id
+        let ra = a.fragment_rect(fid)
+        let rb = b.fragment_rect(fid)
+        assert ra.x == rb.x
+        assert ra.y == rb.y
+        assert ra.width == rb.width
+        assert ra.height == rb.height
+    }
+    assert a.node_to_frag.len() == b.node_to_frag.len()
+    for ni in 0..a.node_to_frag.len() {
+        let nid = html.NodeId { raw: ni.to_u32() }
+        let fa = a.fragment_for_node(nid)
+        let fb = b.fragment_for_node(nid)
+        match (fa, fb) {
+            (.Some(xa), .Some(xb)) => {
+                assert xa.dom_id == xb.dom_id
+                assert xa.rect == xb.rect
+            }
+            (.None, .None) => {}
+            _ => assert false
+        }
+    }
+}
+
+priv fn bench_make_1000_node_page() -> (html.Arena, css.Tree, html.NodeId, html.NodeId) {
+    // 130 cards * ~9 DOM nodes/card ~= 1,170+ DOM nodes with crisp integer line heights (24px / 21px).
+    let card_count: u64 = 130
+    let sb = std.bytes.Bytes.with_capacity(card_count * 260 + 1024)
+    sb.push_str(
+        """
+        <!doctype html><html><head><style>
+        body { margin: 0; padding: 12px; font-size: 16px; line-height: 1.5; }
+        h1, h3 { margin: 0; font-size: 18px; line-height: 1.5; }
+        .hdr { background: #161b22; padding: 12px; margin-bottom: 12px; }
+        .card { background: #1e2430; border: 1px solid #30363d; padding: 10px; margin-bottom: 8px; }
+        .row { display: flex; gap: 8px; }
+        .badge { padding: 2px 6px; border: 1px solid #444; }
+        .meta { color: #8b949e; font-size: 14px; line-height: 1.5; margin: 4px 0; }
+        </style></head><body><div class="hdr"><h1>Dashboard Feed</h1></div>
+        """
+    )
+    for i in 0..card_count {
+        sb.push_str("<div class=\"card\" id=\"card-")
+        sb.push_u64(i)
+        sb.push_str("\"><div class=\"row\"><h3>Card ")
+        sb.push_u64(i)
+        sb.push_str("</h3><div class=\"badge\">OK</div></div><p class=\"meta\" id=\"card-")
+        sb.push_u64(i)
+        sb.push_str("-body\">Summary line for item ")
+        sb.push_u64(i)
+        sb.push_str(" with <a href=\"/item/")
+        sb.push_u64(i)
+        sb.push_str("\">link</a> and metrics.</p></div>")
+    }
+    sb.push_str("</body></html>")
+    let markup = sb.to_str() ?? "<html><body></body></html>"
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.dark())
+    let target = dom.get_element_by_id("card-50-body") ?? html.ROOT_NODE
+    let tail = dom.get_element_by_id("card-125-body") ?? html.ROOT_NODE
+    (move dom, move styles, target, tail)
+}
+
+test "s20 incremental relayout_dirty_subtrees 1000-node single-node text mutation and height shift bit-exact parity" {
+    let (dom, styles, target, tail) = bench_make_1000_node_page()
+    assert dom.nodes.len() >= 1000
+    let vp = Viewport { width: 1024.0, height: 768.0 }
+
+    let prev = layout_to_fragments(dom, styles, vp)
+    let .Some(tail_before) = prev.bounding_box(tail) else { assert false; return }
+
+    // 1. Mutate a single `.Text` node directly so the paragraph wraps onto multiple lines!
+    let .Some(txt_nid) = dom.nodes[target.index()].first_child else { assert false; return }
+    dom.nodes[txt_nid.index()].kind = .Text(
+        "Expanded multi-line text content for incremental subtree relayout parity verification that wraps cleanly across several lines to push all following sibling cards downward by an exact height delta!"
+    )
+    let inc1 = relayout_dirty_subtrees(prev, dom, styles, vp, [txt_nid])
+    let full1 = layout_to_fragments(dom, styles, vp)
+    assert_fragment_trees_bit_exact(inc1, full1)
+    assert inc1.reused_subtrees >= 100
+    assert inc1.relaid_out_blocks <= 12
+
+    // Verify height shift propagated to downstream sibling card-125-body AND hit-test parity!
+    let .Some(tail_after) = inc1.bounding_box(tail) else { assert false; return }
+    assert tail_after.y > tail_before.y + 10.0
+    let hx = tail_after.x + 8.0
+    let hy = tail_after.y + 4.0
+    assert inc1.hit_test(hx, hy) == full1.hit_test(hx, hy)
+    assert inc1.hit_test(hx, hy) == .Some(tail)
+
+    // 2. Style height/padding mutation via persistent IncrementalLayoutState (zero box-tree clone)!
+    let st = IncrementalLayoutState.new()
+    let init_pass = st.layout(dom, styles, vp)
+    assert init_pass.full_rebuilds == 1
+    styles.styles[target.index()].padding.top = 26.0
+    styles.styles[target.index()].padding.bottom = 18.0
+    let p2 = st.relayout_dirty_subtrees(dom, styles, vp, [target])
+    assert p2.full_rebuilds == 0
+    assert p2.reused_subtrees >= 100
+    assert p2.relaid_out_blocks <= 12
+    let full2 = layout_to_fragments(dom, styles, vp)
+    assert_fragment_trees_bit_exact(st.fragment_tree(), full2)
+    let .Some(t2) = st.bounding_box(tail) else { assert false; return }
+    assert st.hit_test(t2.x + 8.0, t2.y + 4.0) == full2.hit_test(t2.x + 8.0, t2.y + 4.0)
+}
+
+test "s20 incremental relayout_dirty_subtrees nested flex grid and percentage-height invalidation parity" {
+    let markup = """
+        <!doctype html><html><head><style>
+            body { margin: 0; padding: 10px; font-size: 16px; line-height: 1.5; }
+            .outer { margin-bottom: 12px; padding: 6px; border: 1px solid #333; }
+            .fx { display: flex; gap: 10px; align-items: stretch; }
+            .fx-item { flex: 1; padding: 4px; }
+            .gr { display: grid; grid-template-columns: auto 1fr 120px; gap: 8px; }
+            .gr-item { padding: 4px; }
+            .pct-wrap { height: 100px; }
+            .pct-child { height: 50%; }
+        </style></head><body>
+            <div class="outer" id="o1"><p>Clean sibling one</p></div>
+            <div class="outer" id="o2">
+                <div class="fx">
+                    <div class="fx-item" id="fx-a"><p id="fx-ap">Alpha</p></div>
+                    <div class="fx-item" id="fx-b"><p>Beta</p></div>
+                </div>
+            </div>
+            <div class="outer" id="o3">
+                <div class="gr">
+                    <div class="gr-item" id="gr-a"><p id="gr-ap">Col1</p></div>
+                    <div class="gr-item" id="gr-b"><p>Col2</p></div>
+                    <div class="gr-item" id="gr-c"><p>Col3</p></div>
+                </div>
+            </div>
+            <div class="outer pct-wrap" id="pw">
+                <div class="pct-child" id="pc">Half</div>
+            </div>
+            <div class="outer" id="o4"><p id="tail-p">Clean trailing sibling</p></div>
+        </body></html>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.dark())
+    let vp = Viewport { width: 800.0, height: 600.0 }
+    let .Some(fx_a) = dom.get_element_by_id("fx-a") else { assert false; return }
+    let .Some(gr_a) = dom.get_element_by_id("gr-a") else { assert false; return }
+    let .Some(pw) = dom.get_element_by_id("pw") else { assert false; return }
+    let .Some(pc) = dom.get_element_by_id("pc") else { assert false; return }
+
+    let st = IncrementalLayoutState.new()
+    let _ = st.layout(dom, styles, vp)
+
+    // 1. Flex child height change -> flex siblings & trailing outer cards stay bit-exact!
+    styles.styles[fx_a.index()].height = .Some(72.0)
+    let p1 = st.relayout_dirty_subtrees(dom, styles, vp, [fx_a])
+    assert p1.full_rebuilds == 0
+    assert p1.reused_subtrees >= 3
+    assert_fragment_trees_bit_exact(st.fragment_tree(), layout_to_fragments(dom, styles, vp))
+
+    // 2. Grid auto-column item min-width change -> grid track resizing invalidates sibling columns!
+    styles.styles[gr_a.index()].min_width = .Some(180.0)
+    let p2 = st.relayout_dirty_subtrees(dom, styles, vp, [gr_a])
+    assert p2.full_rebuilds == 0
+    assert p2.reused_subtrees >= 3
+    assert_fragment_trees_bit_exact(st.fragment_tree(), layout_to_fragments(dom, styles, vp))
+
+    // 3. Percentage-height container resize -> child constraint cb_h changes -> child re-lays out to 100px!
+    styles.styles[pw.index()].height = .Some(200.0)
+    let p3 = st.relayout_dirty_subtrees(dom, styles, vp, [pw])
+    assert p3.full_rebuilds == 0
+    assert_fragment_trees_bit_exact(st.fragment_tree(), layout_to_fragments(dom, styles, vp))
+    let .Some(pc_box) = st.bounding_box(pc) else { assert false; return }
+    assert approx_eq(pc_box.height, 100.0, 0.5)
+}
+
+test "s20 CSS Grid subgrid column, row, and 2D track alignment with gaps in DisplayDoc and FragmentTree" {
+    let markup = """
+        <!doctype html><html><head><style>
+            body { margin: 0; padding: 0; }
+            .parent-col {
+                display: grid;
+                grid-template-columns: 100px 200px 150px;
+                column-gap: 10px;
+                row-gap: 12px;
+                width: 470px;
+            }
+            .sub-col {
+                display: grid;
+                grid-column: 1 / 4;
+                grid-template-columns: subgrid;
+            }
+            .sub-col-pad {
+                display: grid;
+                grid-column: 1 / 4;
+                grid-template-columns: subgrid;
+                padding-left: 12px;
+                padding-right: 8px;
+            }
+            .parent-2d {
+                display: grid;
+                grid-template-columns: 120px 180px;
+                grid-template-rows: 50px 80px;
+                column-gap: 16px;
+                row-gap: 14px;
+                width: 316px;
+            }
+            .sub-2d {
+                display: grid;
+                grid-column: 1 / 3;
+                grid-row: 1 / 3;
+                grid-template-columns: subgrid;
+                grid-template-rows: subgrid;
+            }
+            .parent-auto-row {
+                display: grid;
+                grid-template-columns: 100px 100px;
+                grid-template-rows: auto auto;
+                row-gap: 10px;
+                width: 200px;
+            }
+            .sub-row {
+                display: grid;
+                grid-column: 1 / 2;
+                grid-row: 1 / 3;
+                grid-template-rows: subgrid;
+            }
+        </style></head><body>
+            <div class="parent-col">
+                <div id="p1" style="height: 20px;">P1</div>
+                <div id="p2" style="height: 20px;">P2</div>
+                <div id="p3" style="height: 20px;">P3</div>
+                <div class="sub-col" id="sc">
+                    <div id="sc1" style="height: 24px;">C1</div>
+                    <div id="sc2" style="height: 24px;">C2</div>
+                    <div id="sc3" style="height: 24px;">C3</div>
+                </div>
+                <div class="sub-col-pad" id="scp">
+                    <div id="scp1" style="height: 24px;">CP1</div>
+                    <div id="scp2" style="height: 24px;">CP2</div>
+                    <div id="scp3" style="height: 24px;">CP3</div>
+                </div>
+            </div>
+            <div class="parent-2d">
+                <div class="sub-2d" id="s2d">
+                    <div id="g00">00</div>
+                    <div id="g01">01</div>
+                    <div id="g10">10</div>
+                    <div id="g11">11</div>
+                </div>
+            </div>
+            <div class="parent-auto-row">
+                <div class="sub-row" id="sr">
+                    <div id="sr0" style="height: 30px;">SR0</div>
+                    <div id="sr1" style="height: 70px;">SR1</div>
+                </div>
+                <div id="sib0" style="grid-column: 2; grid-row: 1; height: 20px;">S0</div>
+                <div id="sib1" style="grid-column: 2; grid-row: 2; height: 20px;">S1</div>
+            </div>
+        </body></html>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let url = bench_parse_url("https://example.org/subgrid.html")
+    let doc = build_display_doc(dom, styles, url, 800.0)
+    let tree = layout_to_fragments(dom, styles, Viewport { width: 800.0, height: 600.0 })
+
+    // 1. Column subgrid aligns bit-for-bit with parent columns [0..100], [110..310], [320..470]!
+    let .Some(p1) = dom.get_element_by_id("p1") else { assert false; return }
+    let .Some(p2) = dom.get_element_by_id("p2") else { assert false; return }
+    let .Some(p3) = dom.get_element_by_id("p3") else { assert false; return }
+    let .Some(sc1) = dom.get_element_by_id("sc1") else { assert false; return }
+    let .Some(sc2) = dom.get_element_by_id("sc2") else { assert false; return }
+    let .Some(sc3) = dom.get_element_by_id("sc3") else { assert false; return }
+    let .Some(rp1) = tree.bounding_box(p1) else { assert false; return }
+    let .Some(rp2) = tree.bounding_box(p2) else { assert false; return }
+    let .Some(rp3) = tree.bounding_box(p3) else { assert false; return }
+    let .Some(rsc1) = tree.bounding_box(sc1) else { assert false; return }
+    let .Some(rsc2) = tree.bounding_box(sc2) else { assert false; return }
+    let .Some(rsc3) = tree.bounding_box(sc3) else { assert false; return }
+    assert approx_eq(rsc1.x, rp1.x, 0.1) && approx_eq(rsc1.width, 100.0, 0.1)
+    assert approx_eq(rsc2.x, rp2.x, 0.1) && approx_eq(rsc2.width, 200.0, 0.1)
+    assert approx_eq(rsc3.x, rp3.x, 0.1) && approx_eq(rsc3.width, 150.0, 0.1)
+
+    // 2. Column subgrid with padding-left: 12px, padding-right: 8px keeps interior boundaries aligned!
+    let .Some(scp1) = dom.get_element_by_id("scp1") else { assert false; return }
+    let .Some(scp2) = dom.get_element_by_id("scp2") else { assert false; return }
+    let .Some(scp3) = dom.get_element_by_id("scp3") else { assert false; return }
+    let .Some(rscp1) = tree.bounding_box(scp1) else { assert false; return }
+    let .Some(rscp2) = tree.bounding_box(scp2) else { assert false; return }
+    let .Some(rscp3) = tree.bounding_box(scp3) else { assert false; return }
+    assert approx_eq(rscp1.x, 12.0, 0.1) && approx_eq(rscp1.width, 88.0, 0.1)
+    assert approx_eq(rscp2.x, 110.0, 0.1) && approx_eq(rscp2.width, 200.0, 0.1)
+    assert approx_eq(rscp3.x, 320.0, 0.1) && approx_eq(rscp3.width, 142.0, 0.1)
+
+    // 3. 2D subgrid aligns BOTH columns (120px, 180px, gap 16px) AND rows (50px, 80px, gap 14px)!
+    let .Some(g00) = dom.get_element_by_id("g00") else { assert false; return }
+    let .Some(g01) = dom.get_element_by_id("g01") else { assert false; return }
+    let .Some(g10) = dom.get_element_by_id("g10") else { assert false; return }
+    let .Some(g11) = dom.get_element_by_id("g11") else { assert false; return }
+    let .Some(rg00) = tree.bounding_box(g00) else { assert false; return }
+    let .Some(rg01) = tree.bounding_box(g01) else { assert false; return }
+    let .Some(rg10) = tree.bounding_box(g10) else { assert false; return }
+    let .Some(rg11) = tree.bounding_box(g11) else { assert false; return }
+    assert approx_eq(rg00.width, 120.0, 0.1) && approx_eq(rg00.height, 50.0, 0.1)
+    assert approx_eq(rg01.x - rg00.x, 136.0, 0.1) && approx_eq(rg01.width, 180.0, 0.1)
+    assert approx_eq(rg10.y - rg00.y, 64.0, 0.1) && approx_eq(rg10.height, 80.0, 0.1)
+    assert approx_eq(rg11.x - rg00.x, 136.0, 0.1) && approx_eq(rg11.y - rg00.y, 64.0, 0.1)
+
+    // Verify DisplayDoc BlockNode geometry matches FragmentTree for 2D subgrid!
+    let found_g11 = false
+    for blk in doc.blocks {
+        if blk.dom_id == g11 {
+            assert approx_eq(blk.rect.x, rg11.x, 0.1)
+            assert approx_eq(blk.rect.y, rg11.y, 0.1)
+            assert approx_eq(blk.rect.width, 180.0, 0.1)
+            assert approx_eq(blk.rect.height, 80.0, 0.1)
+            found_g11 = true
+        }
+    }
+    assert found_g11
+
+    // 4. Row subgrid with parent `auto auto` rows sizes row 0 to 30px and row 1 to 70px (gap 10px)!
+    let .Some(sr0) = dom.get_element_by_id("sr0") else { assert false; return }
+    let .Some(sr1) = dom.get_element_by_id("sr1") else { assert false; return }
+    let .Some(sib0) = dom.get_element_by_id("sib0") else { assert false; return }
+    let .Some(sib1) = dom.get_element_by_id("sib1") else { assert false; return }
+    let .Some(rsr0) = tree.bounding_box(sr0) else { assert false; return }
+    let .Some(rsr1) = tree.bounding_box(sr1) else { assert false; return }
+    let .Some(rsib0) = tree.bounding_box(sib0) else { assert false; return }
+    let .Some(rsib1) = tree.bounding_box(sib1) else { assert false; return }
+    assert approx_eq(rsr0.y, rsib0.y, 0.1)
+    assert approx_eq(rsr1.y, rsib1.y, 0.1)
+    assert approx_eq(rsr1.y - rsr0.y, 40.0, 0.1) // 30px row 0 + 10px row-gap!
+}
+
+test "s20 CSS Grid intrinsic repeat(auto-fill) deducts sibling fixed tracks" {
+    let markup = """
+        <!doctype html><html><head><style>
+            body { margin: 0; padding: 0; }
+            .grid {
+                display: grid;
+                width: 470px;
+                column-gap: 10px;
+                grid-template-columns: 80px repeat(auto-fill, 100px) 60px;
+            }
+            .grid > div { height: 20px; }
+        </style></head><body>
+            <div class="grid">
+                <div id="a">A</div>
+                <div id="b">B</div>
+                <div id="c">C</div>
+                <div id="d">D</div>
+                <div id="e">E</div>
+            </div>
+        </body></html>
+    """
+    // 470px - 80px - 60px - 2*10px = 310px remaining -> (310 + 10) / (100 + 10) = 2 repetitions!
+    // Total tracks: 80px, 100px, 100px, 60px (4 columns: x = 0, 90, 200, 310; 5th item wraps to row 2 at x = 0).
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let tree = layout_to_fragments(dom, styles, Viewport { width: 800.0, height: 600.0 })
+    let .Some(a) = dom.get_element_by_id("a") else { assert false; return }
+    let .Some(b) = dom.get_element_by_id("b") else { assert false; return }
+    let .Some(c) = dom.get_element_by_id("c") else { assert false; return }
+    let .Some(d) = dom.get_element_by_id("d") else { assert false; return }
+    let .Some(e) = dom.get_element_by_id("e") else { assert false; return }
+    let .Some(ra) = tree.bounding_box(a) else { assert false; return }
+    let .Some(rb) = tree.bounding_box(b) else { assert false; return }
+    let .Some(rc) = tree.bounding_box(c) else { assert false; return }
+    let .Some(rd) = tree.bounding_box(d) else { assert false; return }
+    let .Some(re) = tree.bounding_box(e) else { assert false; return }
+    assert approx_eq(ra.width, 80.0, 0.1)
+    assert approx_eq(rb.x, 90.0, 0.1) && approx_eq(rb.width, 100.0, 0.1)
+    assert approx_eq(rc.x, 200.0, 0.1) && approx_eq(rc.width, 100.0, 0.1)
+    assert approx_eq(rd.x, 310.0, 0.1) && approx_eq(rd.width, 60.0, 0.1)
+    assert approx_eq(re.x, 0.0, 0.1) && re.y > ra.y + 19.0
+}
+
+test "s20 CSS Anchor Positioning anchor(), anchor-size(), calc(), and position-try-fallbacks flip-block/flip-inline/flip-start" {
+    let markup = """
+        <!doctype html><html><head><style>
+            body { margin: 0; padding: 0; }
+            #btn-top {
+                position: absolute;
+                left: 100px;
+                top: 80px;
+                width: 140px;
+                height: 36px;
+                anchor-name: --btn-top;
+            }
+            #tip-below {
+                position: absolute;
+                position-anchor: --btn-top;
+                top: calc(anchor(bottom) + 8px);
+                left: anchor(left);
+                width: anchor-size(width);
+                height: 44px;
+            }
+            #btn-bottom {
+                position: absolute;
+                left: 100px;
+                top: 540px;
+                width: 120px;
+                height: 30px;
+                anchor-name: --btn-bottom;
+            }
+            #tip-flip-block {
+                position: absolute;
+                position-anchor: --btn-bottom;
+                top: calc(anchor(bottom) + 6px);
+                left: anchor(left);
+                width: anchor-size(width);
+                height: 80px;
+                position-try-fallbacks: flip-block;
+            }
+            #btn-right {
+                position: absolute;
+                left: 710px;
+                top: 200px;
+                width: 60px;
+                height: 30px;
+                anchor-name: --btn-right;
+            }
+            #tip-flip-inline {
+                position: absolute;
+                position-anchor: --btn-right;
+                top: anchor(top);
+                left: anchor(right);
+                width: 120px;
+                height: 30px;
+                position-try-fallbacks: flip-inline;
+            }
+            #btn-start {
+                position: absolute;
+                left: 120px;
+                top: 500px;
+                width: 80px;
+                height: 30px;
+                anchor-name: --btn-start;
+            }
+            #tip-flip-start {
+                position: absolute;
+                position-anchor: --btn-start;
+                top: anchor(bottom);
+                left: anchor(left);
+                width: 90px;
+                height: 110px;
+                position-try-fallbacks: flip-start;
+            }
+        </style></head><body>
+            <div id="btn-top">Top Button</div>
+            <div id="tip-below">Below Tip</div>
+            <div id="btn-bottom">Bottom Button</div>
+            <div id="tip-flip-block">Flipped Up</div>
+            <div id="btn-right">Right</div>
+            <div id="tip-flip-inline">Flipped Left</div>
+            <div id="btn-start">Start</div>
+            <div id="tip-flip-start">Flipped Start</div>
+        </body></html>
+    """
+    let dom = html.parse_html(markup)
+    let styles = css.resolve_styles(dom, css.Palette.light())
+    let vp = Viewport { width: 800.0, height: 600.0 }
+    let tree = layout_to_fragments(dom, styles, vp)
+
+    // 1. `top: calc(anchor(bottom) + 8px); left: anchor(left); width: anchor-size(width)`
+    let .Some(tip_below) = dom.get_element_by_id("tip-below") else { assert false; return }
+    let .Some(rb) = tree.bounding_box(tip_below) else { assert false; return }
+    assert approx_eq(rb.x, 100.0, 0.2)
+    assert approx_eq(rb.y, 124.0, 0.2) // 80 + 36 + 8
+    assert approx_eq(rb.width, 140.0, 0.2)
+    assert approx_eq(rb.height, 44.0, 0.2)
+
+    // 2. `position-try-fallbacks: flip-block`: base y=576..656 overflows 600px -> flips ABOVE btn-bottom (540 - 6 - 80 = 454)!
+    let .Some(tip_fb) = dom.get_element_by_id("tip-flip-block") else { assert false; return }
+    let .Some(rfb) = tree.bounding_box(tip_fb) else { assert false; return }
+    assert approx_eq(rfb.x, 100.0, 0.2)
+    assert approx_eq(rfb.y, 454.0, 0.2)
+    assert approx_eq(rfb.width, 120.0, 0.2)
+    assert approx_eq(rfb.height, 80.0, 0.2)
+
+    // 3. `position-try-fallbacks: flip-inline`: base x=770..890 overflows 800px -> flips LEFT of btn-right (710 - 120 = 590)!
+    let .Some(tip_fi) = dom.get_element_by_id("tip-flip-inline") else { assert false; return }
+    let .Some(rfi) = tree.bounding_box(tip_fi) else { assert false; return }
+    assert approx_eq(rfi.x, 590.0, 0.2)
+    assert approx_eq(rfi.y, 200.0, 0.2)
+    assert approx_eq(rfi.width, 120.0, 0.2)
+
+    // 4. `position-try-fallbacks: flip-start`: base y=530..640 overflows 600px -> swaps to left: anchor(right)=200, top: anchor(top)=500, w=110, h=90!
+    let .Some(tip_fs) = dom.get_element_by_id("tip-flip-start") else { assert false; return }
+    let .Some(rfs) = tree.bounding_box(tip_fs) else { assert false; return }
+    assert approx_eq(rfs.x, 200.0, 0.2)
+    assert approx_eq(rfs.y, 500.0, 0.2)
+    assert approx_eq(rfs.width, 110.0, 0.2)
+    assert approx_eq(rfs.height, 90.0, 0.2)
+}
+
+test "s20 CSS Anchor Positioning AnchorIndex tree-order precedence and percentage sides" {
+    let idx = AnchorIndex.new()
+    idx.insert(move AnchorRecord {
+        name: "--a"
+        dom_id: html.NodeId { raw: 10 }
+        frag_id: FragId { raw: 1 }
+        rect: Rect { x: 20.0, y: 30.0, width: 100.0, height: 40.0 }
+        containing_block: .None
+        tree_order: 1
+    })
+    idx.insert(move AnchorRecord {
+        name: "--a"
+        dom_id: html.NodeId { raw: 20 }
+        frag_id: FragId { raw: 2 }
+        rect: Rect { x: 200.0, y: 100.0, width: 160.0, height: 50.0 }
+        containing_block: .None
+        tree_order: 5
+    })
+    // Query at tree_order 6 -> later anchor (200, 100, 160, 50) wins!
+    let spec = AnchorSpec {
+        dom_id: html.NodeId { raw: 30 }
+        query_order: 6
+        default_anchor: .Some("--a")
+        raw_left: .Some("anchor(25%)")
+        raw_top: .Some("anchor(center)")
+        raw_width: .Some("anchor-size(inline)")
+        raw_height: .Some("anchor-size(block)")
+    }
+    let vp = Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 }
+    let res = idx.resolve_box(spec, vp, vp, 16.0, 16.0)
+    assert res.anchored
+    assert !res.overflowed
+    assert approx_eq(res.rect.x, 240.0, 0.1) // 200 + 160 * 0.25
+    assert approx_eq(res.rect.y, 125.0, 0.1) // 100 + 50 * 0.50
+    assert approx_eq(res.rect.width, 160.0, 0.1)
+    assert approx_eq(res.rect.height, 50.0, 0.1)
+}
+
+pub fn bench_layout_full_1000(mut b: std.perf.Bencher) -> u64 {
+    let (dom, styles, _, _) = bench_make_1000_node_page()
+    let vp = Viewport { width: 1024.0, height: 768.0 }
+    let acc: u64 = 0
+    while b.step() {
+        let tree = layout_to_fragments(dom, styles, vp)
+        acc = acc.wrapping_add(tree.fragments.len().wrapping_add(tree.content_height.to_u64()))
+    }
+    acc
+}
+
+pub fn bench_layout_incremental_1node_1000(mut b: std.perf.Bencher) -> u64 {
+    let (dom, styles, target, _) = bench_make_1000_node_page()
+    let vp = Viewport { width: 1024.0, height: 768.0 }
+    let st = IncrementalLayoutState.new()
+    let _ = st.layout(dom, styles, vp)
+    let ti = target.index()
+    let dirty: Vec<html.NodeId> = [target]
+    let toggle = false
+    let acc: u64 = 0
+    while b.step() {
+        toggle = !toggle
+        styles.styles[ti].padding.top = if toggle { 18.0 } else { 4.0 }
+        let pass = st.relayout_dirty_subtrees(dom, styles, vp, dirty)
+        acc = acc.wrapping_add(st.cache.tree.content_height.to_u64().wrapping_add(pass.reused_subtrees))
+    }
+    acc
+}
+
+pub fn bench_layout_anchor_resolve_200(mut b: std.perf.Bencher) -> u64 {
+    let idx = AnchorIndex.new()
+    let specs: Vec<AnchorSpec> = Vec.with_capacity(200)
+    for i in 0..200u64 {
+        let name = "--anc-$i"
+        let ax = ((i % 10) * 75 + 20).to_f32()
+        let ay = ((i / 10) * 32 + 10).to_f32()
+        idx.insert(move AnchorRecord {
+            name: name.clone()
+            dom_id: html.NodeId { raw: (i + 1).to_u32() }
+            frag_id: FragId { raw: i.to_u32() }
+            rect: Rect { x: ax, y: ay, width: 64.0, height: 24.0 }
+            containing_block: .None
+            tree_order: i.to_u32()
+        })
+        specs.push(AnchorSpec {
+            dom_id: html.NodeId { raw: (i + 1001).to_u32() }
+            query_order: (i + 300).to_u32()
+            default_anchor: .Some(move name)
+            raw_top: .Some("anchor(bottom)")
+            raw_left: .Some("anchor(left)")
+            raw_width: .Some("anchor-size(width)")
+            fallback_height: 48.0
+            has_explicit_height: true
+            try_fallbacks: .Some("flip-block, flip-inline")
+        })
+    }
+    let vp = Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 }
+    let acc: u64 = 0
+    while b.step() {
+        for s in specs {
+            let res = idx.resolve_box(s, vp, vp, 16.0, 16.0)
+            acc = acc.wrapping_add(res.rect.x.to_u64().wrapping_add(res.rect.y.to_u64()))
+        }
+    }
+    acc
+}
+
 
 
 
