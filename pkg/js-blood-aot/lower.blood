@@ -1,0 +1,817 @@
+namespace js_blood_aot
+
+// ============================================================================
+// JS-Subset / Tier-0 RegChunk Snapshot Front-End Lowerer -> FnSpec / ModuleSpec
+// ============================================================================
+
+/// Shape-to-slot mapping arm recorded by a polymorphic inline cache (PIC).
+@derive(Copy, Eq, Show)
+pub struct PolyShapeArm {
+    pub expected_shape: u64
+    pub slot_offset: u32
+}
+
+/// Multi-property shape-to-slots mapping arm for a shared polymorphic shape check
+/// (checks the receiver's shape ONCE and loads all properties in that arm).
+@derive(Eq, Show)
+pub struct PolyShapeMultiArm {
+    pub expected_shape: u64
+    pub slot_offsets: Vec<u32>
+}
+
+/// Structured Tier-0 register-bytecode instruction accepted by `lower_reg_chunk`.
+/// Designed so Wave 3B can translate live Tier-0 `RegChunk` snapshots into Tier-2
+/// `FnSpec` / `ModuleSpec` in ~100 lines without coupling `js_blood_aot` to `pkg/js`.
+@derive(Eq, Show)
+pub enum RegInstr {
+    /// Direct passthrough for any low-level Tier-2 `Op`.
+    EmitOp { op: Op }
+    /// Polymorphic shape-guarded property load (up to 4-way PIC cascade + deopt fallback).
+    GetPropPoly {
+        dst: u32
+        obj_reg: u32
+        tmp_cmp_reg: u32
+        arms: Vec<PolyShapeArm>
+        deopt_pc: u32
+    }
+    /// Shared-shape polymorphic multi-property load (checks shape ONCE, loads `dst_regs[j]` from `arm.slot_offsets[j]`).
+    GetPropsPoly {
+        dst_regs: Vec<u32>
+        obj_reg: u32
+        tmp_cmp_reg: u32
+        arms: Vec<PolyShapeMultiArm>
+        deopt_pc: u32
+    }
+    /// Unconditional bytecode jump to instruction index `target_pc`.
+    Jump { target_pc: u32 }
+    /// Conditional jump to `target_pc` when `cond_reg` is falsy (falls through otherwise).
+    JumpIfFalse { cond_reg: u32, cond_is_i32: bool, target_pc: u32 }
+    /// Return value from `reg` with explicit representation `kind`.
+    Return { reg: u32, kind: ReturnKind }
+    /// Explicit deoptimization back to Tier-0 at `pc`.
+    Deopt { pc: u32 }
+}
+
+/// Flat Tier-0 register-bytecode function snapshot + IC specialization guards.
+@derive(Eq, Show)
+pub struct RegChunkSnapshot {
+    pub name: str
+    pub reg_count: u32
+    pub arg_count: u32
+    pub instrs: Vec<RegInstr>
+    pub ic_guards: Vec<IcGuard>
+    pub source_hash: u64
+    pub ic_profile_hash: u64
+}
+
+/// Structured error produced while lowering a `RegChunkSnapshot` or JS kernel.
+@derive(Eq, Show)
+pub enum LowerError {
+    EmptyChunk { name: str }
+    InvalidJumpTarget { name: str, from_pc: u32, target_pc: u32, instr_count: u32 }
+    EmptyPolyIc { name: str, pc: u32 }
+    UnknownKernel { name: str }
+    VerifyFailed { err: VerifyError }
+}
+
+/// Canonical `tools/js-bench` pure-JS workloads directly lowerable to Tier-2 LLVM `-O3`.
+@derive(Copy, Eq, Show)
+pub enum JsKernelKind {
+    /// Recursive `fib(n)` (`tools/js-bench` `fib-rec`).
+    FibRec
+    /// 32-bit LCG + XOR + `>>>` tight arithmetic loop (`tools/js-bench` `loop-arith`).
+    LoopArith
+    /// Multi-function monomorphic hidden-class property loop (`tools/js-bench` `prop-ic-mono`).
+    PropIcMono
+    /// Multi-function 4-shape polymorphic property loop (`tools/js-bench` `prop-ic-poly`).
+    PropIcPoly
+    /// Explicit `std.simd.f64x4` `Float64Array` dot/SAXPY/fused-dot-add (`tools/js-bench` `typedarray-math`).
+    TypedArrayMath
+}
+
+/// Canonical shape IDs used by `lower_js_kernel(.PropIcMono)` and `lower_js_kernel(.PropIcPoly)`.
+pub const SHAPE_MONO_PT: u64 = 0x5010_0001u64
+pub const SHAPE_POLY_0: u64 = 0x5020_0001u64
+pub const SHAPE_POLY_1: u64 = 0x5020_0002u64
+pub const SHAPE_POLY_2: u64 = 0x5020_0003u64
+pub const SHAPE_POLY_3: u64 = 0x5020_0004u64
+
+priv fn is_terminator_instr(ins: RegInstr) -> bool {
+    match ins {
+        .Jump { .. }
+        | .JumpIfFalse { .. }
+        | .Return { .. }
+        | .Deopt { .. }
+        | .GetPropPoly { .. }
+        | .GetPropsPoly { .. } => true
+        .EmitOp { .. } => false
+    }
+}
+
+/// Lower a flat `RegChunkSnapshot` (with bytecode PC jumps and polymorphic IC sites)
+/// into a dense, verified `FnSpec` CFG ready for optimization & pure-Blood emission.
+pub fn lower_reg_chunk(chunk: RegChunkSnapshot) -> FnSpec fails { LowerError } {
+    let n_u64 = chunk.instrs.len()
+    if n_u64 == 0u64 {
+        fail .EmptyChunk { name: chunk.name.clone() }
+    }
+    let n = n_u64.to_u32()
+
+    // Pass 1: validate jump targets & discover all basic-block leader PCs.
+    let leaders: Set<u32> = Set.new()
+    leaders.insert(0u32)
+    for pc_u64 in 0u64..n_u64 {
+        let pc = pc_u64.to_u32()
+        let ins = chunk.instrs[pc_u64]
+        match ins {
+            .Jump { target_pc } => {
+                if target_pc >= n {
+                    fail .InvalidJumpTarget { name: chunk.name.clone(), from_pc: pc, target_pc, instr_count: n }
+                }
+                leaders.insert(target_pc)
+                if pc + 1u32 < n {
+                    leaders.insert(pc + 1u32)
+                }
+            }
+            .JumpIfFalse { target_pc, .. } => {
+                if target_pc >= n {
+                    fail .InvalidJumpTarget { name: chunk.name.clone(), from_pc: pc, target_pc, instr_count: n }
+                }
+                leaders.insert(target_pc)
+                if pc + 1u32 < n {
+                    leaders.insert(pc + 1u32)
+                }
+            }
+            .Return { .. } | .Deopt { .. } => {
+                if pc + 1u32 < n {
+                    leaders.insert(pc + 1u32)
+                }
+            }
+            .GetPropPoly { arms, .. } => {
+                if arms.is_empty() {
+                    fail .EmptyPolyIc { name: chunk.name.clone(), pc }
+                }
+                // Split immediately before and after a polymorphic IC cascade so each
+                // shape check expands cleanly into structured if/else blocks.
+                leaders.insert(pc)
+                if pc + 1u32 < n {
+                    leaders.insert(pc + 1u32)
+                }
+            }
+            .GetPropsPoly { arms, .. } => {
+                if arms.is_empty() {
+                    fail .EmptyPolyIc { name: chunk.name.clone(), pc }
+                }
+                leaders.insert(pc)
+                if pc + 1u32 < n {
+                    leaders.insert(pc + 1u32)
+                }
+            }
+            .EmitOp { .. } => {}
+        }
+    }
+
+    let leader_list: Vec<u32> = []
+    for pc_u64 in 0u64..n_u64 {
+        let pc = pc_u64.to_u32()
+        if leaders.contains(pc) {
+            leader_list.push(pc)
+        }
+    }
+
+    // Reserve dense primary block IDs (0..leader_list.len()-1) for every leader PC.
+    let pc_to_bb: Map<u32, u32> = Map.new()
+    for bi in 0u64..leader_list.len() {
+        pc_to_bb.insert(leader_list[bi], bi.to_u32())
+    }
+    let next_extra_bb = leader_list.len().to_u32()
+
+    let blocks: Vec<Block> = []
+    let extra_blocks: Vec<Block> = []
+
+    for bi in 0u64..leader_list.len() {
+        let start_pc = leader_list[bi]
+        let end_pc = if bi + 1u64 < leader_list.len() {
+            leader_list[bi + 1u64]
+        } else {
+            n
+        }
+        let bb_id = bi.to_u32()
+        let fallthrough_bb: Option<u32> = if end_pc < n {
+            pc_to_bb.get_cloned(end_pc)
+        } else {
+            .None
+        }
+
+        // Check if this block is a standalone `GetPropPoly` expansion site.
+        if start_pc + 1u32 == end_pc {
+            if chunk.instrs[start_pc.to_u64()] is .GetPropPoly {
+                dst,
+                obj_reg,
+                tmp_cmp_reg,
+                arms,
+                deopt_pc,
+            } {
+                let cont_bb = fallthrough_bb ?? next_extra_bb
+                if fallthrough_bb is .None {
+                    extra_blocks.push(Block {
+                        id: cont_bb
+                        ops: []
+                        term: .Deopt { pc: deopt_pc }
+                    })
+                    next_extra_bb += 1u32
+                }
+
+                // Build a clean shape-check cascade:
+                // bb_id (arm 0 check) -> then: load arm 0 -> jump cont_bb; else: arm 1 check ...
+                // Final else -> deopt block.
+                let n_arms = arms.len()
+                let arm_check_ids: Vec<u32> = [bb_id]
+                let arm_load_ids: Vec<u32> = []
+                for ai in 0u64..n_arms {
+                    let load_id = next_extra_bb
+                    next_extra_bb += 1u32
+                    arm_load_ids.push(load_id)
+                    if ai + 1u64 < n_arms {
+                        let chk_id = next_extra_bb
+                        next_extra_bb += 1u32
+                        arm_check_ids.push(chk_id)
+                    }
+                }
+                let deopt_id = next_extra_bb
+                next_extra_bb += 1u32
+
+                for ai in 0u64..n_arms {
+                    let arm = arms[ai]
+                    let chk_bb = arm_check_ids[ai]
+                    let load_bb = arm_load_ids[ai]
+                    let miss_bb = if ai + 1u64 < n_arms {
+                        arm_check_ids[ai + 1u64]
+                    } else {
+                        deopt_id
+                    }
+                    let chk_block = Block {
+                        id: chk_bb
+                        ops: [
+                            .CheckShape {
+                                dst: tmp_cmp_reg
+                                obj_reg
+                                expected_shape: arm.expected_shape
+                                deopt_pc
+                            }
+                        ]
+                        term: .Branch {
+                            cond_reg: tmp_cmp_reg
+                            cond_is_i32: true
+                            then_bb: load_bb
+                            else_bb: miss_bb
+                        }
+                    }
+                    if ai == 0u64 {
+                        blocks.push(chk_block)
+                    } else {
+                        extra_blocks.push(chk_block)
+                    }
+                    extra_blocks.push(Block {
+                        id: load_bb
+                        ops: [
+                            .LoadSlot {
+                                dst
+                                obj_reg
+                                slot_offset: arm.slot_offset
+                                deopt_pc
+                            }
+                        ]
+                        term: .Jump { target: cont_bb }
+                    })
+                }
+                extra_blocks.push(Block {
+                    id: deopt_id
+                    ops: []
+                    term: .Deopt { pc: deopt_pc }
+                })
+                continue
+            }
+            if chunk.instrs[start_pc.to_u64()] is .GetPropsPoly {
+                dst_regs,
+                obj_reg,
+                tmp_cmp_reg,
+                arms,
+                deopt_pc,
+            } {
+                let cont_bb = fallthrough_bb ?? next_extra_bb
+                if fallthrough_bb is .None {
+                    extra_blocks.push(Block {
+                        id: cont_bb
+                        ops: []
+                        term: .Deopt { pc: deopt_pc }
+                    })
+                    next_extra_bb += 1u32
+                }
+
+                let n_arms = arms.len()
+                let arm_check_ids: Vec<u32> = [bb_id]
+                let arm_load_ids: Vec<u32> = []
+                for ai in 0u64..n_arms {
+                    let load_id = next_extra_bb
+                    next_extra_bb += 1u32
+                    arm_load_ids.push(load_id)
+                    if ai + 1u64 < n_arms {
+                        let chk_id = next_extra_bb
+                        next_extra_bb += 1u32
+                        arm_check_ids.push(chk_id)
+                    }
+                }
+                let deopt_id = next_extra_bb
+                next_extra_bb += 1u32
+
+                for ai in 0u64..n_arms {
+                    let arm = arms[ai]
+                    let chk_bb = arm_check_ids[ai]
+                    let load_bb = arm_load_ids[ai]
+                    let miss_bb = if ai + 1u64 < n_arms {
+                        arm_check_ids[ai + 1u64]
+                    } else {
+                        deopt_id
+                    }
+                    let chk_block = Block {
+                        id: chk_bb
+                        ops: [
+                            .CheckShape {
+                                dst: tmp_cmp_reg
+                                obj_reg
+                                expected_shape: arm.expected_shape
+                                deopt_pc
+                            }
+                        ]
+                        term: .Branch {
+                            cond_reg: tmp_cmp_reg
+                            cond_is_i32: true
+                            then_bb: load_bb
+                            else_bb: miss_bb
+                        }
+                    }
+                    if ai == 0u64 {
+                        blocks.push(chk_block)
+                    } else {
+                        extra_blocks.push(chk_block)
+                    }
+                    let load_ops: Vec<Op> = []
+                    let k_len = if dst_regs.len() < arm.slot_offsets.len() {
+                        dst_regs.len()
+                    } else {
+                        arm.slot_offsets.len()
+                    }
+                    for j in 0u64..k_len {
+                        load_ops.push(.LoadSlot {
+                            dst: dst_regs[j]
+                            obj_reg
+                            slot_offset: arm.slot_offsets[j]
+                            deopt_pc
+                        })
+                    }
+                    extra_blocks.push(Block {
+                        id: load_bb
+                        ops: load_ops
+                        term: .Jump { target: cont_bb }
+                    })
+                }
+                extra_blocks.push(Block {
+                    id: deopt_id
+                    ops: []
+                    term: .Deopt { pc: deopt_pc }
+                })
+                continue
+            }
+        }
+
+        let ops: Vec<Op> = []
+        let term: Term = match fallthrough_bb {
+            .Some(ft) => .Jump { target: ft }
+            .None => .Deopt { pc: end_pc }
+        }
+
+        for pc in start_pc..end_pc {
+            let ins = chunk.instrs[pc.to_u64()]
+            match ins {
+                .EmitOp { op } => ops.push(op.clone())
+                .Jump { target_pc } => {
+                    let target = pc_to_bb.get_cloned(target_pc) ?? 0u32
+                    term = .Jump { target }
+                }
+                .JumpIfFalse { cond_reg, cond_is_i32, target_pc } => {
+                    let else_bb = pc_to_bb.get_cloned(target_pc) ?? 0u32
+                    let then_bb = match fallthrough_bb {
+                        .Some(ft) => ft
+                        .None => {
+                            let d = next_extra_bb
+                            next_extra_bb += 1u32
+                            extra_blocks.push(Block { id: d, ops: [], term: .Deopt { pc } })
+                            d
+                        }
+                    }
+                    term = .Branch { cond_reg, cond_is_i32, then_bb, else_bb }
+                }
+                .Return { reg, kind } => {
+                    term = .Return { reg, kind }
+                }
+                .Deopt { pc: dpc } => {
+                    term = .Deopt { pc: dpc }
+                }
+                .GetPropPoly { .. } | .GetPropsPoly { .. } => {}
+            }
+            if is_terminator_instr(ins) {
+                break
+            }
+        }
+        blocks.push(Block { id: bb_id, ops, term })
+    }
+
+    for eb in extra_blocks {
+        blocks.push(eb.clone())
+    }
+
+    FnSpec {
+        name: chunk.name.clone()
+        reg_count: chunk.reg_count
+        arg_count: chunk.arg_count
+        blocks
+        ic_guards: chunk.ic_guards.clone()
+        source_hash: chunk.source_hash
+        ic_profile_hash: chunk.ic_profile_hash
+    }
+}
+
+/// Lower a batch of Tier-0 `RegChunkSnapshot`s into a verified multi-function `ModuleSpec`.
+pub fn lower_reg_module(
+    name: str,
+    entry_fn: u32,
+    chunks: Vec<RegChunkSnapshot>,
+) -> ModuleSpec fails { LowerError } {
+    let fns: Vec<FnSpec> = []
+    for c in chunks {
+        fns.push(lower_reg_chunk(c)?)
+    }
+    let mspec = ModuleSpec { name: name.clone(), entry_fn, fns }
+    verify_module(mspec) catch { e => fail .VerifyFailed { err: e } }
+    mspec
+}
+
+// ============================================================================
+// Direct `tools/js-bench` Kernel Lowerers
+// ============================================================================
+
+/// `fib-rec`: `function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }`
+priv fn snapshot_fib_rec() -> RegChunkSnapshot {
+    RegChunkSnapshot {
+        name: "fib_rec"
+        reg_count: 6u32
+        arg_count: 1u32
+        ic_guards: [IcGuard { kind: .Int32, reg: 0u32, deopt_pc: 0u32 }]
+        source_hash: 0xB301_0001u64
+        ic_profile_hash: 0x1C10_0001u64
+        instrs: [
+            // pc 0..3: if (n < 2) return n;
+            .EmitOp { op: .UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 0u32 } }
+            .EmitOp { op: .ConstI32 { dst: 1u32, val: 2i32 } }
+            .EmitOp { op: .LtI32 { dst: 2u32, lhs: 0u32, rhs: 1u32 } }
+            .JumpIfFalse { cond_reg: 2u32, cond_is_i32: true, target_pc: 5u32 }
+            // pc 4: base case
+            .Return { reg: 0u32, kind: .Int32 }
+            // pc 5..12: recursive case fib(n - 1) + fib(n - 2)
+            .EmitOp { op: .ConstI32 { dst: 1u32, val: 1i32 } }
+            .EmitOp { op: .SubI32Ovf { dst: 3u32, lhs: 0u32, rhs: 1u32, deopt_pc: 10u32 } }
+            .EmitOp { op: .CallSelf { dst: 4u32, arg_regs: [3u32], i32_fast: true, deopt_pc: 11u32 } }
+            .EmitOp { op: .ConstI32 { dst: 1u32, val: 2i32 } }
+            .EmitOp { op: .SubI32Ovf { dst: 3u32, lhs: 0u32, rhs: 1u32, deopt_pc: 12u32 } }
+            .EmitOp { op: .CallSelf { dst: 5u32, arg_regs: [3u32], i32_fast: true, deopt_pc: 13u32 } }
+            .EmitOp { op: .AddI32Ovf { dst: 0u32, lhs: 4u32, rhs: 5u32, deopt_pc: 14u32 } }
+            .Return { reg: 0u32, kind: .Int32 }
+        ]
+    }
+}
+
+/// `loop-arith`: exact `tools/js-bench` 32-bit LCG + XOR + `>>>` tight loop.
+/// `regs[0] = n (i32, e.g. 100_000)`.
+priv fn snapshot_loop_arith() -> RegChunkSnapshot {
+    // r0/i0 = n, i1 = a, i2 = b, i3 = acc, i4 = i,
+    // i5 = 1664525, i6 = 1013904223, i7 = 7, i8 = 31, i9 = 1, i10..i12 = temps
+    RegChunkSnapshot {
+        name: "loop_arith"
+        reg_count: 13u32
+        arg_count: 1u32
+        ic_guards: [IcGuard { kind: .Int32, reg: 0u32, deopt_pc: 0u32 }]
+        source_hash: 0xB301_0002u64
+        ic_profile_hash: 0x1C10_0002u64
+        instrs: [
+            // pc 0..9: init
+            .EmitOp { op: .UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 0u32 } }
+            .EmitOp { op: .ConstI32 { dst: 1u32, val: 1i32 } }
+            .EmitOp { op: .ConstI32 { dst: 2u32, val: 3i32 } }
+            .EmitOp { op: .ConstI32 { dst: 3u32, val: 0i32 } }
+            .EmitOp { op: .ConstI32 { dst: 4u32, val: 0i32 } }
+            .EmitOp { op: .ConstI32 { dst: 5u32, val: 1664525i32 } }
+            .EmitOp { op: .ConstI32 { dst: 6u32, val: 1013904223i32 } }
+            .EmitOp { op: .ConstI32 { dst: 7u32, val: 7i32 } }
+            .EmitOp { op: .ConstI32 { dst: 8u32, val: 31i32 } }
+            .EmitOp { op: .ConstI32 { dst: 9u32, val: 1i32 } }
+            // pc 10..11: while (i < n)
+            .EmitOp { op: .LtI32 { dst: 10u32, lhs: 4u32, rhs: 0u32 } }
+            .JumpIfFalse { cond_reg: 10u32, cond_is_i32: true, target_pc: 22u32 }
+            // pc 12..13: a = (a * 1664525 + 1013904223) | 0
+            .EmitOp { op: .MulI32Wrap { dst: 1u32, lhs: 1u32, rhs: 5u32 } }
+            .EmitOp { op: .AddI32Wrap { dst: 1u32, lhs: 1u32, rhs: 6u32 } }
+            // pc 14..17: b = (b ^ (a >>> 7)) + (i & 31)
+            .EmitOp { op: .Ushr { dst: 11u32, lhs: 1u32, rhs: 7u32 } }
+            .EmitOp { op: .BitXor { dst: 2u32, lhs: 2u32, rhs: 11u32 } }
+            .EmitOp { op: .BitAnd { dst: 12u32, lhs: 4u32, rhs: 8u32 } }
+            .EmitOp { op: .AddI32Wrap { dst: 2u32, lhs: 2u32, rhs: 12u32 } }
+            // pc 18..20: acc = (acc + (a ^ b)) | 0; i++
+            .EmitOp { op: .BitXor { dst: 11u32, lhs: 1u32, rhs: 2u32 } }
+            .EmitOp { op: .AddI32Wrap { dst: 3u32, lhs: 3u32, rhs: 11u32 } }
+            .EmitOp { op: .AddI32Wrap { dst: 4u32, lhs: 4u32, rhs: 9u32 } }
+            .Jump { target_pc: 10u32 }
+            // pc 22: return acc
+            .Return { reg: 3u32, kind: .Int32 }
+        ]
+    }
+}
+
+/// `prop-ic-mono` Fn 0 (driver loop) + Fn 1 (`step(o, k)`), batched into a single `ModuleSpec`
+/// so LLVM `-O3` inlines `step` across the `CallFn` boundary!
+/// Memory layout in `slots`:
+/// - `slots[0..count]` = `box_object(obj_base_i)` (array of `count` object handles)
+/// - Each object at `obj_base_i` occupies 5 slots: `[SHAPE_MONO_PT, a, b, c, d]`.
+/// Args: `regs[0] = rounds (e.g. 500)`, `regs[1] = count (e.g. 64)`.
+priv fn snapshots_prop_ic_mono() -> Vec<RegChunkSnapshot> {
+    let main_chunk = RegChunkSnapshot {
+        name: "prop_ic_mono_main"
+        reg_count: 11u32
+        arg_count: 2u32
+        ic_guards: [
+            IcGuard { kind: .Int32, reg: 0u32, deopt_pc: 0u32 }
+            IcGuard { kind: .Int32, reg: 1u32, deopt_pc: 1u32 }
+        ]
+        source_hash: 0xB301_0003u64
+        ic_profile_hash: 0x1C10_0003u64
+        instrs: [
+            // i0 = rounds, i1 = count, i2 = sum, i3 = r, i4 = i, i5 = 1, i6 = 7, i7 = k,
+            // i8 = cmp, r9 = obj, r10 = boxed_k / res
+            .EmitOp { op: .UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 0u32 } }
+            .EmitOp { op: .UnboxInt32 { dst: 1u32, src: 1u32, deopt_pc: 1u32 } }
+            .EmitOp { op: .ConstI32 { dst: 2u32, val: 0i32 } }
+            .EmitOp { op: .ConstI32 { dst: 3u32, val: 0i32 } }
+            .EmitOp { op: .ConstI32 { dst: 5u32, val: 1i32 } }
+            .EmitOp { op: .ConstI32 { dst: 6u32, val: 7i32 } }
+            // pc 6..7: outer loop while (r < rounds)
+            .EmitOp { op: .LtI32 { dst: 8u32, lhs: 3u32, rhs: 0u32 } }
+            .JumpIfFalse { cond_reg: 8u32, cond_is_i32: true, target_pc: 21u32 }
+            // pc 8..10: k = r & 7; r10 = box(k); i = 0
+            .EmitOp { op: .BitAnd { dst: 7u32, lhs: 3u32, rhs: 6u32 } }
+            .EmitOp { op: .BoxInt32 { dst: 10u32, src: 7u32 } }
+            .EmitOp { op: .ConstI32 { dst: 4u32, val: 0i32 } }
+            // pc 11..12: inner loop while (i < count)
+            .EmitOp { op: .LtI32 { dst: 8u32, lhs: 4u32, rhs: 1u32 } }
+            .JumpIfFalse { cond_reg: 8u32, cond_is_i32: true, target_pc: 19u32 }
+            // pc 13..18: obj = objs[i]; res = step(obj, k); sum = (sum + res) | 0; i++
+            .EmitOp { op: .LoadSlotIndexed { dst: 9u32, idx_reg: 4u32, base_offset: 0u32, deopt_pc: 10u32 } }
+            .EmitOp { op: .CallFn { dst: 9u32, fn_idx: 1u32, arg_regs: [9u32, 10u32], i32_fast: false, deopt_pc: 11u32 } }
+            .EmitOp { op: .UnboxInt32 { dst: 8u32, src: 9u32, deopt_pc: 12u32 } }
+            .EmitOp { op: .AddI32Wrap { dst: 2u32, lhs: 2u32, rhs: 8u32 } }
+            .EmitOp { op: .AddI32Wrap { dst: 4u32, lhs: 4u32, rhs: 5u32 } }
+            .Jump { target_pc: 11u32 }
+            // pc 19..20: r++; continue outer
+            .EmitOp { op: .AddI32Wrap { dst: 3u32, lhs: 3u32, rhs: 5u32 } }
+            .Jump { target_pc: 6u32 }
+            // pc 21: return sum
+            .Return { reg: 2u32, kind: .Int32 }
+        ]
+    }
+
+    let step_chunk = RegChunkSnapshot {
+        name: "prop_ic_mono_step"
+        reg_count: 8u32
+        arg_count: 2u32
+        ic_guards: [
+            IcGuard { kind: .Shape { expected_shape: SHAPE_MONO_PT }, reg: 0u32, deopt_pc: 20u32 }
+            IcGuard { kind: .Int32, reg: 1u32, deopt_pc: 21u32 }
+        ]
+        source_hash: 0xB301_0004u64
+        ic_profile_hash: 0x1C10_0004u64
+        instrs: [
+            // r0 = o, r1 = k; slots: 0=a, 1=b, 2=c, 3=d
+            .EmitOp { op: .UnboxInt32 { dst: 1u32, src: 1u32, deopt_pc: 21u32 } }
+            // o.a = o.a + o.b - k
+            .EmitOp { op: .LoadSlot { dst: 2u32, obj_reg: 0u32, slot_offset: 0u32, deopt_pc: 22u32 } }
+            .EmitOp { op: .LoadSlot { dst: 3u32, obj_reg: 0u32, slot_offset: 1u32, deopt_pc: 23u32 } }
+            .EmitOp { op: .UnboxInt32 { dst: 2u32, src: 2u32, deopt_pc: 24u32 } }
+            .EmitOp { op: .UnboxInt32 { dst: 3u32, src: 3u32, deopt_pc: 25u32 } }
+            .EmitOp { op: .AddI32Wrap { dst: 2u32, lhs: 2u32, rhs: 3u32 } }
+            .EmitOp { op: .SubI32Wrap { dst: 2u32, lhs: 2u32, rhs: 1u32 } }
+            .EmitOp { op: .BoxInt32 { dst: 6u32, src: 2u32 } }
+            .EmitOp { op: .StoreSlot { obj_reg: 0u32, slot_offset: 0u32, src: 6u32, deopt_pc: 26u32 } }
+            // o.c = o.c + o.d + k
+            .EmitOp { op: .LoadSlot { dst: 4u32, obj_reg: 0u32, slot_offset: 2u32, deopt_pc: 27u32 } }
+            .EmitOp { op: .LoadSlot { dst: 5u32, obj_reg: 0u32, slot_offset: 3u32, deopt_pc: 28u32 } }
+            .EmitOp { op: .UnboxInt32 { dst: 4u32, src: 4u32, deopt_pc: 29u32 } }
+            .EmitOp { op: .UnboxInt32 { dst: 5u32, src: 5u32, deopt_pc: 30u32 } }
+            .EmitOp { op: .AddI32Wrap { dst: 4u32, lhs: 4u32, rhs: 5u32 } }
+            .EmitOp { op: .AddI32Wrap { dst: 4u32, lhs: 4u32, rhs: 1u32 } }
+            .EmitOp { op: .BoxInt32 { dst: 7u32, src: 4u32 } }
+            .EmitOp { op: .StoreSlot { obj_reg: 0u32, slot_offset: 2u32, src: 7u32, deopt_pc: 31u32 } }
+            // return o.a + o.c
+            .EmitOp { op: .AddI32Wrap { dst: 2u32, lhs: 2u32, rhs: 4u32 } }
+            .Return { reg: 2u32, kind: .Int32 }
+        ]
+    }
+
+    [main_chunk, step_chunk]
+}
+
+/// `prop-ic-poly` Fn 0 (driver loop) + Fn 1 (`evalShape(o)` with 4-shape `GetPropPoly` PIC).
+/// Shapes:
+/// - `SHAPE_POLY_0`: `{ x, y, w }` -> x@0, y@1, w@2
+/// - `SHAPE_POLY_1`: `{ y, x, w }` -> x@1, y@0, w@2
+/// - `SHAPE_POLY_2`: `{ z, x, y, w }` -> x@1, y@2, w@3
+/// - `SHAPE_POLY_3`: `{ a, b, x, y, w }` -> x@2, y@3, w@4
+priv fn snapshots_prop_ic_poly() -> Vec<RegChunkSnapshot> {
+    let main_chunk = RegChunkSnapshot {
+        name: "prop_ic_poly_main"
+        reg_count: 8u32
+        arg_count: 2u32
+        ic_guards: [
+            IcGuard { kind: .Int32, reg: 0u32, deopt_pc: 0u32 }
+            IcGuard { kind: .Int32, reg: 1u32, deopt_pc: 1u32 }
+        ]
+        source_hash: 0xB301_0005u64
+        ic_profile_hash: 0x1C10_0005u64
+        instrs: [
+            // i0 = rounds, i1 = count, i2 = sum, i3 = r, i4 = i, i5 = 1, i6 = cmp, r7 = obj/res
+            .EmitOp { op: .UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 0u32 } }
+            .EmitOp { op: .UnboxInt32 { dst: 1u32, src: 1u32, deopt_pc: 1u32 } }
+            .EmitOp { op: .ConstI32 { dst: 2u32, val: 0i32 } }
+            .EmitOp { op: .ConstI32 { dst: 3u32, val: 0i32 } }
+            .EmitOp { op: .ConstI32 { dst: 5u32, val: 1i32 } }
+            // pc 5..6: outer while (r < rounds)
+            .EmitOp { op: .LtI32 { dst: 6u32, lhs: 3u32, rhs: 0u32 } }
+            .JumpIfFalse { cond_reg: 6u32, cond_is_i32: true, target_pc: 18u32 }
+            // pc 7: i = 0
+            .EmitOp { op: .ConstI32 { dst: 4u32, val: 0i32 } }
+            // pc 8..9: inner while (i < count)
+            .EmitOp { op: .LtI32 { dst: 6u32, lhs: 4u32, rhs: 1u32 } }
+            .JumpIfFalse { cond_reg: 6u32, cond_is_i32: true, target_pc: 16u32 }
+            // pc 10..15: obj = items[i]; res = evalShape(obj); sum = (sum + res) | 0; i++
+            .EmitOp { op: .LoadSlotIndexed { dst: 7u32, idx_reg: 4u32, base_offset: 0u32, deopt_pc: 10u32 } }
+            .EmitOp { op: .CallFn { dst: 7u32, fn_idx: 1u32, arg_regs: [7u32], i32_fast: false, deopt_pc: 11u32 } }
+            .EmitOp { op: .UnboxInt32 { dst: 6u32, src: 7u32, deopt_pc: 12u32 } }
+            .EmitOp { op: .AddI32Wrap { dst: 2u32, lhs: 2u32, rhs: 6u32 } }
+            .EmitOp { op: .AddI32Wrap { dst: 4u32, lhs: 4u32, rhs: 5u32 } }
+            .Jump { target_pc: 8u32 }
+            // pc 16..17: r++
+            .EmitOp { op: .AddI32Wrap { dst: 3u32, lhs: 3u32, rhs: 5u32 } }
+            .Jump { target_pc: 5u32 }
+            // pc 18: return sum
+            .Return { reg: 2u32, kind: .Int32 }
+        ]
+    }
+
+    let eval_chunk = RegChunkSnapshot {
+        name: "prop_ic_poly_eval"
+        reg_count: 8u32
+        arg_count: 1u32
+        ic_guards: []
+        source_hash: 0xB301_0006u64
+        ic_profile_hash: 0x1C10_0006u64
+        instrs: [
+            // Shared 4-way polymorphic shape check: checks o's shape ONCE, loads (x, y, w)!
+            .GetPropsPoly {
+                dst_regs: [1u32, 2u32, 3u32]
+                obj_reg: 0u32
+                tmp_cmp_reg: 7u32
+                arms: [
+                    PolyShapeMultiArm { expected_shape: SHAPE_POLY_0, slot_offsets: [0u32, 1u32, 2u32] }
+                    PolyShapeMultiArm { expected_shape: SHAPE_POLY_1, slot_offsets: [1u32, 0u32, 2u32] }
+                    PolyShapeMultiArm { expected_shape: SHAPE_POLY_2, slot_offsets: [1u32, 2u32, 3u32] }
+                    PolyShapeMultiArm { expected_shape: SHAPE_POLY_3, slot_offsets: [2u32, 3u32, 4u32] }
+                ]
+                deopt_pc: 40u32
+            }
+            // return x * 3 + y * 5 + w
+            .EmitOp { op: .UnboxInt32 { dst: 1u32, src: 1u32, deopt_pc: 43u32 } }
+            .EmitOp { op: .UnboxInt32 { dst: 2u32, src: 2u32, deopt_pc: 44u32 } }
+            .EmitOp { op: .UnboxInt32 { dst: 3u32, src: 3u32, deopt_pc: 45u32 } }
+            .EmitOp { op: .ConstI32 { dst: 4u32, val: 3i32 } }
+            .EmitOp { op: .ConstI32 { dst: 5u32, val: 5i32 } }
+            .EmitOp { op: .MulI32Wrap { dst: 1u32, lhs: 1u32, rhs: 4u32 } }
+            .EmitOp { op: .MulI32Wrap { dst: 2u32, lhs: 2u32, rhs: 5u32 } }
+            .EmitOp { op: .AddI32Wrap { dst: 1u32, lhs: 1u32, rhs: 2u32 } }
+            .EmitOp { op: .AddI32Wrap { dst: 1u32, lhs: 1u32, rhs: 3u32 } }
+            .Return { reg: 1u32, kind: .Int32 }
+        ]
+    }
+
+    [main_chunk, eval_chunk]
+}
+
+/// Lower the `typedarray-math` `std.simd.f64x4` 3-function module (`dot`, `saxpy`, `dot_add`)
+/// parameterized by the second array's `base_b` offset inside `f64_buf`.
+pub fn lower_typedarray_module(base_b: u32) -> ModuleSpec fails { LowerError } {
+    let dot_chunk = RegChunkSnapshot {
+        name: "typedarray_dot"
+        reg_count: 3u32
+        arg_count: 1u32
+        ic_guards: [IcGuard { kind: .Int32, reg: 0u32, deopt_pc: 0u32 }]
+        source_hash: 0xB301_0007u64
+        ic_profile_hash: 0x1C10_0007u64
+        instrs: [
+            .EmitOp { op: .UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 0u32 } }
+            .EmitOp { op: .VecF64Dot { dst: 1u32, len_reg: 0u32, x_base: 0u32, y_base: base_b, deopt_pc: 1u32 } }
+            .Return { reg: 1u32, kind: .Float64 }
+        ]
+    }
+
+    let saxpy_chunk = RegChunkSnapshot {
+        name: "typedarray_saxpy"
+        reg_count: 4u32
+        arg_count: 2u32
+        ic_guards: [
+            IcGuard { kind: .Int32, reg: 0u32, deopt_pc: 0u32 }
+            IcGuard { kind: .Float64, reg: 1u32, deopt_pc: 1u32 }
+        ]
+        source_hash: 0xB301_0008u64
+        ic_profile_hash: 0x1C10_0008u64
+        instrs: [
+            .EmitOp { op: .UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 0u32 } }
+            .EmitOp { op: .UnboxFloat64 { dst: 1u32, src: 1u32, deopt_pc: 1u32 } }
+            .EmitOp {
+                op: .VecF64Saxpy {
+                    dst: 2u32
+                    len_reg: 0u32
+                    alpha_reg: 1u32
+                    x_base: 0u32
+                    y_base: base_b
+                    deopt_pc: 2u32
+                }
+            }
+            .Return { reg: 2u32, kind: .Int32 }
+        ]
+    }
+
+    let dot_add_chunk = RegChunkSnapshot {
+        name: "typedarray_dot_add"
+        reg_count: 4u32
+        arg_count: 2u32
+        ic_guards: [
+            IcGuard { kind: .Int32, reg: 0u32, deopt_pc: 0u32 }
+            IcGuard { kind: .Float64, reg: 1u32, deopt_pc: 1u32 }
+        ]
+        source_hash: 0xB301_0009u64
+        ic_profile_hash: 0x1C10_0009u64
+        instrs: [
+            .EmitOp { op: .UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 0u32 } }
+            .EmitOp { op: .UnboxFloat64 { dst: 1u32, src: 1u32, deopt_pc: 1u32 } }
+            .EmitOp {
+                op: .VecF64DotAdd {
+                    dst: 2u32
+                    len_reg: 0u32
+                    delta_reg: 1u32
+                    x_base: 0u32
+                    y_base: base_b
+                    deopt_pc: 2u32
+                }
+            }
+            .Return { reg: 2u32, kind: .Float64 }
+        ]
+    }
+
+    lower_reg_module("typedarray_math", 0u32, [dot_chunk, saxpy_chunk, dot_add_chunk])?
+}
+
+/// Lower one of the 5 core `tools/js-bench` kernels directly into a verified `ModuleSpec`.
+pub fn lower_js_kernel(kind: JsKernelKind) -> ModuleSpec fails { LowerError } {
+    match kind {
+        .FibRec => lower_reg_module("fib_rec", 0u32, [snapshot_fib_rec()])?
+        .LoopArith => lower_reg_module("loop_arith", 0u32, [snapshot_loop_arith()])?
+        .PropIcMono => lower_reg_module("prop_ic_mono", 0u32, snapshots_prop_ic_mono())?
+        .PropIcPoly => lower_reg_module("prop_ic_poly", 0u32, snapshots_prop_ic_poly())?
+        .TypedArrayMath => lower_typedarray_module(100_000u32)?
+    }
+}
+
+/// Lookup and lower a core `tools/js-bench` kernel by canonical name
+/// (`"fib-rec"`, `"loop-arith"`, `"prop-ic-mono"`, `"prop-ic-poly"`, `"typedarray-math"`).
+pub fn lower_js_kernel_by_name(name: str) -> ModuleSpec fails { LowerError } {
+    if name == "fib-rec" {
+        lower_js_kernel(.FibRec)?
+    } else if name == "loop-arith" {
+        lower_js_kernel(.LoopArith)?
+    } else if name == "prop-ic-mono" {
+        lower_js_kernel(.PropIcMono)?
+    } else if name == "prop-ic-poly" {
+        lower_js_kernel(.PropIcPoly)?
+    } else if name == "typedarray-math" {
+        lower_js_kernel(.TypedArrayMath)?
+    } else {
+        fail .UnknownKernel { name: name.clone() }
+    }
+}

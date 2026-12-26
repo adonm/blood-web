@@ -5,14 +5,20 @@ namespace js_blood_aot
 // ============================================================================
 
 /// Compiler ABI & codegen version salt folded into every content-addressed cache key.
-pub const TIER2_CACHE_VERSION: str = "blood-0.0.23-tier2-v1"
+pub const TIER2_CACHE_VERSION: str = "blood-0.0.23-tier2-v2"
+
+/// Fixed package name used inside the persistent pre-warmed Tier-2 workspace so
+/// `package.blood` stays immutable and the Blood daemon reuses its full std-store cache.
+pub const PERSISTENT_T2_PKG_NAME: str = "t2_jit"
 
 /// Optimization tier for Tier-2 Blood -> LLVM compilation.
 @derive(Copy, Eq, Show)
 pub enum OptTier {
-    /// Fast background tier (`--release --opt 1 --lto off`).
+    /// Ultra-fast dev tier (`--dev`, ~150 ms cold with pre-warmed persistent DB + daemon).
+    Dev
+    /// Fast background tier (`--release --opt 1 --lto off`, ~210 ms cold).
     Fast
-    /// Peak LLVM `-O3` auto-vectorization tier (`--release --opt 3`).
+    /// Peak LLVM `-O3` SIMD & cross-function inlining tier (`--release --opt 3 --lto off`, ~225 ms cold).
     Peak
 }
 
@@ -22,6 +28,10 @@ pub struct CacheConfig {
     pub cache_dir: str
     pub opt_tier: OptTier = .Peak
     pub verify_check_and_lint: bool = false
+    /// Reuse a persistent `$cache_dir/blood-db` + `$cache_dir/t2-workspace` across compiles.
+    pub use_persistent_db: bool = true
+    /// Opt into `BLOOD_DAEMON=1` resident compiler daemon for sub-250ms compiles.
+    pub use_daemon: bool = true
     pub blood_bin: str = "blood"
 }
 
@@ -59,18 +69,37 @@ priv fn bytes_to_hex_lower(bytes: [u8]) -> str {
     out.into_str_lossy()
 }
 
+priv fn opt_tier_tag(opt_tier: OptTier) -> str {
+    match opt_tier {
+        .Dev => "dev-fast"
+        .Fast => "opt1-nolto"
+        .Peak => "opt3-nolto-peak"
+    }
+}
+
 /// Compute a deterministic BLAKE3-256 hex content key over
 /// `(ir_canonical_bytes, ic_profile_hash, opt_tier, TIER2_CACHE_VERSION)`.
 pub fn content_key_hex(spec: FnSpec, opt_tier: OptTier) -> str {
     let h = std.hash.Blake3.new()
     let ver_bytes: [u8] = TIER2_CACHE_VERSION
     h.update(ver_bytes)
-    let tier_tag: [u8] = match opt_tier {
-        .Fast => "opt1-nolto"
-        .Peak => "opt3-peak"
-    }
+    let tier_tag: [u8] = opt_tier_tag(opt_tier)
     h.update(tier_tag)
     let canon = encode_fn_canonical(spec)
+    h.update(canon)
+    let digest = h.finish()
+    let d_slice: [u8] = digest
+    bytes_to_hex_lower(d_slice)
+}
+
+/// Compute a deterministic BLAKE3-256 hex content key for a batched `ModuleSpec`.
+pub fn module_content_key_hex(mspec: ModuleSpec, opt_tier: OptTier) -> str {
+    let h = std.hash.Blake3.new()
+    let ver_bytes: [u8] = TIER2_CACHE_VERSION
+    h.update(ver_bytes)
+    let tier_tag: [u8] = opt_tier_tag(opt_tier)
+    h.update(tier_tag)
+    let canon = encode_module_canonical(mspec)
     h.update(canon)
     let digest = h.finish()
     let d_slice: [u8] = digest
@@ -145,8 +174,9 @@ priv fn resolve_blood_bin(program: str, path_val: str) -> str needs { std.sys.Fs
 }
 
 /// Build an isolated child process environment for compiling generated Blood packages
-/// without interfering with any outer workspace `BLOOD_DB` or `BLOOD_DAEMON`.
-priv fn build_child_env(store_dir: str) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Fs } {
+/// using a dedicated Tier-2 `BLOOD_DB` (and optional `BLOOD_DAEMON=1`) without
+/// interfering with any outer workspace `BLOOD_DB`.
+priv fn build_child_env(store_dir: str, use_daemon: bool) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Fs } {
     let env_map: Map<str, str> = Map.new()
     for pair in std.sys.Env.vars() {
         let k = pair.0
@@ -182,6 +212,9 @@ priv fn build_child_env(store_dir: str) -> (Vec<str>, str) needs { std.sys.Env, 
     }
     env_map.insert("PATH", path_val.clone())
     env_map.insert("BLOOD_DB", store_dir.clone())
+    if use_daemon {
+        env_map.insert("BLOOD_DAEMON", "1")
+    }
 
     let out: Vec<str> = []
     for k in env_map.keys_view() {
@@ -197,8 +230,9 @@ priv fn run_blood(
     args: Vec<str>,
     cwd: str,
     store_dir: str,
+    use_daemon: bool,
 ) -> std.sys.Output needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
-    let env_res = build_child_env(store_dir)
+    let env_res = build_child_env(store_dir, use_daemon)
     let resolved = resolve_blood_bin(blood_bin, env_res.1)
     let cmd = std.sys.Command {
         program: resolved
@@ -250,45 +284,174 @@ priv fn cleanup_file(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Compile a `FnSpec` into a content-addressed disk-cached `.so`/`.dylib` artifact,
-/// or return the existing cached `.so` path immediately on a cache hit.
-pub fn compile_or_load_cached(
-    spec: FnSpec,
-    config: CacheConfig,
-) -> CompileArtifact needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
-    let t0 = std.perf.now_ns()
-    verify_fn(spec) catch { e => fail .VerifyFailed { err: e } }
-
-    let key = content_key_hex(spec, config.opt_tier)
-    let short_key = slice_prefix(key, 24u64)
-    let ext = shared_lib_ext()
-    let so_name = "${spec.name}-$short_key.$ext"
-    let target_so = std.path.join(config.cache_dir, so_name)
-
-    // Fast path: disk cache hit (< 1 ms).
-    let hit = (try std.sys.Fs.exists(target_so)).ok() ?? false
-    if hit {
-        let st = (try std.sys.Fs.stat(target_so)).ok()
-        if st is .Some(info) {
-            if info.kind == .File && info.len > 0u64 {
-                let t1 = std.perf.now_ns()
-                let opt_res = optimize_fn(spec)
-                return CompileArtifact {
-                    key
-                    so_path: target_so
-                    cache_hit: true
-                    compile_ns: if t1 >= t0 { t1 - t0 } else { 0u64 }
-                    check_passed: true
-                    lint_passed: true
-                    emitted_manifest: ""
-                    emitted_source: ""
-                    opt_stats: opt_res.stats
-                }
+priv fn write_text_if_changed(path: str, text: str) needs { std.sys.Fs } fails { CompileError } {
+    if is_file_safe(path) {
+        if (try std.sys.Fs.read_text(path)).ok() is .Some(existing) {
+            if existing == text {
+                return
             }
         }
     }
+    write_text_file(path, text)?
+}
 
-    // Cache miss: emit pure safe Blood package (`caps: []`, zero `unsafe`) and compile via LLVM.
+priv fn persistent_ws_dir(cache_dir: str) -> str {
+    std.path.join(cache_dir, "t2-workspace")
+}
+
+priv fn persistent_db_dir(cache_dir: str) -> str {
+    std.path.join(cache_dir, "blood-db")
+}
+
+/// Pre-warm the persistent Tier-2 compiler cache DB (`$cache_dir/blood-db`) and resident
+/// Blood daemon (`BLOOD_DAEMON=1`) once at startup so subsequent cold JS compiles drop
+/// from ~754 ms down to ~150-230 ms. Returns warm-up duration in nanoseconds.
+pub fn prewarm_tier2_cache(
+    config: CacheConfig,
+) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
+    let t0 = std.perf.now_ns()
+    let ws_dir = persistent_ws_dir(config.cache_dir)
+    let db_dir = persistent_db_dir(config.cache_dir)
+    std.sys.Fs.make_dir_all(ws_dir) catch {
+        std.sys.IoError { kind, .. } => {
+            fail .IoFailed { op: "make_dir_all $ws_dir", detail: kind.message() }
+        }
+    }
+    std.sys.Fs.make_dir_all(db_dir) catch {
+        std.sys.IoError { kind, .. } => {
+            fail .IoFailed { op: "make_dir_all $db_dir", detail: kind.message() }
+        }
+    }
+
+    let manifest = """
+Package {
+    name: "$PERSISTENT_T2_PKG_NAME"
+    caps: []
+    ffi: Ffi {
+        symbols: ["js_entry", "js_mod_call"]
+    }
+}
+"""
+    let stub = """
+namespace $PERSISTENT_T2_PKG_NAME
+
+priv fn box_i32(v: i32) -> u64 {
+    0xFFF9_0000_0000_0000u64 | v.cast_unsigned().to_u64()
+}
+
+priv fn unbox_i32(bits: u64) -> i32 {
+    (bits & 0x0000_0000_FFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn is_i32(bits: u64) -> bool {
+    (bits & 0xFFFF_0000_0000_0000u64) == 0xFFF9_0000_0000_0000u64
+}
+
+@export("js_entry")
+pub fn js_entry(
+    regs: [u64],
+    _slots: [u64],
+    _f64_buf: [f64],
+    mut out_val: [u64],
+) -> i64 {
+    if regs.len == 0u64 || out_val.len == 0u64 { return -1i64 }
+    if !is_i32(regs[0]) { return -1i64 }
+    out_val[0] = box_i32(unbox_i32(regs[0]))
+    0i64
+}
+
+@export("js_mod_call")
+pub fn js_mod_call(
+    fn_idx: u32,
+    regs: [u64],
+    _slots: [u64],
+    _f64_buf: [f64],
+    mut out_val: [u64],
+) -> i64 {
+    if fn_idx != 0u32 { return -1i64 }
+    js_entry(regs, _slots, _f64_buf, mut out_val)
+}
+"""
+    write_text_if_changed(std.path.join(ws_dir, "package.blood"), manifest)?
+    write_text_file(std.path.join(ws_dir, "mod.blood"), stub)?
+
+    let pid = std.sys.Process.pid()
+    let stamp = std.perf.now_ns()
+    let tmp_so = std.path.join(config.cache_dir, ".prewarm-$pid-$stamp.${shared_lib_ext()}")
+    defer {
+        let _ = cleanup_file(tmp_so)
+    }
+
+    let args: Vec<str> = [
+        "build",
+        PERSISTENT_T2_PKG_NAME,
+    ]
+    match config.opt_tier {
+        .Dev => {
+            args.push("--dev")
+        }
+        .Fast => {
+            args.push("--release")
+            args.push("--opt")
+            args.push("1")
+            args.push("--lto")
+            args.push("off")
+        }
+        .Peak => {
+            args.push("--release")
+            args.push("--opt")
+            args.push("3")
+            args.push("--lto")
+            args.push("off")
+        }
+    }
+    args.push("--emit")
+    args.push("cdylib")
+    args.push("-o")
+    args.push(tmp_so.clone())
+    let bld = run_blood(config.blood_bin, args, ws_dir, db_dir, config.use_daemon)?
+    if exit_code_of(bld.status) != 0u8 {
+        fail .BuildFailed { stdout: bld.stdout, stderr: bld.stderr }
+    }
+    let t1 = std.perf.now_ns()
+    if t1 >= t0 { t1 - t0 } else { 0u64 }
+}
+
+/// Best-effort shutdown of the resident Blood daemon bound to `$cache_dir/blood-db`.
+/// Returns `true` if `blood daemon stop` exited with status 0.
+pub fn stop_tier2_daemon(config: CacheConfig) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let ws_dir = persistent_ws_dir(config.cache_dir)
+    let db_dir = persistent_db_dir(config.cache_dir)
+    if !is_dir_safe(ws_dir) || !is_dir_safe(db_dir) {
+        return false
+    }
+    try {
+        let out = run_blood(config.blood_bin, ["daemon", "stop"], ws_dir, db_dir, false)?
+        exit_code_of(out.status) == 0u8
+    } catch {
+        CompileError.IoFailed { .. }
+        | CompileError.VerifyFailed { .. }
+        | CompileError.CheckFailed { .. }
+        | CompileError.LintFailed { .. }
+        | CompileError.BuildFailed { .. } => false
+    }
+}
+
+priv fn check_disk_cache_hit(target_so: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(target_so)).ok() is .Some(info) {
+        return info.kind == .File && info.len > 0u64
+    }
+    false
+}
+
+priv fn compile_emitted_cdylib(
+    move emitted: EmittedCdylib,
+    key: str,
+    so_name: str,
+    target_so: str,
+    t0: u64,
+    config: CacheConfig,
+) -> CompileArtifact needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
     std.sys.Fs.make_dir_all(config.cache_dir) catch {
         std.sys.IoError { kind, .. } => {
             fail .IoFailed { op: "make_dir_all ${config.cache_dir}", detail: kind.message() }
@@ -297,36 +460,49 @@ pub fn compile_or_load_cached(
 
     let pid = std.sys.Process.pid()
     let stamp = std.perf.now_ns()
-    let build_dir = std.path.join(config.cache_dir, ".build-${slice_prefix(key, 12u64)}-$pid-$stamp")
+    let build_dir = if config.use_persistent_db {
+        persistent_ws_dir(config.cache_dir)
+    } else {
+        std.path.join(config.cache_dir, ".build-${slice_prefix(key, 12u64)}-$pid-$stamp")
+    }
+    let store_dir = if config.use_persistent_db {
+        persistent_db_dir(config.cache_dir)
+    } else {
+        std.path.join(config.cache_dir, ".store-${slice_prefix(key, 12u64)}-$pid-$stamp")
+    }
+
     std.sys.Fs.make_dir_all(build_dir) catch {
         std.sys.IoError { kind, .. } => {
             fail .IoFailed { op: "make_dir_all $build_dir", detail: kind.message() }
         }
     }
+    std.sys.Fs.make_dir_all(store_dir) catch {
+        std.sys.IoError { kind, .. } => {
+            fail .IoFailed { op: "make_dir_all $store_dir", detail: kind.message() }
+        }
+    }
     defer {
-        let _ = cleanup_tree(build_dir)
+        if !config.use_persistent_db {
+            let _ = cleanup_tree(build_dir)
+            let _ = cleanup_tree(store_dir)
+        }
     }
 
-    let pkg_name = "t2_${spec.name}"
-    let emitted = emit_cdylib_package(spec, pkg_name) catch {
-        e => fail .VerifyFailed { err: e }
-    }
-
-    write_text_file(std.path.join(build_dir, "package.blood"), emitted.package_manifest)?
+    write_text_if_changed(std.path.join(build_dir, "package.blood"), emitted.package_manifest)?
     write_text_file(std.path.join(build_dir, "mod.blood"), emitted.mod_source)?
 
-    let store_dir = std.path.join(build_dir, ".blood-store")
     let check_passed = false
     let lint_passed = false
+    let use_daemon = config.use_daemon && config.use_persistent_db
 
     if config.verify_check_and_lint {
-        let chk = run_blood(config.blood_bin, ["check", "--all-errors"], build_dir, store_dir)?
+        let chk = run_blood(config.blood_bin, ["check", "--all-errors"], build_dir, store_dir, use_daemon)?
         if exit_code_of(chk.status) != 0u8 {
             fail .CheckFailed { stdout: chk.stdout, stderr: chk.stderr }
         }
         check_passed = true
 
-        let lnt = run_blood(config.blood_bin, ["lint"], build_dir, store_dir)?
+        let lnt = run_blood(config.blood_bin, ["lint"], build_dir, store_dir, use_daemon)?
         if exit_code_of(lnt.status) != 0u8 {
             fail .LintFailed { stdout: lnt.stdout, stderr: lnt.stderr }
         }
@@ -336,19 +512,25 @@ pub fn compile_or_load_cached(
     let tmp_so = std.path.join(config.cache_dir, ".tmp-$so_name.$pid.$stamp")
     let build_args: Vec<str> = [
         "build",
-        pkg_name,
-        "--release",
+        emitted.pkg_name.clone(),
     ]
     match config.opt_tier {
+        .Dev => {
+            build_args.push("--dev")
+        }
         .Fast => {
+            build_args.push("--release")
             build_args.push("--opt")
             build_args.push("1")
             build_args.push("--lto")
             build_args.push("off")
         }
         .Peak => {
+            build_args.push("--release")
             build_args.push("--opt")
             build_args.push("3")
+            build_args.push("--lto")
+            build_args.push("off")
         }
     }
     build_args.push("--emit")
@@ -356,7 +538,7 @@ pub fn compile_or_load_cached(
     build_args.push("-o")
     build_args.push(tmp_so.clone())
 
-    let bld = run_blood(config.blood_bin, build_args, build_dir, store_dir)?
+    let bld = run_blood(config.blood_bin, build_args, build_dir, store_dir, use_daemon)?
     if exit_code_of(bld.status) != 0u8 {
         let _ = cleanup_file(tmp_so)
         fail .BuildFailed { stdout: bld.stdout, stderr: bld.stderr }
@@ -371,8 +553,8 @@ pub fn compile_or_load_cached(
 
     let t1 = std.perf.now_ns()
     CompileArtifact {
-        key
-        so_path: target_so
+        key: key.clone()
+        so_path: target_so.clone()
         cache_hit: false
         compile_ns: if t1 >= t0 { t1 - t0 } else { 0u64 }
         check_passed
@@ -381,6 +563,102 @@ pub fn compile_or_load_cached(
         emitted_source: emitted.mod_source
         opt_stats: emitted.opt_stats
     }
+}
+
+/// Compile a `FnSpec` into a content-addressed disk-cached `.so`/`.dylib` artifact,
+/// or return the existing cached `.so` path immediately on a cache hit (< 0.1 ms).
+pub fn compile_or_load_cached(
+    spec: FnSpec,
+    config: CacheConfig,
+) -> CompileArtifact needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
+    let t0 = std.perf.now_ns()
+    verify_fn(spec) catch { e => fail .VerifyFailed { err: e } }
+
+    let key = content_key_hex(spec, config.opt_tier)
+    let short_key = slice_prefix(key, 24u64)
+    let ext = shared_lib_ext()
+    let so_name = "${spec.name}-$short_key.$ext"
+    let target_so = std.path.join(config.cache_dir, so_name)
+
+    // Fast path: single-stat disk cache hit (< 0.1 ms).
+    if check_disk_cache_hit(target_so) {
+        let t1 = std.perf.now_ns()
+        return CompileArtifact {
+            key
+            so_path: target_so
+            cache_hit: true
+            compile_ns: if t1 >= t0 { t1 - t0 } else { 0u64 }
+            check_passed: true
+            lint_passed: true
+            emitted_manifest: ""
+            emitted_source: ""
+            opt_stats: OptStats {
+                eliminated_guards: 0u32
+                eliminated_unboxes: 0u32
+                structured_loops: 0u32
+                vectorized_loops: 0u32
+                used_structured_cfg: true
+            }
+        }
+    }
+
+    let pkg_name = if config.use_persistent_db {
+        PERSISTENT_T2_PKG_NAME
+    } else {
+        "t2_${spec.name}"
+    }
+    let emitted = emit_cdylib_package(spec, pkg_name) catch {
+        e => fail .VerifyFailed { err: e }
+    }
+    compile_emitted_cdylib(move emitted, key, so_name, target_so, t0, config)?
+}
+
+/// Compile an entire batched multi-function `ModuleSpec` into a single content-addressed
+/// disk-cached `.so`/`.dylib` (one `blood build`, one `dlopen`, cross-function LLVM `-O3`
+/// inlining via `Op.CallFn`), or return the cached `.so` immediately on a hit.
+pub fn compile_or_load_module_cached(
+    mspec: ModuleSpec,
+    config: CacheConfig,
+) -> CompileArtifact needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
+    let t0 = std.perf.now_ns()
+    verify_module(mspec) catch { e => fail .VerifyFailed { err: e } }
+
+    let key = module_content_key_hex(mspec, config.opt_tier)
+    let short_key = slice_prefix(key, 24u64)
+    let ext = shared_lib_ext()
+    let so_name = "mod_${mspec.name}-$short_key.$ext"
+    let target_so = std.path.join(config.cache_dir, so_name)
+
+    if check_disk_cache_hit(target_so) {
+        let t1 = std.perf.now_ns()
+        return CompileArtifact {
+            key
+            so_path: target_so
+            cache_hit: true
+            compile_ns: if t1 >= t0 { t1 - t0 } else { 0u64 }
+            check_passed: true
+            lint_passed: true
+            emitted_manifest: ""
+            emitted_source: ""
+            opt_stats: OptStats {
+                eliminated_guards: 0u32
+                eliminated_unboxes: 0u32
+                structured_loops: 0u32
+                vectorized_loops: 0u32
+                used_structured_cfg: true
+            }
+        }
+    }
+
+    let pkg_name = if config.use_persistent_db {
+        PERSISTENT_T2_PKG_NAME
+    } else {
+        "t2m_${mspec.name}"
+    }
+    let emitted = emit_module_cdylib_package(mspec, pkg_name) catch {
+        e => fail .VerifyFailed { err: e }
+    }
+    compile_emitted_cdylib(move emitted, key, so_name, target_so, t0, config)?
 }
 
 /// Verify that a pure-Blood static AOT module (`caps: []`, zero `unsafe`, zero FFI)
@@ -393,13 +671,20 @@ pub fn verify_aot_module(
     let pid = std.sys.Process.pid()
     let stamp = std.perf.now_ns()
     let dir = std.path.join(scratch_root, ".aot-check-${aot.module_ns}-$pid-$stamp")
+    let store_dir = std.path.join(scratch_root, ".aot-store-${aot.module_ns}-$pid-$stamp")
     std.sys.Fs.make_dir_all(dir) catch {
         std.sys.IoError { kind, .. } => {
             fail .IoFailed { op: "make_dir_all $dir", detail: kind.message() }
         }
     }
+    std.sys.Fs.make_dir_all(store_dir) catch {
+        std.sys.IoError { kind, .. } => {
+            fail .IoFailed { op: "make_dir_all $store_dir", detail: kind.message() }
+        }
+    }
     defer {
         let _ = cleanup_tree(dir)
+        let _ = cleanup_tree(store_dir)
     }
 
     let manifest = """
@@ -411,12 +696,11 @@ Package {
     write_text_file(std.path.join(dir, "package.blood"), manifest)?
     write_text_file(std.path.join(dir, "mod.blood"), aot.blood_source)?
 
-    let store_dir = std.path.join(dir, ".blood-store")
-    let chk = run_blood(blood_bin, ["check", "--all-errors"], dir, store_dir)?
+    let chk = run_blood(blood_bin, ["check", "--all-errors"], dir, store_dir, false)?
     if exit_code_of(chk.status) != 0u8 {
         fail .CheckFailed { stdout: chk.stdout, stderr: chk.stderr }
     }
-    let lnt = run_blood(blood_bin, ["lint"], dir, store_dir)?
+    let lnt = run_blood(blood_bin, ["lint"], dir, store_dir, false)?
     if exit_code_of(lnt.status) != 0u8 {
         fail .LintFailed { stdout: lnt.stdout, stderr: lnt.stderr }
     }

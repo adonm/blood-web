@@ -14,11 +14,18 @@ typedef int64_t (*js_entry_fn)(
     uint64_t *slots_ptr, size_t slots_len,
     double *f64_buf_ptr, size_t f64_buf_len,
     uint64_t *out_val_ptr, size_t out_val_len);
+typedef int64_t (*js_mod_call_fn)(
+    uint32_t fn_idx,
+    uint64_t *regs_ptr, size_t regs_len,
+    uint64_t *slots_ptr, size_t slots_len,
+    double *f64_buf_ptr, size_t f64_buf_len,
+    uint64_t *out_val_ptr, size_t out_val_len);
 typedef int32_t (*blood_trap_fn)(void);
 
 typedef struct {
     void *handle;
     js_entry_fn entry;
+    js_mod_call_fn mod_call;
     blood_trap_fn last_trap;
 } js_t2_module_t;
 
@@ -39,6 +46,7 @@ uint64_t js_t2_dl_open(const char *so_path, const char *symbol) {
     if (!m) { set_err("out of memory allocating loader handle"); dlclose(h); return 0; }
     m->handle = h;
     m->entry = (js_entry_fn)(uintptr_t)sym;
+    m->mod_call = (js_mod_call_fn)(uintptr_t)dlsym(h, "js_mod_call");
     m->last_trap = (blood_trap_fn)(uintptr_t)dlsym(h, "blood_last_trap_code");
     g_last_err[0] = '\0';
     return (uint64_t)(uintptr_t)m;
@@ -68,6 +76,39 @@ int64_t js_t2_dl_call(
     uint64_t *sp = slots_len > 0 ? slots_ptr : NULL;
     double *fp = f64_buf_len > 0 ? f64_buf_ptr : NULL;
     int64_t rc = m->entry(rp, regs_len, sp, slots_len, fp, f64_buf_len, out_val_ptr, 1);
+    if (m->last_trap) {
+        int32_t trap = m->last_trap();
+        if (trap != 0) out_val_ptr[1] = (uint64_t)(uint32_t)trap;
+    }
+    return rc;
+}
+
+int64_t js_t2_dl_call_fn(
+    uint64_t mod_handle,
+    uint32_t fn_idx,
+    uint64_t *regs_ptr, size_t regs_len,
+    uint64_t *slots_ptr, size_t slots_len,
+    double *f64_buf_ptr, size_t f64_buf_len,
+    uint64_t *out_val_ptr, size_t out_val_len) {
+    if (mod_handle == 0 || !out_val_ptr || out_val_len < 2) {
+        set_err("invalid handle or out_val buffer");
+        return -1;
+    }
+    js_t2_module_t *m = (js_t2_module_t *)(uintptr_t)mod_handle;
+    out_val_ptr[0] = 0;
+    out_val_ptr[1] = 0;
+    uint64_t *rp = regs_len > 0 ? regs_ptr : NULL;
+    uint64_t *sp = slots_len > 0 ? slots_ptr : NULL;
+    double *fp = f64_buf_len > 0 ? f64_buf_ptr : NULL;
+    int64_t rc;
+    if (m->mod_call) {
+        rc = m->mod_call(fn_idx, rp, regs_len, sp, slots_len, fp, f64_buf_len, out_val_ptr, 1);
+    } else if (fn_idx == 0) {
+        rc = m->entry(rp, regs_len, sp, slots_len, fp, f64_buf_len, out_val_ptr, 1);
+    } else {
+        set_err("module does not export js_mod_call");
+        return -1;
+    }
     if (m->last_trap) {
         int32_t trap = m->last_trap();
         if (trap != 0) out_val_ptr[1] = (uint64_t)(uint32_t)trap;

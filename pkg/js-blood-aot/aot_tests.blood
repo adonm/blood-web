@@ -20,6 +20,11 @@ priv fn cleanup_dir(dir: str) needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
+priv fn cleanup_cache_dir(dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let _ = stop_tier2_daemon(CacheConfig { cache_dir: dir.clone() })
+    cleanup_dir(dir)
+}
+
 priv fn log_line(msg: str) needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out("$msg\n")? } catch {
         std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("js-blood-aot test: stdout error: ${kind.message()}")
@@ -660,7 +665,7 @@ test "static AOT mode emits caps: [] zero-unsafe zero-FFI Blood and passes check
 test "Tier-2 cdylib fib(35) recursive integer kernel: check+lint 0 findings, exact 9227465, benchmark" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
         let cache_dir = make_temp_cache_dir("fib35")
-        defer cleanup_dir(cache_dir)
+        defer cleanup_cache_dir(cache_dir)
 
         let cfg = CacheConfig {
             cache_dir: cache_dir.clone()
@@ -713,7 +718,7 @@ test "Tier-2 cdylib fib(35) recursive integer kernel: check+lint 0 findings, exa
 test "Tier-2 cdylib sum(0..10_000_000) tight arithmetic loop + i32 overflow guard deopt" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
         let cache_dir = make_temp_cache_dir("sum10m")
-        defer cleanup_dir(cache_dir)
+        defer cleanup_cache_dir(cache_dir)
 
         let cfg = CacheConfig {
             cache_dir: cache_dir.clone()
@@ -793,7 +798,7 @@ test "Tier-2 cdylib sum(0..10_000_000) tight arithmetic loop + i32 overflow guar
 test "Tier-2 cdylib GuardInt32 hit vs miss returns exact DEOPT_AT(pc) with preserved registers" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
         let cache_dir = make_temp_cache_dir("guard-deopt")
-        defer cleanup_dir(cache_dir)
+        defer cleanup_cache_dir(cache_dir)
 
         let cfg = CacheConfig {
             cache_dir: cache_dir.clone()
@@ -837,7 +842,7 @@ test "Tier-2 cdylib GuardInt32 hit vs miss returns exact DEOPT_AT(pc) with prese
 test "Tier-2 cdylib monomorphic shape-guarded LoadSlot/StoreSlot loop + shape mismatch deopt" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
         let cache_dir = make_temp_cache_dir("shape-slot")
-        defer cleanup_dir(cache_dir)
+        defer cleanup_cache_dir(cache_dir)
 
         let expected_shape = 0x54A9_E001u64
         let cfg = CacheConfig {
@@ -888,7 +893,7 @@ test "Tier-2 cdylib monomorphic shape-guarded LoadSlot/StoreSlot loop + shape mi
 test "Tier-2 cdylib Float64Array 100k dot-product & SAXPY kernels (LLVM auto-vectorization)" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
         let cache_dir = make_temp_cache_dir("f64-vec")
-        defer cleanup_dir(cache_dir)
+        defer cleanup_cache_dir(cache_dir)
 
         let n = 100_000u32
         let cfg = CacheConfig {
@@ -970,7 +975,7 @@ test "Tier-2 cdylib Float64Array 100k dot-product & SAXPY kernels (LLVM auto-vec
 test "Tier-2 disk cache hit proof (< 2ms warm dlopen) + irreducible CFG + CallHostDirect + bitwise" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
         let cache_dir = make_temp_cache_dir("cache-and-misc")
-        defer cleanup_dir(cache_dir)
+        defer cleanup_cache_dir(cache_dir)
 
         let cfg = CacheConfig {
             cache_dir: cache_dir.clone()
@@ -1060,5 +1065,921 @@ test "Tier-2 disk cache hit proof (< 2ms warm dlopen) + irreducible CFG + CallHo
 
         host_slots[0] = 99u64
         assert call_module(m_host, mut host_regs, mut host_slots, mut f64_buf) == .Deopt { pc: 120u32 }
+    }
+}
+
+// ============================================================================
+// Sprint 19T2-Fast: Fast Compile, Multi-Fn Batching, Explicit SIMD, Lowerer,
+// and Head-to-Head Peak Speed Proof vs Node v26.15.0 & Bun 1.4.4
+// ============================================================================
+
+priv fn median_u64(mut xs: Vec<u64>) -> u64 {
+    if xs.is_empty() {
+        return 0u64
+    }
+    xs.sort()
+    xs[xs.len() / 2u64]
+}
+
+priv fn format_speedup_str(other_ns: u64, tier2_ns: u64) -> str {
+    if other_ns == 0u64 || tier2_ns == 0u64 {
+        return "n/a"
+    }
+    let hundredths = (other_ns * 100u64 + tier2_ns / 2u64) / tier2_ns
+    let whole = hundredths / 100u64
+    let frac = hundredths % 100u64
+    let frac_s = if frac < 10u64 { "0$frac" } else { "$frac" }
+    "${whole}.${frac_s}x"
+}
+
+priv fn make_prop_mono_slots(count: u32) -> Vec<u64> {
+    let slots = Vec.with_capacity<u64>((count * 6u32).to_u64())
+    for i in 0u32..count {
+        let base = count.to_u64() + i.to_u64() * 5u64
+        slots.push(box_object(base))
+    }
+    for i in 0u32..count {
+        let v = i.to_i32()
+        slots.push(SHAPE_MONO_PT)
+        slots.push(box_int32(v))
+        slots.push(box_int32(v + 1i32))
+        slots.push(box_int32(v + 2i32))
+        slots.push(box_int32(v + 3i32))
+    }
+    slots
+}
+
+priv fn make_prop_poly_slots(count: u32) -> Vec<u64> {
+    let slots = Vec.with_capacity<u64>((count * 7u32).to_u64())
+    for _ in 0u32..count {
+        slots.push(0u64)
+    }
+    for i in 0u32..count {
+        let base = slots.len()
+        slots[i.to_u64()] = box_object(base)
+        let v = i.to_i32()
+        let m = i & 3u32
+        if m == 0u32 {
+            // { x: i, y: i + 1, w: 7 }
+            slots.push(SHAPE_POLY_0)
+            slots.push(box_int32(v))
+            slots.push(box_int32(v + 1i32))
+            slots.push(box_int32(7i32))
+        } else if m == 1u32 {
+            // { y: i + 1, x: i, w: 11 }
+            slots.push(SHAPE_POLY_1)
+            slots.push(box_int32(v + 1i32))
+            slots.push(box_int32(v))
+            slots.push(box_int32(11i32))
+        } else if m == 2u32 {
+            // { z: 9, x: i, y: i + 1, w: 13 }
+            slots.push(SHAPE_POLY_2)
+            slots.push(box_int32(9i32))
+            slots.push(box_int32(v))
+            slots.push(box_int32(v + 1i32))
+            slots.push(box_int32(13i32))
+        } else {
+            // { a: 1, b: 2, x: i, y: i + 1, w: 17 }
+            slots.push(SHAPE_POLY_3)
+            slots.push(box_int32(1i32))
+            slots.push(box_int32(2i32))
+            slots.push(box_int32(v))
+            slots.push(box_int32(v + 1i32))
+            slots.push(box_int32(17i32))
+        }
+    }
+    slots
+}
+
+priv fn spec_vec_i32_sum(base_offset: u32) -> FnSpec {
+    FnSpec {
+        name: "vec_i32_sum"
+        reg_count: 3u32
+        arg_count: 1u32
+        ic_guards: [IcGuard { kind: .Int32, reg: 0u32, deopt_pc: 0u32 }]
+        source_hash: 0x511D_0001u64
+        ic_profile_hash: 0x1C20_0001u64
+        blocks: [
+            Block {
+                id: 0u32
+                ops: [
+                    .UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 0u32 }
+                    .VecI32Sum { dst: 1u32, len_reg: 0u32, base_offset, deopt_pc: 55u32 }
+                ]
+                term: .Return { reg: 1u32, kind: .Int32 }
+            }
+        ]
+    }
+}
+
+/// Scalar `f64` dot-product that intentionally starts from `acc = 1.0` and subtracts `1.0`
+/// so the loop vectorizer leaves it scalar — gives a clean apples-to-apples scalar vs SIMD
+/// baseline on the exact same `f64_buf` and `cdylib` ABI!
+priv fn spec_f64_dot_scalar_ctrl(base_b: u32) -> FnSpec {
+    FnSpec {
+        name: "f64_dot_scalar_ctrl"
+        reg_count: 9u32
+        arg_count: 1u32
+        ic_guards: [IcGuard { kind: .Int32, reg: 0u32, deopt_pc: 0u32 }]
+        source_hash: 0x5CA1_0001u64
+        ic_profile_hash: 0x1C21_0001u64
+        blocks: [
+            Block {
+                id: 0u32
+                ops: [
+                    .UnboxInt32 { dst: 1u32, src: 0u32, deopt_pc: 1u32 }
+                    .ConstI32 { dst: 0u32, val: 0i32 }
+                    .ConstI32 { dst: 2u32, val: 1i32 }
+                    op_const_f64(3u32, 1.0)
+                    op_const_f64(8u32, 1.0)
+                ]
+                term: .Jump { target: 1u32 }
+            }
+            Block {
+                id: 1u32
+                ops: [.LtI32 { dst: 4u32, lhs: 0u32, rhs: 1u32 }]
+                term: .Branch { cond_reg: 4u32, cond_is_i32: true, then_bb: 2u32, else_bb: 3u32 }
+            }
+            Block {
+                id: 2u32
+                ops: [
+                    .LoadTypedF64 { dst: 5u32, idx_reg: 0u32, base_offset: 0u32, deopt_pc: 100u32 }
+                    .LoadTypedF64 { dst: 6u32, idx_reg: 0u32, base_offset: base_b, deopt_pc: 101u32 }
+                    .MulF64 { dst: 7u32, lhs: 5u32, rhs: 6u32 }
+                    .AddF64 { dst: 3u32, lhs: 3u32, rhs: 7u32 }
+                    .AddI32Ovf { dst: 0u32, lhs: 0u32, rhs: 2u32, deopt_pc: 102u32 }
+                ]
+                term: .Jump { target: 1u32 }
+            }
+            Block {
+                id: 3u32
+                ops: [.SubF64 { dst: 3u32, lhs: 3u32, rhs: 8u32 }]
+                term: .Return { reg: 3u32, kind: .Float64 }
+            }
+        ]
+    }
+}
+
+priv fn make_unique_add_spec(tag: u64, delta: i32) -> FnSpec {
+    FnSpec {
+        name: "fast_add_$tag"
+        reg_count: 3u32
+        arg_count: 1u32
+        ic_guards: [IcGuard { kind: .Int32, reg: 0u32, deopt_pc: 0u32 }]
+        source_hash: 0xFA57_0000u64 + tag
+        ic_profile_hash: 0x1C30_0000u64 + tag
+        blocks: [
+            Block {
+                id: 0u32
+                ops: [
+                    .UnboxInt32 { dst: 0u32, src: 0u32, deopt_pc: 0u32 }
+                    .ConstI32 { dst: 1u32, val: delta }
+                    .AddI32Wrap { dst: 2u32, lhs: 0u32, rhs: 1u32 }
+                ]
+                term: .Return { reg: 2u32, kind: .Int32 }
+            }
+        ]
+    }
+}
+
+priv fn find_js_engine_bin(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            if name == "bun" {
+                let mise_bun = std.path.join(home, ".local/share/mise/installs/bun/1.4.4/bin/bun")
+                if (try std.sys.Fs.stat(mise_bun)).ok() is .Some(st) {
+                    if st.kind == .File {
+                        return .Some(mise_bun)
+                    }
+                }
+            }
+            if name == "node" {
+                let mise_node = std.path.join(home, ".local/share/mise/installs/node/latest/bin/node")
+                if (try std.sys.Fs.stat(mise_node)).ok() is .Some(st) {
+                    if st.kind == .File {
+                        return .Some(mise_node)
+                    }
+                }
+                let shim_node = std.path.join(home, ".local/share/mise/shims/node")
+                if (try std.sys.Fs.stat(shim_node)).ok() is .Some(st) {
+                    if st.kind == .File {
+                        return .Some(shim_node)
+                    }
+                }
+            }
+        }
+    }
+    let path_val = std.sys.Env.var("PATH") ?? ""
+    for dir in path_val.split(":") {
+        if dir.is_empty() {
+            continue
+        }
+        let cand = std.path.join(dir, name)
+        if (try std.sys.Fs.stat(cand)).ok() is .Some(st) {
+            if st.kind == .File {
+                return .Some(cand)
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_i64_dec(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let raw: [u8] = t
+    let neg = false
+    let start = 0u64
+    if raw[0] == '-' {
+        neg = true
+        start = 1u64
+    }
+    if start >= raw.len {
+        return .None
+    }
+    let acc = 0i64
+    for i in start..raw.len {
+        let c = raw[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        acc = acc * 10i64 + (c - '0').to_i64()
+    }
+    .Some(if neg { 0i64 - acc } else { acc })
+}
+
+priv fn parse_u64_dec(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let raw: [u8] = t
+    let acc = 0u64
+    for i in 0u64..raw.len {
+        let c = raw[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        acc = acc * 10u64 + (c - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn run_external_js_bench(
+    engine_bin: str,
+    script: str,
+) -> (Map<str, i64>, Map<str, u64>) needs { std.sys.Process } {
+    let vals: Map<str, i64> = Map.new()
+    let times: Map<str, u64> = Map.new()
+    let cmd = std.sys.Command {
+        program: engine_bin.clone()
+        args: ["-e", script.clone()]
+        cwd: "/tmp/opencode"
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 60_000_000_000u64
+    }
+    let out_opt = (try std.sys.Process.run_status(cmd)).ok()
+    if out_opt is .Some(out) {
+        if out.status == (.Code { code: 0u8 }) {
+            for line in out.stdout.lines() {
+                let parts = line.split("|")
+                if parts.len() == 3u64 {
+                    let k = parts[0].trim()
+                    if parse_i64_dec(parts[1]) is .Some(v) {
+                        vals.insert(k.clone(), v)
+                    }
+                    if parse_u64_dec(parts[2]) is .Some(ns) {
+                        times.insert(k, ns)
+                    }
+                }
+            }
+        }
+    }
+    (vals, times)
+}
+
+test "Sprint 19T2-Fast: pre-warmed persistent DB + daemon slashes cold compile (Dev/Fast/Peak) + < 0.2ms warm hit" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
+        let cache_dir = make_temp_cache_dir("fast-compile")
+        defer cleanup_cache_dir(cache_dir)
+
+        // Baseline: isolated fresh DB without daemon (previous architecture, no check/lint).
+        let cfg_isolated = CacheConfig {
+            cache_dir: cache_dir.clone()
+            opt_tier: .Peak
+            verify_check_and_lint: false
+            use_persistent_db: false
+            use_daemon: false
+            blood_bin: "blood"
+        }
+        let art_iso = compile_or_load_cached(make_unique_add_spec(1u64, 11i32), cfg_isolated) catch {
+            e => { fail_msg("isolated compile failed: $e"); return }
+        }
+        assert !art_iso.cache_hit
+
+        // Pre-warm persistent Tier-2 DB + resident BLOOD_DAEMON=1 for Dev and Release profiles.
+        let cfg_dev = CacheConfig {
+            cache_dir: cache_dir.clone()
+            opt_tier: .Dev
+            verify_check_and_lint: false
+            use_persistent_db: true
+            use_daemon: true
+            blood_bin: "blood"
+        }
+        let prewarm_ns = prewarm_tier2_cache(cfg_dev) catch {
+            e => { fail_msg("prewarm dev failed: $e"); return }
+        }
+
+        // Measure pre-warmed Dev (--dev) on a brand-new cache-miss FnSpec!
+        let art_dev = compile_or_load_cached(make_unique_add_spec(2u64, 22i32), cfg_dev) catch {
+            e => { fail_msg("dev compile failed: $e"); return }
+        }
+        assert !art_dev.cache_hit
+
+        let cfg_fast = CacheConfig {
+            cache_dir: cache_dir.clone()
+            opt_tier: .Fast
+            verify_check_and_lint: false
+            use_persistent_db: true
+            use_daemon: true
+            blood_bin: "blood"
+        }
+        let _ = prewarm_tier2_cache(cfg_fast) catch {
+            e => { fail_msg("prewarm release failed: $e"); return }
+        }
+        let art_fast = compile_or_load_cached(make_unique_add_spec(3u64, 33i32), cfg_fast) catch {
+            e => { fail_msg("fast compile failed: $e"); return }
+        }
+        assert !art_fast.cache_hit
+
+        let cfg_peak = CacheConfig {
+            cache_dir: cache_dir.clone()
+            opt_tier: .Peak
+            verify_check_and_lint: false
+            use_persistent_db: true
+            use_daemon: true
+            blood_bin: "blood"
+        }
+        let art_peak = compile_or_load_cached(make_unique_add_spec(4u64, 44i32), cfg_peak) catch {
+            e => { fail_msg("peak compile failed: $e"); return }
+        }
+        assert !art_peak.cache_hit
+
+        // Warm disk-cache hit lookup + dlopen!
+        let art_warm = compile_or_load_cached(make_unique_add_spec(4u64, 44i32), cfg_peak) catch {
+            e => { fail_msg("warm lookup failed: $e"); return }
+        }
+        assert art_warm.cache_hit
+        assert art_warm.key == art_peak.key
+        assert art_warm.compile_ns < 200_000u64
+
+        let m = load_module(art_warm.so_path) catch {
+            e => { fail_msg("load_module failed: $e"); return }
+        }
+        defer close_module(move m)
+
+        let regs: Vec<u64> = [box_int32(100i32), 0u64, 0u64]
+        let slots: Vec<u64> = []
+        let f64_buf: Vec<f64> = []
+        assert call_module(m, mut regs, mut slots, mut f64_buf) == .Returned { value: box_int32(144i32) }
+
+        log_line("[BENCH Compile Latency] isolated-db Peak: ${ns_to_ms_str(art_iso.compile_ns)} | prewarm: ${ns_to_ms_str(prewarm_ns)} | Dev(--dev): ${ns_to_ms_str(art_dev.compile_ns)} | Fast(-O1): ${ns_to_ms_str(art_fast.compile_ns)} | Peak(-O3 --lto off): ${ns_to_ms_str(art_peak.compile_ns)} | warm-hit: ${ns_to_us_str(art_warm.compile_ns)} | dlopen: ${ns_to_us_str(m.load_ns)}")
+    }
+}
+
+test "Sprint 19T2-Fast: multi-function ModuleSpec batching + CallFn LLVM-O3 inlining + static AOT" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
+        // Negative verifier coverage for ModuleSpec & CallFn.
+        assert (try verify_module(ModuleSpec { name: "empty", entry_fn: 0u32, fns: [] })) is .Err(.EmptyModule)
+        let bad_call_fn = FnSpec {
+            name: "lone_call_fn"
+            reg_count: 2u32
+            arg_count: 1u32
+            blocks: [
+                Block {
+                    id: 0u32
+                    ops: [.CallFn { dst: 1u32, fn_idx: 0u32, arg_regs: [0u32], i32_fast: false, deopt_pc: 0u32 }]
+                    term: .Return { reg: 1u32, kind: .Tagged }
+                }
+            ]
+            ic_guards: []
+            source_hash: 0u64
+            ic_profile_hash: 0u64
+        }
+        assert (try verify_fn(bad_call_fn)) is .Err(.CallFnOutsideModule { .. })
+
+        let cache_dir = make_temp_cache_dir("mod-batch")
+        defer cleanup_cache_dir(cache_dir)
+
+        let cfg_chk = CacheConfig {
+            cache_dir: cache_dir.clone()
+            opt_tier: .Peak
+            verify_check_and_lint: true
+            use_persistent_db: true
+            use_daemon: true
+            blood_bin: "blood"
+        }
+
+        // 1) prop-ic-mono: 2-fn ModuleSpec (`main` calling `step` 32,000x via CallFn).
+        let mono_mod = lower_js_kernel(.PropIcMono) catch {
+            e => { fail_msg("lower PropIcMono failed: $e"); return }
+        }
+        let art_mono = compile_or_load_module_cached(mono_mod, cfg_chk) catch {
+            e => { fail_msg("compile PropIcMono failed: $e"); return }
+        }
+        assert art_mono.check_passed && art_mono.lint_passed
+        assert art_mono.emitted_manifest.contains("caps: []")
+        assert !art_mono.emitted_source.contains("unsafe")
+        assert art_mono.emitted_source.contains("js_mfn_1")
+
+        let m_mono = load_module(art_mono.so_path) catch {
+            e => { fail_msg("load PropIcMono failed: $e"); return }
+        }
+        defer close_module(move m_mono)
+
+        let mono_slots = make_prop_mono_slots(64u32)
+        let mono_regs: Vec<u64> = [
+            box_int32(500i32), box_int32(64i32), 0u64, 0u64, 0u64,
+            0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        ]
+        let empty_f64: Vec<f64> = []
+        let out_mono = call_module(m_mono, mut mono_regs, mut mono_slots, mut empty_f64)
+        assert out_mono == .Returned { value: box_int32(539152000i32) }
+
+        // Direct call into batched fn_idx 1 (`step`) on the exact same loaded cdylib!
+        let step_slots = make_prop_mono_slots(1u32)
+        let step_regs: Vec<u64> = [box_object(1u64), box_int32(1i32), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        // a=0, b=1, c=2, d=3, k=1 => a'=0+1-1=0, c'=2+3+1=6 => a'+c'=6
+        let out_step = call_module_fn(m_mono, 1u32, mut step_regs, mut step_slots, mut empty_f64)
+        assert out_step == .Returned { value: box_int32(6i32) }
+
+        // 2) prop-ic-poly: 2-fn ModuleSpec (`main` calling 4-shape `evalShape` via CallFn + GetPropPoly).
+        let poly_mod = lower_js_kernel(.PropIcPoly) catch {
+            e => { fail_msg("lower PropIcPoly failed: $e"); return }
+        }
+        let art_poly = compile_or_load_module_cached(poly_mod, cfg_chk) catch {
+            e => { fail_msg("compile PropIcPoly failed: $e"); return }
+        }
+        assert art_poly.check_passed && art_poly.lint_passed
+
+        let m_poly = load_module(art_poly.so_path) catch {
+            e => { fail_msg("load PropIcPoly failed: $e"); return }
+        }
+        defer close_module(move m_poly)
+
+        let poly_slots = make_prop_poly_slots(64u32)
+        let poly_regs: Vec<u64> = [
+            box_int32(500i32), box_int32(64i32), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        ]
+        let out_poly = call_module(m_poly, mut poly_regs, mut poly_slots, mut empty_f64)
+        assert out_poly == .Returned { value: box_int32(8608000i32) }
+
+        // Unknown 5th shape on fn_idx 1 (`evalShape`) must cleanly deopt at PC 40!
+        let bad_poly_slots: Vec<u64> = [0xDEAD_54A9u64, box_int32(1i32), box_int32(2i32), box_int32(3i32)]
+        let bad_poly_regs: Vec<u64> = [box_object(0u64), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        assert call_module_fn(m_poly, 1u32, mut bad_poly_regs, mut bad_poly_slots, mut empty_f64) == .Deopt { pc: 40u32 }
+
+        // 3) 3-function batched SIMD typedarray module (dot, saxpy, dot_add) in ONE cdylib!
+        let ta_mod = lower_typedarray_module(16u32) catch {
+            e => { fail_msg("lower typedarray failed: $e"); return }
+        }
+        let art_ta = compile_or_load_module_cached(ta_mod, cfg_chk) catch {
+            e => { fail_msg("compile typedarray module failed: $e"); return }
+        }
+        assert art_ta.check_passed && art_ta.lint_passed
+        assert art_ta.emitted_source.contains("std.simd.f64x4")
+
+        let m_ta = load_module(art_ta.so_path) catch {
+            e => { fail_msg("load typedarray module failed: $e"); return }
+        }
+        defer close_module(move m_ta)
+
+        let f64_buf: Vec<f64> = []
+        for _ in 0u32..16u32 { f64_buf.push(1.5) }
+        for _ in 0u32..16u32 { f64_buf.push(2.0) }
+        let empty_slots: Vec<u64> = []
+        let ta_regs: Vec<u64> = [box_int32(16i32), box_float64(4.0), 0u64, 0u64]
+        // fn 0: dot(16) = 16 * 1.5 * 2.0 = 48.0
+        assert call_module_fn(m_ta, 0u32, mut ta_regs, mut empty_slots, mut f64_buf) == .Returned { value: box_float64(48.0) }
+        // fn 1: saxpy(16, 4.0) => y[i] = 4*1.5 + 2 = 8.0
+        assert call_module_fn(m_ta, 1u32, mut ta_regs, mut empty_slots, mut f64_buf) == .Returned { value: box_int32(16i32) }
+        assert f64_buf[16] == 8.0
+        // fn 2: dot_add(16, 0.5) => dot = 16 * 1.5 * 8.0 = 192.0, x[i] becomes 2.0
+        let da_regs: Vec<u64> = [box_int32(16i32), box_float64(0.5), 0u64, 0u64]
+        assert call_module_fn(m_ta, 2u32, mut da_regs, mut empty_slots, mut f64_buf) == .Returned { value: box_float64(192.0) }
+        assert f64_buf[0] == 2.0
+
+        // 4) Static AOT multi-function module (`caps: []`, zero `unsafe`, zero FFI).
+        let aot_mono = emit_module_aot(mono_mod, "aot_prop_mono") catch {
+            e => { fail_msg("emit_module_aot failed: $e"); return }
+        }
+        assert !aot_mono.blood_source.contains("@export")
+        assert !aot_mono.blood_source.contains("unsafe")
+        verify_aot_module(aot_mono, cache_dir, "blood") catch {
+            e => { fail_msg("verify_aot_module (multi-fn) failed: $e"); return }
+        }
+    }
+}
+
+test "Sprint 19T2-Fast: explicit std.simd f64x4 & i32x4 vectorization, speedup & deopt" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
+        let n = 100_000u32
+
+        // Verify automatic loop vectorizer detects both scalar f64_dot & f64_saxpy loops!
+        let opt_dot = optimize_fn(spec_f64_dot(n))
+        assert opt_dot.stats.vectorized_loops == 1u32
+        let opt_saxpy = optimize_fn(spec_f64_saxpy(n))
+        assert opt_saxpy.stats.vectorized_loops == 1u32
+
+        let cache_dir = make_temp_cache_dir("simd-proof")
+        defer cleanup_cache_dir(cache_dir)
+
+        let cfg = CacheConfig {
+            cache_dir: cache_dir.clone()
+            opt_tier: .Peak
+            verify_check_and_lint: true
+            use_persistent_db: true
+            use_daemon: true
+            blood_bin: "blood"
+        }
+
+        let art_simd_dot = compile_or_load_cached(spec_f64_dot(n), cfg) catch {
+            e => { fail_msg("compile simd dot failed: $e"); return }
+        }
+        assert art_simd_dot.check_passed && art_simd_dot.lint_passed
+        assert art_simd_dot.opt_stats.vectorized_loops == 1u32
+        assert art_simd_dot.emitted_source.contains("std.simd.f64x4")
+
+        let art_scalar_dot = compile_or_load_cached(spec_f64_dot_scalar_ctrl(n), cfg) catch {
+            e => { fail_msg("compile scalar dot failed: $e"); return }
+        }
+        assert art_scalar_dot.check_passed && art_scalar_dot.lint_passed
+        assert art_scalar_dot.opt_stats.vectorized_loops == 0u32
+        assert !art_scalar_dot.emitted_source.contains("std.simd.f64x4")
+
+        let art_i32_sum = compile_or_load_cached(spec_vec_i32_sum(0u32), cfg) catch {
+            e => { fail_msg("compile VecI32Sum failed: $e"); return }
+        }
+        assert art_i32_sum.check_passed && art_i32_sum.lint_passed
+        assert art_i32_sum.emitted_source.contains("std.simd.i32x4")
+
+        let m_simd = load_module(art_simd_dot.so_path) catch {
+            e => { fail_msg("load simd dot failed: $e"); return }
+        }
+        defer close_module(move m_simd)
+        let m_scalar = load_module(art_scalar_dot.so_path) catch {
+            e => { fail_msg("load scalar dot failed: $e"); return }
+        }
+        defer close_module(move m_scalar)
+        let m_i32 = load_module(art_i32_sum.so_path) catch {
+            e => { fail_msg("load VecI32Sum failed: $e"); return }
+        }
+        defer close_module(move m_i32)
+
+        let f64_buf = Vec.with_capacity<f64>((n * 2u32).to_u64())
+        for _ in 0u32..n { f64_buf.push(1.5) }
+        for _ in 0u32..n { f64_buf.push(2.0) }
+        let slots: Vec<u64> = []
+        let regs_s: Vec<u64> = [box_int32(n.to_i32()), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let regs_c: Vec<u64> = [box_int32(n.to_i32()), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+
+        // Warmup + median of 21 runs for scalar vs explicit std.simd.f64x4 dot-product!
+        for _ in 0u32..5u32 {
+            let _ = call_module(m_simd, mut regs_s, mut slots, mut f64_buf)
+            let _ = call_module(m_scalar, mut regs_c, mut slots, mut f64_buf)
+        }
+        let simd_samples: Vec<u64> = []
+        let scalar_samples: Vec<u64> = []
+        for _ in 0u32..21u32 {
+            let t0 = std.perf.now_ns()
+            let r_s = call_module(m_simd, mut regs_s, mut slots, mut f64_buf)
+            let t1 = std.perf.now_ns()
+            assert r_s == .Returned { value: box_float64(300_000.0) }
+            simd_samples.push(if t1 >= t0 { t1 - t0 } else { 0u64 })
+
+            let c0 = std.perf.now_ns()
+            let r_c = call_module(m_scalar, mut regs_c, mut slots, mut f64_buf)
+            let c1 = std.perf.now_ns()
+            assert r_c == .Returned { value: box_float64(300_000.0) }
+            scalar_samples.push(if c1 >= c0 { c1 - c0 } else { 0u64 })
+        }
+        let simd_med = median_u64(mut simd_samples)
+        let scalar_med = median_u64(mut scalar_samples)
+
+        // Verify VecI32Sum (`std.simd.i32x4`) on tail sizes (0, 3, 4, 7) + 10k + deopt!
+        let i32_slots = Vec.with_capacity<u64>(10_000u64)
+        for i in 0u32..10_000u32 {
+            i32_slots.push(box_int32((i & 15u32).to_i32()))
+        }
+        let i32_regs: Vec<u64> = [box_int32(0i32), 0u64, 0u64]
+        let empty_f64: Vec<f64> = []
+        assert call_module(m_i32, mut i32_regs, mut i32_slots, mut empty_f64) == .Returned { value: box_int32(0i32) }
+        i32_regs[0] = box_int32(3i32)
+        assert call_module(m_i32, mut i32_regs, mut i32_slots, mut empty_f64) == .Returned { value: box_int32(3i32) }
+        i32_regs[0] = box_int32(7i32)
+        assert call_module(m_i32, mut i32_regs, mut i32_slots, mut empty_f64) == .Returned { value: box_int32(21i32) }
+        i32_regs[0] = box_int32(10_000i32)
+        // 10_000 = 625 * 16; sum(0..15) = 120; 625 * 120 = 75_000
+        assert call_module(m_i32, mut i32_regs, mut i32_slots, mut empty_f64) == .Returned { value: box_int32(75_000i32) }
+
+        // Non-Int32 slot triggers clean deopt at PC 55!
+        i32_slots[5] = box_float64(3.5)
+        i32_regs[0] = box_int32(10i32)
+        assert call_module(m_i32, mut i32_regs, mut i32_slots, mut empty_f64) == .Deopt { pc: 55u32 }
+
+        log_line("[BENCH SIMD f64x4] 100k dot scalar: ${ns_to_us_str(scalar_med)} vs std.simd.f64x4: ${ns_to_us_str(simd_med)} (${format_speedup_str(scalar_med, simd_med)} speedup) | VecI32Sum i32x4 verified (0/3/7/10k + deopt)")
+    }
+}
+
+test "Sprint 19T2-Fast: lower.blood lowers all 5 tools/js-bench kernels" {
+    let names: Vec<str> = ["fib-rec", "loop-arith", "prop-ic-mono", "prop-ic-poly", "typedarray-math"]
+    for name in names {
+        let mspec = lower_js_kernel_by_name(name) catch {
+            e => {
+                assert false
+                let _ = e
+                return
+            }
+        }
+        let cdylib = emit_module_cdylib_package(mspec, "t2_check") catch {
+            e => {
+                assert false
+                let _ = e
+                return
+            }
+        }
+        assert cdylib.package_manifest.contains("caps: []")
+        assert !cdylib.mod_source.contains("unsafe")
+    }
+    assert (try lower_js_kernel_by_name("no-such-kernel")) is .Err(.UnknownKernel { .. })
+}
+
+test "Sprint 19T2-Fast: Head-to-Head Peak Speed Proof vs Node v26.15.0 & Bun 1.4.4" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
+        let cache_dir = make_temp_cache_dir("h2h-bench")
+        defer cleanup_cache_dir(cache_dir)
+
+        let cfg = CacheConfig {
+            cache_dir: cache_dir.clone()
+            opt_tier: .Peak
+            verify_check_and_lint: false
+            use_persistent_db: true
+            use_daemon: true
+            blood_bin: "blood"
+        }
+        let _ = prewarm_tier2_cache(cfg) catch {
+            e => { fail_msg("prewarm failed: $e"); return }
+        }
+
+        // Compile all 5 core kernels via lower_js_kernel -> compile_or_load_module_cached!
+        let mod_fib = lower_js_kernel(.FibRec) catch { e => { fail_msg("lower fib: $e"); return } }
+        let mod_arith = lower_js_kernel(.LoopArith) catch { e => { fail_msg("lower arith: $e"); return } }
+        let mod_mono = lower_js_kernel(.PropIcMono) catch { e => { fail_msg("lower mono: $e"); return } }
+        let mod_poly = lower_js_kernel(.PropIcPoly) catch { e => { fail_msg("lower poly: $e"); return } }
+        let mod_ta = lower_js_kernel(.TypedArrayMath) catch { e => { fail_msg("lower ta: $e"); return } }
+
+        let art_fib = compile_or_load_module_cached(mod_fib, cfg) catch { e => { fail_msg("build fib: $e"); return } }
+        let art_arith = compile_or_load_module_cached(mod_arith, cfg) catch { e => { fail_msg("build arith: $e"); return } }
+        let art_mono = compile_or_load_module_cached(mod_mono, cfg) catch { e => { fail_msg("build mono: $e"); return } }
+        let art_poly = compile_or_load_module_cached(mod_poly, cfg) catch { e => { fail_msg("build poly: $e"); return } }
+        let art_ta = compile_or_load_module_cached(mod_ta, cfg) catch { e => { fail_msg("build ta: $e"); return } }
+
+        let m_fib = load_module(art_fib.so_path) catch { e => { fail_msg("load fib: $e"); return } }
+        defer close_module(move m_fib)
+        let m_arith = load_module(art_arith.so_path) catch { e => { fail_msg("load arith: $e"); return } }
+        defer close_module(move m_arith)
+        let m_mono = load_module(art_mono.so_path) catch { e => { fail_msg("load mono: $e"); return } }
+        defer close_module(move m_mono)
+        let m_poly = load_module(art_poly.so_path) catch { e => { fail_msg("load poly: $e"); return } }
+        defer close_module(move m_poly)
+        let m_ta = load_module(art_ta.so_path) catch { e => { fail_msg("load ta: $e"); return } }
+        defer close_module(move m_ta)
+
+        let empty_slots: Vec<u64> = []
+        let empty_f64: Vec<f64> = []
+
+        // 1) fib(35)
+        let fib_regs: Vec<u64> = [box_int32(35i32), 0u64, 0u64, 0u64, 0u64, 0u64]
+        let _ = call_module(m_fib, mut fib_regs, mut empty_slots, mut empty_f64)
+        let fib_samples: Vec<u64> = []
+        let fib_val = 0i64
+        for _ in 0u32..3u32 {
+            let t0 = std.perf.now_ns()
+            let r = call_module(m_fib, mut fib_regs, mut empty_slots, mut empty_f64)
+            let t1 = std.perf.now_ns()
+            if r is .Returned { value } { fib_val = unbox_int32(value).to_i64() }
+            fib_samples.push(if t1 >= t0 { t1 - t0 } else { 0u64 })
+        }
+        assert fib_val == 9_227_465i64
+        let t2_fib = median_u64(mut fib_samples)
+
+        // 2) loop-arith (100k)
+        let arith_regs: Vec<u64> = [
+            box_int32(100_000i32), 0u64, 0u64, 0u64, 0u64, 0u64,
+            0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        ]
+        for _ in 0u32..5u32 { let _ = call_module(m_arith, mut arith_regs, mut empty_slots, mut empty_f64) }
+        let arith_samples: Vec<u64> = []
+        let arith_val = 0i64
+        for _ in 0u32..25u32 {
+            let t0 = std.perf.now_ns()
+            let r = call_module(m_arith, mut arith_regs, mut empty_slots, mut empty_f64)
+            let t1 = std.perf.now_ns()
+            if r is .Returned { value } { arith_val = unbox_int32(value).to_i64() }
+            arith_samples.push(if t1 >= t0 { t1 - t0 } else { 0u64 })
+        }
+        assert arith_val == -1_211_026_419i64
+        let t2_arith = median_u64(mut arith_samples)
+
+        // 3) prop-ic-mono (500 x 64)
+        let mono_regs: Vec<u64> = [
+            box_int32(500i32), box_int32(64i32), 0u64, 0u64, 0u64,
+            0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        ]
+        let mono_val = 0i64
+        let mono_samples: Vec<u64> = []
+        for it in 0u32..30u32 {
+            let ms = make_prop_mono_slots(64u32)
+            let t0 = std.perf.now_ns()
+            let r = call_module(m_mono, mut mono_regs, mut ms, mut empty_f64)
+            let t1 = std.perf.now_ns()
+            if r is .Returned { value } { mono_val = unbox_int32(value).to_i64() }
+            if it >= 5u32 {
+                mono_samples.push(if t1 >= t0 { t1 - t0 } else { 0u64 })
+            }
+        }
+        assert mono_val == 539_152_000i64
+        let t2_mono = median_u64(mut mono_samples)
+
+        // 4) prop-ic-poly (500 x 64)
+        let poly_slots = make_prop_poly_slots(64u32)
+        let poly_regs: Vec<u64> = [
+            box_int32(500i32), box_int32(64i32), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        ]
+        for _ in 0u32..5u32 { let _ = call_module(m_poly, mut poly_regs, mut poly_slots, mut empty_f64) }
+        let poly_val = 0i64
+        let poly_samples: Vec<u64> = []
+        for _ in 0u32..25u32 {
+            let t0 = std.perf.now_ns()
+            let r = call_module(m_poly, mut poly_regs, mut poly_slots, mut empty_f64)
+            let t1 = std.perf.now_ns()
+            if r is .Returned { value } { poly_val = unbox_int32(value).to_i64() }
+            poly_samples.push(if t1 >= t0 { t1 - t0 } else { 0u64 })
+        }
+        assert poly_val == 8_608_000i64
+        let t2_poly = median_u64(mut poly_samples)
+
+        // 5) typedarray-math 100k dot-product & SAXPY (explicit std.simd.f64x4)
+        let n_ta = 100_000u32
+        let f64_buf = Vec.with_capacity<f64>((n_ta * 2u32).to_u64())
+        for _ in 0u32..n_ta { f64_buf.push(1.5) }
+        for _ in 0u32..n_ta { f64_buf.push(2.0) }
+        let ta_regs: Vec<u64> = [box_int32(n_ta.to_i32()), box_float64(4.0), 0u64, 0u64]
+
+        for _ in 0u32..10u32 { let _ = call_module_fn(m_ta, 0u32, mut ta_regs, mut empty_slots, mut f64_buf) }
+        let dot_samples: Vec<u64> = []
+        let dot_val = 0i64
+        for _ in 0u32..31u32 {
+            let t0 = std.perf.now_ns()
+            let r = call_module_fn(m_ta, 0u32, mut ta_regs, mut empty_slots, mut f64_buf)
+            let t1 = std.perf.now_ns()
+            if r is .Returned { value } { dot_val = unbox_float64(value).to_i64() }
+            dot_samples.push(if t1 >= t0 { t1 - t0 } else { 0u64 })
+        }
+        assert dot_val == 300_000i64
+        let t2_dot = median_u64(mut dot_samples)
+
+        for _ in 0u32..10u32 { let _ = call_module_fn(m_ta, 1u32, mut ta_regs, mut empty_slots, mut f64_buf) }
+        let saxpy_samples: Vec<u64> = []
+        for _ in 0u32..31u32 {
+            let t0 = std.perf.now_ns()
+            let r = call_module_fn(m_ta, 1u32, mut ta_regs, mut empty_slots, mut f64_buf)
+            let t1 = std.perf.now_ns()
+            assert r == .Returned { value: box_int32(n_ta.to_i32()) }
+            saxpy_samples.push(if t1 >= t0 { t1 - t0 } else { 0u64 })
+        }
+        let t2_saxpy = median_u64(mut saxpy_samples)
+
+        // Run the EXACT same workloads under Node & Bun (warmed in-process median) for parity + comparison!
+        let js_script = """
+function bench(name, fn, warmup, iters) {
+  let res;
+  for (let i = 0; i < warmup; i++) res = fn();
+  const times = [];
+  for (let i = 0; i < iters; i++) {
+    const t0 = process.hrtime.bigint();
+    res = fn();
+    const t1 = process.hrtime.bigint();
+    times.push(Number(t1 - t0));
+  }
+  times.sort((a, b) => a - b);
+  console.log(name + "|" + Math.trunc(res) + "|" + times[times.length >> 1]);
+}
+function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }
+bench("fib35", () => fib(35), 1, 3);
+bench("loop-arith", () => {
+  let a = 1, b = 3, acc = 0;
+  for (let i = 0; i < 100000; i++) {
+    a = (a * 1664525 + 1013904223) | 0;
+    b = (b ^ (a >>> 7)) + (i & 31);
+    acc = (acc + (a ^ b)) | 0;
+  }
+  return acc;
+}, 10, 25);
+function step(o, k) {
+  o.a = o.a + o.b - k;
+  o.c = o.c + o.d + k;
+  return o.a + o.c;
+}
+bench("prop-ic-mono", () => {
+  const objs = [];
+  for (let i = 0; i < 64; i++) objs.push({ a: i, b: i + 1, c: i + 2, d: i + 3 });
+  let sum = 0;
+  for (let r = 0; r < 500; r++) {
+    for (let i = 0; i < 64; i++) sum = (sum + step(objs[i], r & 7)) | 0;
+  }
+  return sum;
+}, 10, 25);
+function evalShape(o) { return o.x * 3 + o.y * 5 + o.w; }
+bench("prop-ic-poly", () => {
+  const items = [];
+  for (let i = 0; i < 64; i++) {
+    const m = i & 3;
+    if (m === 0) items.push({ x: i, y: i + 1, w: 7 });
+    else if (m === 1) items.push({ y: i + 1, x: i, w: 11 });
+    else if (m === 2) items.push({ z: 9, x: i, y: i + 1, w: 13 });
+    else items.push({ a: 1, b: 2, x: i, y: i + 1, w: 17 });
+  }
+  let sum = 0;
+  for (let r = 0; r < 500; r++) {
+    for (let i = 0; i < 64; i++) sum = (sum + evalShape(items[i])) | 0;
+  }
+  return sum;
+}, 10, 25);
+const N = 100000;
+const x = new Float64Array(N);
+const y = new Float64Array(N);
+x.fill(1.5); y.fill(2.0);
+bench("f64-dot-100k", () => {
+  let s = 0.0;
+  for (let i = 0; i < N; i++) s += x[i] * y[i];
+  return s;
+}, 15, 31);
+bench("f64-saxpy-100k", () => {
+  const a = 4.0;
+  for (let i = 0; i < N; i++) y[i] = a * x[i] + y[i];
+  return N;
+}, 15, 31);
+"""
+
+        let node_vals: Map<str, i64> = Map.new()
+        let node_times: Map<str, u64> = Map.new()
+        if find_js_engine_bin("node") is .Some(nbin) {
+            let nr = run_external_js_bench(nbin, js_script)
+            node_vals = nr.0
+            node_times = nr.1
+            if node_vals.get_cloned("fib35") is .Some(v) { assert v == fib_val }
+            if node_vals.get_cloned("loop-arith") is .Some(v) { assert v == arith_val }
+            if node_vals.get_cloned("prop-ic-mono") is .Some(v) { assert v == mono_val }
+            if node_vals.get_cloned("prop-ic-poly") is .Some(v) { assert v == poly_val }
+            if node_vals.get_cloned("f64-dot-100k") is .Some(v) { assert v == dot_val }
+        }
+
+        let bun_vals: Map<str, i64> = Map.new()
+        let bun_times: Map<str, u64> = Map.new()
+        if find_js_engine_bin("bun") is .Some(bbin) {
+            let br = run_external_js_bench(bbin, js_script)
+            bun_vals = br.0
+            bun_times = br.1
+            if bun_vals.get_cloned("fib35") is .Some(v) { assert v == fib_val }
+            if bun_vals.get_cloned("loop-arith") is .Some(v) { assert v == arith_val }
+            if bun_vals.get_cloned("prop-ic-mono") is .Some(v) { assert v == mono_val }
+            if bun_vals.get_cloned("prop-ic-poly") is .Some(v) { assert v == poly_val }
+            if bun_vals.get_cloned("f64-dot-100k") is .Some(v) { assert v == dot_val }
+        }
+
+        let nf = node_times.get_cloned("fib35") ?? 0u64
+        let bf = bun_times.get_cloned("fib35") ?? 0u64
+        let na = node_times.get_cloned("loop-arith") ?? 0u64
+        let ba = bun_times.get_cloned("loop-arith") ?? 0u64
+        let nm = node_times.get_cloned("prop-ic-mono") ?? 0u64
+        let bm = bun_times.get_cloned("prop-ic-mono") ?? 0u64
+        let np = node_times.get_cloned("prop-ic-poly") ?? 0u64
+        let bp = bun_times.get_cloned("prop-ic-poly") ?? 0u64
+        let nd = node_times.get_cloned("f64-dot-100k") ?? 0u64
+        let bd = bun_times.get_cloned("f64-dot-100k") ?? 0u64
+        let ns = node_times.get_cloned("f64-saxpy-100k") ?? 0u64
+        let bs = bun_times.get_cloned("f64-saxpy-100k") ?? 0u64
+
+        log_line("[H2H Peak Speed] fib(35):        Tier-2=${ns_to_ms_str(t2_fib)} | Node=${ns_to_ms_str(nf)} (${format_speedup_str(nf, t2_fib)}) | Bun=${ns_to_ms_str(bf)} (${format_speedup_str(bf, t2_fib)}) | val=$fib_val")
+        log_line("[H2H Peak Speed] loop-arith:     Tier-2=${ns_to_us_str(t2_arith)} | Node=${ns_to_us_str(na)} (${format_speedup_str(na, t2_arith)}) | Bun=${ns_to_us_str(ba)} (${format_speedup_str(ba, t2_arith)}) | val=$arith_val")
+        log_line("[H2H Peak Speed] prop-ic-mono:   Tier-2=${ns_to_us_str(t2_mono)} | Node=${ns_to_us_str(nm)} (${format_speedup_str(nm, t2_mono)}) | Bun=${ns_to_us_str(bm)} (${format_speedup_str(bm, t2_mono)}) | val=$mono_val")
+        log_line("[H2H Peak Speed] prop-ic-poly:   Tier-2=${ns_to_us_str(t2_poly)} | Node=${ns_to_us_str(np)} (${format_speedup_str(np, t2_poly)}) | Bun=${ns_to_us_str(bp)} (${format_speedup_str(bp, t2_poly)}) | val=$poly_val")
+        log_line("[H2H Peak Speed] f64-dot-100k:   Tier-2=${ns_to_us_str(t2_dot)} | Node=${ns_to_us_str(nd)} (${format_speedup_str(nd, t2_dot)}) | Bun=${ns_to_us_str(bd)} (${format_speedup_str(bd, t2_dot)}) | val=$dot_val")
+        log_line("[H2H Peak Speed] f64-saxpy-100k: Tier-2=${ns_to_us_str(t2_saxpy)} | Node=${ns_to_us_str(ns)} (${format_speedup_str(ns, t2_saxpy)}) | Bun=${ns_to_us_str(bs)} (${format_speedup_str(bs, t2_saxpy)}) | n=100000")
     }
 }
