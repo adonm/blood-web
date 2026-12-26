@@ -6147,6 +6147,362 @@ pub fn bench_css_property_registry_resolve(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
+test "w5c SIMD CSS tokenizer boundary, comment, escape, CRLF, NUL, and UTF-8 parity" {
+    // 1. Direct SIMD scanner boundary checks across 30/31/32/33 and 63/64/65-byte alignments.
+    let pad31 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let pad32 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let pad33 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let pad63 = "${pad31}${pad32}"
+    let pad64 = "${pad32}${pad32}"
+    let pad65 = "${pad33}${pad32}"
+
+    // find_star_simd & skip_comment_end_simd at exact 31/32/33/63/64/65 boundaries
+    let c31: [u8] = "${pad31}*/tail"
+    assert find_star_simd(c31, 0, c31.len()) == 31
+    assert skip_comment_end_simd(c31, 0, c31.len()) == 33
+    let c32: [u8] = "${pad32}*/tail"
+    assert find_star_simd(c32, 0, c32.len()) == 32
+    assert skip_comment_end_simd(c32, 0, c32.len()) == 34
+    let c33: [u8] = "${pad33}*/tail"
+    assert find_star_simd(c33, 0, c33.len()) == 33
+    assert skip_comment_end_simd(c33, 0, c33.len()) == 35
+    let c63: [u8] = "${pad63}*/tail"
+    assert skip_comment_end_simd(c63, 0, c63.len()) == 65
+    let c64: [u8] = "${pad64}*/tail"
+    assert skip_comment_end_simd(c64, 0, c64.len()) == 66
+    let c65: [u8] = "${pad65}*/tail"
+    assert skip_comment_end_simd(c65, 0, c65.len()) == 67
+    // False-star sequences (`**/` and `* / */`) and unclosed comment at EOF
+    let c_multi_star: [u8] = "${pad31}* * ***/after"
+    assert skip_comment_end_simd(c_multi_star, 0, c_multi_star.len()) == 39
+    let c_unclosed: [u8] = "${pad64}*no-close"
+    assert skip_comment_end_simd(c_unclosed, 0, c_unclosed.len()) == c_unclosed.len()
+
+    // skip_ws_and_comments_simd across mixed spaces, tabs, CRLF, form-feed, comments, and CDATA
+    let ws_mix: [u8] = " \t\r\n\x0c                                /*${pad32}*/\r\n<![CDATA[ /*${pad31}*/ .hit"
+    let ws_pos = skip_ws_and_comments_simd(ws_mix, 0, ws_mix.len())
+    assert ws_mix[ws_pos] == '.'
+
+    // scan_ascii_ident_simd stops on `\`, UTF-8 >= 0x80, and delimiters across 31/32/33 boundaries
+    let id_esc: [u8] = "${pad31}\\:rest"
+    assert scan_ascii_ident_simd(id_esc, 0, id_esc.len()) == 31
+    let id_utf8: [u8] = "${pad32}é-tail"
+    assert scan_ascii_ident_simd(id_utf8, 0, id_utf8.len()) == 32
+    assert scan_ident_simd(id_utf8, 0, id_utf8.len()) == id_utf8.len()
+    let id_delim: [u8] = "${pad33}:val;"
+    assert scan_lower_ascii_ident_simd(id_delim, 0, id_delim.len()) == 33
+    let id_upper: [u8] = "${pad31}Az09_-"
+    assert scan_lower_ascii_ident_simd(id_upper, 0, id_upper.len()) == 31
+    assert scan_ascii_ident_simd(id_upper, 0, id_upper.len()) == id_upper.len()
+
+    // scan_quoted_string_simd stops on quote, escape, and optional newline across >32B spans
+    let q_ok: [u8] = "${pad33}hello\\nworld\"end"
+    assert scan_quoted_string_simd(q_ok, 0, q_ok.len(), '"', true) == 38
+    let q_nl: [u8] = "${pad32}\nnext"
+    assert scan_quoted_string_simd(q_nl, 0, q_nl.len(), '"', true) == 32
+    assert scan_quoted_string_simd(q_nl, 0, q_nl.len(), '"', false) == q_nl.len()
+
+    // 2. Full stylesheet parity: inline SIMD comment skipping vs pre-stripped stylesheet
+    let tricky_css = """
+        /*${pad31}*/
+        /*${pad32}*/
+        /*${pad33}*/
+        .café-${pad32} /* comment with { ; } inside */ > .foo\\:bar {
+            content: "/* keep comment } ; */ escaped \\"quote\\" ${pad32}";
+            padding: 10px/*sep*/20px;
+            margin: 4px/*${pad33}*/8px !important;
+            color: #123456;
+        }
+        @media /*${pad32}*/ (min-width: 100px) {
+            /* comment with } inside @media */
+            .\\000031-esc, .\\0-nul {
+                background-color: #abcdef;
+                border: 1px solid #111111;
+            }
+        }
+        div/*c*/.nested {
+            color: #222222;
+            & > /*${pad31}*/ span {
+                font-weight: bold;
+            }
+        }
+        /* unclosed trailing comment { .never { color: #ff0000; }
+    """
+    let parsed_direct = parse_stylesheet(tricky_css)
+    let stripped = strip_css_comments(tricky_css)
+    let parsed_stripped = parse_stylesheet(stripped)
+    assert parsed_direct.rules.len() == parsed_stripped.rules.len()
+    assert parsed_direct.rules.len() == 4
+    for ri in 0..parsed_direct.rules.len() {
+        assert parsed_direct.rules[ri].declarations.len() == parsed_stripped.rules[ri].declarations.len()
+        for di in 0..parsed_direct.rules[ri].declarations.len() {
+            let a = parsed_direct.rules[ri].declarations[di]
+            let b = parsed_stripped.rules[ri].declarations[di]
+            assert a.property == b.property
+            assert a.value == b.value
+            assert a.important == b.important
+        }
+    }
+    assert parsed_direct.rules[0].declarations[1].value == "10px 20px"
+    assert parsed_direct.rules[0].declarations[2].value == "4px 8px"
+    assert parsed_direct.rules[0].declarations[2].important
+
+    // Verify NUL escape `\0` decodes to U+FFFD and UTF-8 / escaped selectors match DOM elements
+    let dom = html.parse_html(
+        "<div class=\"café-${pad32}\"><span id=\"t1\" class=\"foo:bar\">A</span></div><div id=\"t2\" class=\"1-esc\">B</div><div id=\"t3\" class=\"\u{FFFD}-nul\">C</div>",
+    )
+    let tree = resolve_styles_with_context(dom, [tricky_css], Palette.light(), MediaContext {})
+    let .Some(t1) = dom.get_element_by_id("t1") else { assert false; return }
+    let .Some(t2) = dom.get_element_by_id("t2") else { assert false; return }
+    let .Some(t3) = dom.get_element_by_id("t3") else { assert false; return }
+    assert tree.get(t1).color == Rgba.rgb(0x12, 0x34, 0x56)
+    assert tree.get(t1).padding == Edges { top: 10.0, right: 20.0, bottom: 10.0, left: 20.0 }
+    assert tree.get(t2).background == .Some(Rgba.rgb(0xab, 0xcd, 0xef))
+    assert tree.get(t3).background == .Some(Rgba.rgb(0xab, 0xcd, 0xef))
+}
+
+test "w5c 256-bit AncestorBloom counting push/pop, saturation, and low FPR" {
+    let bf = AncestorBloom.new()
+    assert bf.mask().is_empty()
+
+    let h_a = bloom_hash_str('.', "alpha-container", false)
+    let h_b = bloom_hash_str('.', "beta-wrapper", false)
+    let h_c = bloom_hash_str('#', "missing-id", false)
+
+    bf.push_hash(h_a)
+    assert bf.might_contain_hash(h_a)
+    assert bf.might_contain_u64(bloom_mask_from_hash(h_a).w0)
+    bf.push_hash(h_a)
+    bf.push_hash(h_b)
+    assert bf.might_contain_hash(h_a)
+    assert bf.might_contain_hash(h_b)
+
+    // Popping `h_a` once leaves count=1 so `h_a` remains present.
+    bf.pop_hash(h_a)
+    assert bf.might_contain_hash(h_a)
+    // Popping `h_a` a second time clears its bits cleanly; `h_b` stays set.
+    bf.pop_hash(h_a)
+    assert bf.might_contain_hash(h_b)
+    bf.pop_hash(h_b)
+    assert bf.mask().is_empty()
+    assert !bf.might_contain_hash(h_c)
+
+    // Saturating counter invariant: 256 pushes saturate at 255 and never false-negative on pop.
+    for _ in 0..256 {
+        bf.push_hash(h_a)
+    }
+    bf.pop_hash(h_a)
+    assert bf.might_contain_hash(h_a)
+    bf.clear()
+    assert bf.mask().is_empty()
+
+    // Element push/pop parity and low FPR on 24 pushed ancestor keys (< 5% across 200 absent keys).
+    let dom = html.parse_html(
+        "<section id=\"root-sec\" class=\"wrap shell theme-dark\" data-mode=\"live\"><div class=\"inner panel\"></div></section>",
+    )
+    let .Some(sec) = dom.get_element_by_id("root-sec") else { assert false; return }
+    let .Element(sec_el) = dom.nodes[sec.index()].kind else { assert false; return }
+    bf.push_element(sec_el)
+    assert bf.might_contain_mask(bloom_mask_str('t', "SECTION", true))
+    assert bf.might_contain_mask(bloom_mask_str('#', "root-sec", false))
+    assert bf.might_contain_mask(bloom_mask_str('.', "theme-dark", false))
+    assert bf.might_contain_mask(bloom_mask_str('@', "DATA-MODE", true))
+    bf.pop_element(sec_el)
+    assert bf.mask().is_empty()
+
+    for k in 0..24 {
+        bf.push_hash(bloom_hash_str('.', "anc-cls-$k", false))
+    }
+    let fp: u64 = 0
+    for q in 0..200 {
+        let absent = bloom_hash_str('.', "absent-cls-$q", false)
+        if bf.might_contain_hash(absent) { fp += 1 }
+    }
+    // 256-bit 4-lane Bloom with 24 keys has theoretical FPR ~1.0%; require < 12/200 (6%).
+    assert fp < 12
+}
+
+priv fn make_w5c_deep_bloom_stylesheet() -> str {
+    let out = std.bytes.Bytes.with_capacity(48 * 1024)
+    out.push_str("body { color: #111827; font-size: 16px; }\n")
+    // 180 non-matching deep descendant/child rules targeting common leaf classes `.item`, `.label`, `.copy`.
+    for i in 0..60 {
+        out.push_str(".ghost-shell-")
+        out.push_u64(i)
+        out.push_str(" .ghost-panel-")
+        out.push_u64(i)
+        out.push_str(" li.item { color: #ef4444; padding: 9px; }\n")
+        out.push_str("#missing-drawer-")
+        out.push_u64(i)
+        out.push_str(" > ul.list > li.item span.label { font-weight: bold; color: #dc2626; }\n")
+        out.push_str("[data-ghost-")
+        out.push_u64(i)
+        out.push_str("=\"on\"] .card p.copy { opacity: 0.25; }\n")
+    }
+    // Real matching deep descendant, child, attr-ancestor, :is(), :where(), and sibling rules.
+    out.push_str("main#app section.workspace article.deck ul.list li.item { color: #1d4ed8; padding: 6px 10px; }\n")
+    out.push_str("[data-theme=\"dark\"] .card li.item > span.label { color: #059669; font-weight: bold; }\n")
+    out.push_str(":is(section.workspace) .card p.copy { margin-top: 8px; color: #374151; }\n")
+    out.push_str(":where(article.deck) > .depth-7 ul.list > li.item + li.item { margin-left: 12px; }\n")
+    out.push_str(".lane-odd .card span.label { background-color: #ecfdf5; }\n")
+    out.push_str("section.workspace .lane-even .card p.copy { padding-left: 14px; }\n")
+    out.push_str(".depth-6 .depth-8 .card .item:first-child { border-radius: 8px; }\n")
+    out.to_str() ?? ""
+}
+
+priv fn make_w5c_deep_bloom_dom(num_cards: u64) -> html.Arena {
+    let out = std.bytes.Bytes.with_capacity(192 * 1024)
+    out.push_str("<!DOCTYPE html><html><body><main id=\"app\" class=\"depth-1\" data-theme=\"dark\">")
+    out.push_str("<div class=\"depth-2\"><section class=\"workspace depth-3\"><div class=\"depth-4\"><div class=\"depth-5\"><article class=\"deck depth-6\">")
+    for c in 0..num_cards {
+        let lane = if (c & 1u64) == 1u64 { "lane-odd" } else { "lane-even" }
+        out.push_str("<div class=\"depth-7 ")
+        out.push_str(lane)
+        out.push_str("\"><div class=\"depth-8\"><div id=\"card-")
+        out.push_u64(c)
+        out.push_str("\" class=\"card\" data-idx=\"")
+        out.push_u64(c)
+        out.push_str("\"><ul class=\"list\"><li class=\"item\"><span class=\"label\">L")
+        out.push_u64(c)
+        out.push_str("</span></li><li class=\"item\"><p class=\"copy\">Body ")
+        out.push_u64(c)
+        out.push_str("</p></li></ul></div></div></div>")
+    }
+    out.push_str("</article></div></div></section></div></main></body></html>")
+    html.parse_html(out.to_str() ?? "")
+}
+
+test "w5c AncestorBloom deep-tree parity across RuleIndex, parallel restyle, and query_selector_all" {
+    let css_src = make_w5c_deep_bloom_stylesheet()
+    let dom = make_w5c_deep_bloom_dom(24)
+    let pal = Palette.light()
+    let media = MediaContext {}
+    let sheets: Vec<Stylesheet> = [parse_stylesheet_with_context(css_src, media)]
+    let index = RuleIndex.build(sheets)
+
+    assert index.has_ancestor_bloom()
+    assert index.ancestor_bloom_rule_count() >= 180
+
+    // 1. Exact parity with sibling sharing OFF: Bloom ON vs Bloom OFF
+    let bloom_on_no_sib = resolve_styles_with_index_inner(dom, mut sheets, index, pal, media, false, true)
+    let bloom_off_no_sib = resolve_styles_with_index_inner(dom, mut sheets, index, pal, media, false, false)
+    assert bloom_on_no_sib.styles == bloom_off_no_sib.styles
+
+    // 2. Exact parity with sibling sharing ON: Bloom ON vs Bloom OFF
+    let bloom_on_sib = resolve_styles_with_index(dom, mut sheets, index, pal, media)
+    let bloom_off_sib = resolve_styles_with_index_inner(dom, mut sheets, index, pal, media, true, false)
+    assert bloom_on_sib.styles == bloom_off_sib.styles
+    assert bloom_on_sib.styles == bloom_on_no_sib.styles
+
+    // 3. Exact parity with parallel restyle
+    let par_tree = provide { std.tasks.Tasks.Deterministic } {
+        resolve_styles_parallel_inner(dom, [css_src.clone()], pal, media, 4)
+    }
+    assert par_tree.styles == bloom_on_sib.styles
+
+    // 4. Verify query_selector_all with Bloom on both document root and nested subtree root
+    let .Ok(all_labels) = query_selector_all(dom, html.ROOT_NODE, "[data-theme=\"dark\"] .card li.item > span.label") else {
+        assert false; return
+    }
+    assert all_labels.len() == 24
+    // Spot-check that the deep matching rules actually applied to computed styles!
+    assert bloom_on_sib.get(all_labels[0]).color == Rgba.rgb(0x05, 0x96, 0x69)
+    assert bloom_on_sib.get(all_labels[0]).font_weight == .Bold
+    assert bloom_on_sib.get(all_labels[1]).background == .Some(Rgba.rgb(0xec, 0xfd, 0xf5))
+    let .Ok(ghost_hits) = query_selector_all(dom, html.ROOT_NODE, ".ghost-shell-7 .ghost-panel-7 li.item") else {
+        assert false; return
+    }
+    assert ghost_hits.is_empty()
+    let .Some(card0) = dom.get_element_by_id("card-0") else { assert false; return }
+    let .Ok(sub_hits) = query_selector_all(dom, card0, "[data-theme=\"dark\"] ul.list > li.item") else {
+        assert false; return
+    }
+    assert sub_hits.len() == 2
+}
+
+priv fn make_bench_100kb_stylesheet() -> str {
+    let out = std.bytes.Bytes.with_capacity(112 * 1024)
+    out.push_str("/* Wave 5C 100KB CSS parser throughput benchmark */\n")
+    out.push_str("@layer reset, base, components, utilities;\n")
+    out.push_str("@layer reset { * { box-sizing: border-box; margin: 0px; padding: 0px; } }\n")
+    out.push_str("@layer base { :root { --bg: #ffffff; --fg: #111827; --accent: #2563eb; } body { font-family: sans-serif; font-size: 16px; color: var(--fg); background-color: var(--bg); } }\n")
+    out.push_str("@layer components {\n")
+    for i in 0..260 {
+        out.push_str("  /* Component style block number ")
+        out.push_u64(i)
+        out.push_str(" with realistic header comment */\n")
+        out.push_str("  .component-card-")
+        out.push_u64(i)
+        out.push_str(" {\n")
+        out.push_str("    display: flex;\n")
+        out.push_str("    flex-direction: column;\n")
+        out.push_str("    padding: 12px 16px;\n")
+        out.push_str("    margin: 4px 8px;\n")
+        out.push_str("    background-color: #f8fafc;\n")
+        out.push_str("    border: 1px solid #cbd5e1;\n")
+        out.push_str("    border-radius: 6px;\n")
+        out.push_str("    color: #0f172a;\n")
+        out.push_str("    gap: 8px;\n")
+        out.push_str("  }\n")
+        out.push_str("  .component-card-")
+        out.push_u64(i)
+        out.push_str(" > .title-")
+        out.push_u64(i)
+        out.push_str(", .section-panel-")
+        out.push_u64(i)
+        out.push_str(" .heading {\n")
+        out.push_str("    font-size: 18px;\n")
+        out.push_str("    font-weight: bold;\n")
+        out.push_str("    color: #1e293b;\n")
+        out.push_str("    padding: 4px 0px;\n")
+        out.push_str("  }\n")
+    }
+    out.push_str("}\n@media (min-width: 768px) { .container { max-width: 1200px; padding: 16px 24px; } }\n")
+    out.to_str() ?? ""
+}
+
+pub fn bench_css_parse_100kb(mut b: std.perf.Bencher) -> u64 {
+    let sheet = make_bench_100kb_stylesheet()
+    b.set_bytes_per_iter(sheet.len())
+    let last: u64 = 0
+    while b.step() {
+        let parsed = parse_stylesheet(sheet)
+        last = parsed.rules.len().black_box()
+    }
+    last
+}
+
+pub fn bench_css_restyle_2000_descendant_bloom(mut b: std.perf.Bencher) -> u64 {
+    let css_src = make_w5c_deep_bloom_stylesheet()
+    // 250 cards × 8 elements/card ≈ 2,000 elements at depth 10–11
+    let dom = make_w5c_deep_bloom_dom(250)
+    let pal = Palette.light()
+    let media = MediaContext {}
+    let sheets: Vec<Stylesheet> = [parse_stylesheet_with_context(css_src, media)]
+    let index = RuleIndex.build(sheets)
+    let last: u64 = 0
+    while b.step() {
+        let tree = resolve_styles_with_index_inner(dom, mut sheets, index, pal, media, false, true)
+        last = tree.len().black_box()
+    }
+    last
+}
+
+pub fn bench_css_restyle_2000_descendant_nobloom(mut b: std.perf.Bencher) -> u64 {
+    let css_src = make_w5c_deep_bloom_stylesheet()
+    let dom = make_w5c_deep_bloom_dom(250)
+    let pal = Palette.light()
+    let media = MediaContext {}
+    let sheets: Vec<Stylesheet> = [parse_stylesheet_with_context(css_src, media)]
+    let index = RuleIndex.build(sheets)
+    let last: u64 = 0
+    while b.step() {
+        let tree = resolve_styles_with_index_inner(dom, mut sheets, index, pal, media, false, false)
+        last = tree.len().black_box()
+    }
+    last
+}
+
 
 
 
