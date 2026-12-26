@@ -1,0 +1,539 @@
+namespace wasm
+
+// ---------------------------------------------------------------------------
+// WebAssembly JS API Host-Bridge Helpers (`caps: []`, zero `unsafe`)
+//
+// Spec-aligned primitives for binding `WebAssembly.validate`,
+// `WebAssembly.Module`, `WebAssembly.Instance`, `WebAssembly.Memory`,
+// `WebAssembly.Table`, `WebAssembly.Global`, and `WebAssembly.instantiate`
+// from `pkg/js` / `pkg/web-runtime` in ~100 lines.
+// ---------------------------------------------------------------------------
+
+/// Maps `ExportKind` to the exact W3C WebAssembly JS API descriptor string:
+/// `"function"`, `"table"`, `"memory"`, or `"global"`.
+pub fn export_kind_name(k: ExportKind) -> str {
+    match k {
+        .Func => "function",
+        .Table => "table",
+        .Mem => "memory",
+        .Global => "global",
+    }
+}
+
+/// Maps `ImportDesc` to its `ExportKind`.
+pub fn import_desc_kind(d: ImportDesc) -> ExportKind {
+    match d {
+        .Func(_) => .Func,
+        .Table(_) => .Table,
+        .Mem(_) => .Mem,
+        .Global(_) => .Global,
+    }
+}
+
+/// JS API `WebAssembly.Module.exports(module)` entry (`{ name, kind }`).
+@derive(Eq, Show)
+pub struct ExportDescriptor {
+    pub name: str
+    pub kind: ExportKind
+    pub kind_str: str
+    pub idx: u32
+}
+
+/// JS API `WebAssembly.Module.imports(module)` entry (`{ module, name, kind }`).
+@derive(Eq, Show)
+pub struct ImportDescriptor {
+    pub module: str
+    pub name: str
+    pub kind: ExportKind
+    pub kind_str: str
+}
+
+/// Static introspection summary for a validated WebAssembly module.
+@derive(Eq, Show)
+pub struct ModuleInfo {
+    pub exports: Vec<ExportDescriptor>
+    pub imports: Vec<ImportDescriptor>
+    pub custom_section_names: Vec<str>
+    pub func_count: u32
+    pub has_start: bool
+}
+
+/// Implements `WebAssembly.validate(bytes)`: returns `true` iff `bytes` decodes
+/// and passes full WebAssembly validation. Never fails.
+pub fn validate_bytes(bytes: [u8]) -> bool {
+    (try compile(bytes)).is_ok()
+}
+
+/// Extracts `ModuleInfo` (exports, imports, custom sections) from a validated
+/// `CompiledModule`.
+pub fn inspect_module(m: CompiledModule) -> ModuleInfo {
+    let exports: Vec<ExportDescriptor> = Vec.with_capacity(m.exports.len())
+    for e in m.exports {
+        exports.push(ExportDescriptor {
+            name: e.name.clone(),
+            kind: e.kind,
+            kind_str: export_kind_name(e.kind),
+            idx: e.idx,
+        })
+    }
+
+    let imports: Vec<ImportDescriptor> = Vec.with_capacity(m.imports.len())
+    for imp in m.imports {
+        let kind = import_desc_kind(imp.desc)
+        imports.push(ImportDescriptor {
+            module: imp.module.clone(),
+            name: imp.name.clone(),
+            kind,
+            kind_str: export_kind_name(kind),
+        })
+    }
+
+    let custom_section_names: Vec<str> = Vec.with_capacity(m.customs.len())
+    for cs in m.customs {
+        custom_section_names.push(cs.name.clone())
+    }
+
+    ModuleInfo {
+        exports: move exports,
+        imports: move imports,
+        custom_section_names: move custom_section_names,
+        func_count: m.compiled_funcs.len().to_u32(),
+        has_start: m.start is .Some(_),
+    }
+}
+
+/// Validates raw `.wasm` bytes and returns their `ModuleInfo`.
+pub fn inspect_bytes(bytes: [u8]) -> ModuleInfo fails { Error } {
+    let cm = compile(bytes)?
+    inspect_module(cm)
+}
+
+/// Implements `WebAssembly.Module.customSections(module, sectionName)`.
+pub fn custom_sections(m: CompiledModule, section_name: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for cs in m.customs {
+        if cs.name == section_name {
+            let copy: Vec<u8> = Vec.with_capacity(cs.data.len())
+            for b in cs.data {
+                copy.push(b)
+            }
+            out.push(move copy)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// `JsModule`: reusable validated WebAssembly.Module handle
+// ---------------------------------------------------------------------------
+
+/// Reusable validated WebAssembly module handle matching `WebAssembly.Module`.
+/// Can be instantiated multiple times into the same or different `Store`s.
+pub struct JsModule {
+    priv bytes: Vec<u8>
+    pub info: ModuleInfo
+}
+
+/// Compiles and validates raw `.wasm` bytes into a reusable `JsModule`.
+pub fn JsModule.compile(bytes: [u8]) -> JsModule fails { Error } {
+    let cm = compile(bytes)?
+    let info = inspect_module(cm)
+    let saved: Vec<u8> = Vec.with_capacity(bytes.len())
+    for b in bytes {
+        saved.push(b)
+    }
+    JsModule { bytes: move saved, info: move info }
+}
+
+/// Returns the module's export descriptors (`WebAssembly.Module.exports`).
+pub fn JsModule.exports(m: JsModule) -> [ExportDescriptor] {
+    m.info.exports
+}
+
+/// Returns the module's import descriptors (`WebAssembly.Module.imports`).
+pub fn JsModule.imports(m: JsModule) -> [ImportDescriptor] {
+    m.info.imports
+}
+
+/// Returns all custom sections matching `section_name`
+/// (`WebAssembly.Module.customSections`).
+pub fn JsModule.custom_sections(m: JsModule, section_name: str) -> Vec<Vec<u8>> fails { Error } {
+    let cm = compile(m.bytes)?
+    custom_sections(cm, section_name)
+}
+
+/// Returns the validated module's raw `.wasm` bytes.
+pub fn JsModule.bytes(m: JsModule) -> [u8] {
+    m.bytes
+}
+
+// ---------------------------------------------------------------------------
+// `JsMemory`: WebAssembly.Memory handle backed by a Store memory address
+// ---------------------------------------------------------------------------
+
+/// Descriptor for `new WebAssembly.Memory({ initial, maximum })`.
+@derive(Copy, Eq, Show)
+pub struct JsMemoryDescriptor {
+    pub initial: u32
+    pub maximum: Option<u32> = .None
+}
+
+/// Handle to a linear memory allocated inside a `Store` (`WebAssembly.Memory`).
+@derive(Copy, Eq, Show)
+pub struct JsMemory {
+    pub mem_addr: u32
+}
+
+/// Allocates a new linear memory in `store` and returns its `JsMemory` handle.
+pub fn JsMemory.new(mut store: Store, desc: JsMemoryDescriptor) -> JsMemory fails { Error } {
+    let mem = Memory.new(desc.initial, desc.maximum)?
+    let addr = store.add_memory(move mem)
+    JsMemory { mem_addr: addr }
+}
+
+/// Wraps an existing `Store` memory address (e.g., from `Instance.memory_addr`).
+pub fn JsMemory.from_addr(addr: u32) -> JsMemory {
+    JsMemory { mem_addr: addr }
+}
+
+/// Returns the current page count of this memory (`64 KiB` pages).
+pub fn JsMemory.page_count(m: JsMemory, store: Store) -> u32 fails { Error } {
+    let idx = m.mem_addr.to_u64()
+    if idx >= store.memories.len() {
+        fail .Trap("WebAssembly.Memory: invalid memory handle")
+    }
+    store.memories[idx].page_count()
+}
+
+/// Returns the current byte length (`memory.buffer.byteLength`).
+pub fn JsMemory.byte_length(m: JsMemory, store: Store) -> u64 fails { Error } {
+    let idx = m.mem_addr.to_u64()
+    if idx >= store.memories.len() {
+        fail .Trap("WebAssembly.Memory: invalid memory handle")
+    }
+    store.memories[idx].data.len()
+}
+
+/// Grows the memory by `delta_pages` (`WebAssembly.Memory.prototype.grow`).
+/// Returns the previous page count, or fails with `.Trap` if growth exceeds
+/// the maximum or the 65536-page Wasm limit (matching JS `RangeError`).
+pub fn JsMemory.grow(m: JsMemory, mut store: Store, delta_pages: u32) -> u32 fails { Error } {
+    let idx = m.mem_addr.to_u64()
+    if idx >= store.memories.len() {
+        fail .Trap("WebAssembly.Memory.grow: invalid memory handle")
+    }
+    let prev = store.memories[idx].grow(delta_pages)
+    if prev < 0 {
+        fail .Trap("WebAssembly.Memory.grow: failed to grow memory")
+    }
+    prev.cast_unsigned()
+}
+
+/// Returns a full byte snapshot of the linear memory (`memory.buffer`).
+pub fn JsMemory.buffer_bytes(m: JsMemory, store: Store) -> Vec<u8> fails { Error } {
+    let idx = m.mem_addr.to_u64()
+    if idx >= store.memories.len() {
+        fail .Trap("WebAssembly.Memory.buffer: invalid memory handle")
+    }
+    let src = store.memories[idx].data
+    let out = Vec.zeroed_u8(src.len())
+    if !src.is_empty() {
+        out.copy_from_slice(0, src, 0, src.len())
+    }
+    out
+}
+
+/// Reads a bounded byte range from the linear memory.
+pub fn JsMemory.read_bytes(m: JsMemory, store: Store, offset: u64, len: u64) -> Vec<u8> fails { Error } {
+    let idx = m.mem_addr.to_u64()
+    if idx >= store.memories.len() {
+        fail .Trap("WebAssembly.Memory.read_bytes: invalid memory handle")
+    }
+    let src = store.memories[idx].data
+    if offset > src.len() || len > src.len() - offset {
+        fail .Trap("WebAssembly.Memory.read_bytes: out of bounds")
+    }
+    let out = Vec.zeroed_u8(len)
+    if len > 0 {
+        out.copy_from_slice(0, src, offset, len)
+    }
+    out
+}
+
+/// Writes `bytes` into the linear memory starting at `offset`.
+pub fn JsMemory.write_bytes(m: JsMemory, mut store: Store, offset: u64, bytes: [u8]) fails { Error } {
+    let idx = m.mem_addr.to_u64()
+    if idx >= store.memories.len() {
+        fail .Trap("WebAssembly.Memory.write_bytes: invalid memory handle")
+    }
+    let mem_len = store.memories[idx].data.len()
+    if offset > mem_len || bytes.len() > mem_len - offset {
+        fail .Trap("WebAssembly.Memory.write_bytes: out of bounds")
+    }
+    if !bytes.is_empty() {
+        store.memories[idx].data.copy_from_slice(offset, bytes, 0, bytes.len())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `JsTable`: WebAssembly.Table handle backed by a Store table address
+// ---------------------------------------------------------------------------
+
+/// Descriptor for `new WebAssembly.Table({ element, initial, maximum })`.
+@derive(Copy, Eq, Show)
+pub struct JsTableDescriptor {
+    pub element: ValType = .FuncRef
+    pub initial: u32
+    pub maximum: Option<u32> = .None
+}
+
+/// Handle to a function/extern reference table inside a `Store` (`WebAssembly.Table`).
+@derive(Copy, Eq, Show)
+pub struct JsTable {
+    pub table_addr: u32
+}
+
+/// Allocates a new table in `store` and returns its `JsTable` handle.
+pub fn JsTable.new(mut store: Store, desc: JsTableDescriptor) -> JsTable fails { Error } {
+    if !desc.element.is_ref() {
+        fail .Validate("WebAssembly.Table: element must be funcref or externref")
+    }
+    if desc.maximum is .Some(mx) {
+        if mx < desc.initial {
+            fail .Validate("WebAssembly.Table: maximum smaller than initial")
+        }
+    }
+    let tbl = Table.new(TableType {
+        elem_type: desc.element,
+        limits: Limits { min: desc.initial, max: desc.maximum },
+    })
+    let addr = store.add_table(move tbl)
+    JsTable { table_addr: addr }
+}
+
+/// Wraps an existing `Store` table address (e.g., from `Instance.table_addr`).
+pub fn JsTable.from_addr(addr: u32) -> JsTable {
+    JsTable { table_addr: addr }
+}
+
+/// Returns the current table length (`table.length`).
+pub fn JsTable.length(t: JsTable, store: Store) -> u32 fails { Error } {
+    let idx = t.table_addr.to_u64()
+    if idx >= store.tables.len() {
+        fail .Trap("WebAssembly.Table.length: invalid table handle")
+    }
+    store.tables[idx].size()
+}
+
+/// Reads element `index` (`WebAssembly.Table.prototype.get`).
+pub fn JsTable.get(t: JsTable, store: Store, index: u32) -> Val fails { Error } {
+    let idx = t.table_addr.to_u64()
+    if idx >= store.tables.len() {
+        fail .Trap("WebAssembly.Table.get: invalid table handle")
+    }
+    let tbl = store.tables[idx]
+    let slot = index.to_u64()
+    if slot >= tbl.elements.len() {
+        fail .Trap("WebAssembly.Table.get: index out of bounds")
+    }
+    Val.from_raw_scalar(tbl.elem_type, tbl.elements[slot])
+}
+
+/// Writes `val` at `index` (`WebAssembly.Table.prototype.set`).
+pub fn JsTable.set(t: JsTable, mut store: Store, index: u32, val: Val) fails { Error } {
+    let idx = t.table_addr.to_u64()
+    if idx >= store.tables.len() {
+        fail .Trap("WebAssembly.Table.set: invalid table handle")
+    }
+    let elem_ty = store.tables[idx].elem_type
+    if val.val_type() != elem_ty {
+        fail .Trap("WebAssembly.Table.set: element type mismatch")
+    }
+    let slot = index.to_u64()
+    if slot >= store.tables[idx].elements.len() {
+        fail .Trap("WebAssembly.Table.set: index out of bounds")
+    }
+    store.tables[idx].elements[slot] = val.to_raw_scalar()
+}
+
+/// Grows the table by `delta` elements initialized to `init_val`
+/// (`WebAssembly.Table.prototype.grow`). Returns previous length.
+pub fn JsTable.grow(t: JsTable, mut store: Store, delta: u32, init_val: Val) -> u32 fails { Error } {
+    let idx = t.table_addr.to_u64()
+    if idx >= store.tables.len() {
+        fail .Trap("WebAssembly.Table.grow: invalid table handle")
+    }
+    let elem_ty = store.tables[idx].elem_type
+    if init_val.val_type() != elem_ty {
+        fail .Trap("WebAssembly.Table.grow: element type mismatch")
+    }
+    let prev = store.tables[idx].grow(init_val.to_raw_scalar(), delta)
+    if prev < 0 {
+        fail .Trap("WebAssembly.Table.grow: failed to grow table")
+    }
+    prev.cast_unsigned()
+}
+
+// ---------------------------------------------------------------------------
+// `JsGlobal`: WebAssembly.Global handle backed by a Store global address
+// ---------------------------------------------------------------------------
+
+/// Descriptor for `new WebAssembly.Global({ value, mutable }, init)`.
+@derive(Copy, Eq, Show)
+pub struct JsGlobalDescriptor {
+    pub value: ValType
+    pub mutable: bool = false
+}
+
+/// Handle to a global variable allocated inside a `Store` (`WebAssembly.Global`).
+@derive(Copy, Eq, Show)
+pub struct JsGlobal {
+    pub global_addr: u32
+}
+
+/// Allocates a new global in `store` initialized to `init_val`.
+pub fn JsGlobal.new(mut store: Store, desc: JsGlobalDescriptor, init_val: Val) -> JsGlobal fails { Error } {
+    if init_val.val_type() != desc.value {
+        fail .Validate("WebAssembly.Global: initial value type mismatch")
+    }
+    let addr = store.add_global(Global.new(GlobalType { val_type: desc.value, mutable: desc.mutable }, init_val))
+    JsGlobal { global_addr: addr }
+}
+
+/// Reads the current value of the global (`global.value`).
+pub fn JsGlobal.get(g: JsGlobal, store: Store) -> Val fails { Error } {
+    let idx = g.global_addr.to_u64()
+    if idx >= store.globals.len() {
+        fail .Trap("WebAssembly.Global.get: invalid global handle")
+    }
+    store.globals[idx].get()
+}
+
+/// Updates a mutable global (`global.value = v`). Traps if immutable or wrong type.
+pub fn JsGlobal.set(g: JsGlobal, mut store: Store, val: Val) fails { Error } {
+    let idx = g.global_addr.to_u64()
+    if idx >= store.globals.len() {
+        fail .Trap("WebAssembly.Global.set: invalid global handle")
+    }
+    store.globals[idx].set(val)?
+}
+
+// ---------------------------------------------------------------------------
+// `JsImports` builder & `instantiate_with_imports`
+// ---------------------------------------------------------------------------
+
+/// Ergonomic builder for constructing JS `importObject` bindings.
+pub struct JsImports {
+    pub entries: Vec<HostImport>
+}
+
+pub fn JsImports.new() -> JsImports {
+    JsImports { entries: [] }
+}
+
+pub fn JsImports.add_func(
+    mut imp: JsImports,
+    module: str,
+    name: str,
+    move params: Vec<ValType>,
+    move results: Vec<ValType>,
+    cb: fn(mut Store, [Val]) -> Result<Vec<Val>, Error>,
+) {
+    imp.entries.push(HostImport.func(module, name, move params, move results, cb))
+}
+
+pub fn JsImports.add_dispatch_func(
+    mut imp: JsImports,
+    module: str,
+    name: str,
+    move params: Vec<ValType>,
+    move results: Vec<ValType>,
+    host_id: u32,
+) {
+    imp.entries.push(HostImport.host_dispatch(module, name, move params, move results, host_id))
+}
+
+pub fn JsImports.add_memory(mut imp: JsImports, module: str, name: str, mem: JsMemory) {
+    imp.entries.push(HostImport.memory(module, name, mem.mem_addr))
+}
+
+pub fn JsImports.add_table(mut imp: JsImports, module: str, name: str, tbl: JsTable) {
+    imp.entries.push(HostImport.table(module, name, tbl.table_addr))
+}
+
+pub fn JsImports.add_global(mut imp: JsImports, module: str, name: str, glob: JsGlobal) {
+    imp.entries.push(HostImport.global(module, name, glob.global_addr))
+}
+
+/// Instantiates a validated `JsModule` with the provided `JsImports`
+/// (`new WebAssembly.Instance(module, importObject)`).
+pub fn instantiate_with_imports(
+    mut store: Store,
+    mod: JsModule,
+    move imports: JsImports,
+) -> Instance fails { Error } {
+    let cm = compile(mod.bytes)?
+    instantiate(mut store, move cm, move imports.entries)?
+}
+
+/// Instantiates a validated `JsModule` with a stateful host callback dispatcher
+/// (for JS closures bound via `HostImport.host_dispatch`).
+pub fn instantiate_with_imports_and_host(
+    mut store: Store,
+    mod: JsModule,
+    move imports: JsImports,
+    host: (mut Store, u32, [Val]) -> Result<Vec<Val>, Error> from {},
+) -> Instance fails { Error } {
+    let cm = compile(mod.bytes)?
+    instantiate_with_host(mut store, move cm, move imports.entries, host)?
+}
+
+/// Implements `WebAssembly.instantiate(bytes, importObject)` returning both the
+/// reusable `JsModule` and live `Instance`.
+pub fn instantiate_bytes_with_imports(
+    mut store: Store,
+    bytes: [u8],
+    move imports: JsImports,
+) -> (JsModule, Instance) fails { Error } {
+    let jm = JsModule.compile(bytes)?
+    let cm = compile(bytes)?
+    let inst = instantiate(mut store, move cm, move imports.entries)?
+    (move jm, move inst)
+}
+
+/// Coerces an IEEE-754 JS `Number` to a WebAssembly `Val` following WebAssembly JS API
+/// `ToWebAssemblyValue` (`i32` uses ToInt32 wrapping, `f32`/`f64` convert directly;
+/// `i64`/`v128` fail since JS requires BigInt / throws TypeError).
+@overflow(wrap)
+pub fn js_number_to_val(ty: ValType, num: f64) -> Val fails { Error } {
+    match ty {
+        .I32 => {
+            if num.is_nan() || num.is_infinite() || num == 0.0 {
+                .I32(0)
+            } else {
+                let trunc = num.trunc()
+                let m = trunc % 4294967296.0
+                let adj = if m < 0.0 { m + 4294967296.0 } else { m }
+                .I32(adj.to_u32().cast_signed())
+            }
+        },
+        .F32 => .F32(num.to_f32()),
+        .F64 => .F64(num),
+        .I64 => fail .Host("WebAssembly JS API: i64 requires BigInt, not Number"),
+        .V128 => fail .Host("WebAssembly JS API: v128 cannot be passed across JS boundary"),
+        .FuncRef | .ExternRef => fail .Host("WebAssembly JS API: reference type cannot be coerced from Number"),
+    }
+}
+
+/// Converts a WebAssembly `Val` to a JS `Number` following WebAssembly JS API
+/// `ToJSValue` (`i32`/`f32`/`f64` -> `f64`).
+pub fn val_to_js_number(v: Val) -> f64 fails { Error } {
+    match v {
+        .I32(x) => x.to_f64(),
+        .F32(x) => x.to_f64(),
+        .F64(x) => x,
+        .I64(_) => fail .Host("WebAssembly JS API: i64 converts to BigInt, not Number"),
+        .V128(_) => fail .Host("WebAssembly JS API: v128 cannot be exposed to JS"),
+        .FuncRef(_) | .ExternRef(_) => fail .Host("WebAssembly JS API: reference value is not a Number"),
+    }
+}
