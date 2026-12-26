@@ -667,3 +667,347 @@ pub fn bench_automation_cdp_eval_roundtrip(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+// ---------------------------------------------------------------------------
+// Wave 4L: Live CDP CSS/DOM/AX/Page, MCP 11 Tools & 1,000-Node Benchmarks
+// ---------------------------------------------------------------------------
+
+priv fn make_1000_node_automation_html() -> str {
+    let buf = std.bytes.Bytes.with_capacity(48 * 1024)
+    buf.push_str("<!doctype html><html><head><title>1000-Node Automation</title><style>body{margin:0;font-size:16px;}.item{display:block;padding:6px;margin-bottom:4px;}.lbl{font-weight:bold;}#target-item{display:block;padding:6px;margin-bottom:4px;}</style></head><body><main>")
+    for i in 0..200u64 {
+        if i == 100 {
+            buf.push_str("<div id=\"target-item\" class=\"item\"><span class=\"lbl\">Target</span><p id=\"target-text\">Target content</p></div>")
+        } else if i == 101 {
+            buf.push_str("<div id=\"after-item\" class=\"item\"><span class=\"lbl\">After</span><p>After content</p></div>")
+        } else {
+            buf.push_str("<div class=\"item\"><span class=\"lbl\">Item ")
+            buf.push_u64(i)
+            buf.push_str("</span><p>Body ")
+            buf.push_u64(i)
+            buf.push_str("</p></div>")
+        }
+    }
+    buf.push_str("</main></body></html>")
+    buf.to_str() ?? ""
+}
+
+test "w4l CDP CSS, DOM, Accessibility.getFullAXTree, and Page.getLayoutMetrics incremental round-trip" {
+    let pool = SessionPool.new()
+    let r_create = parse_json_or_fail(handle_cdp_json(
+        mut pool,
+        "{\"id\":1,\"method\":\"Target.createTarget\",\"params\":{\"url\":\"https://w4l.test/\",\"width\":1280,\"height\":720}}",
+    ))
+    let sid = match r_create.get_view("result") {
+        .Some(res) => val_opt_str(res, "sessionId") ?? ""
+        .None => ""
+    }
+    assert !sid.is_empty()
+
+    let html_lit = std.json.encode(sample_rich_html())
+    let r_set = parse_json_or_fail(handle_cdp_json(
+        mut pool,
+        "{\"id\":2,\"sessionId\":\"$sid\",\"method\":\"Page.setDocumentContent\",\"params\":{\"html\":$html_lit,\"url\":\"https://w4l.test/\"}}",
+    ))
+    assert r_set.get_view("error").is_none()
+
+    // Query #status nodeId
+    let r_q = parse_json_or_fail(handle_cdp_json(
+        mut pool,
+        "{\"id\":3,\"sessionId\":\"$sid\",\"method\":\"DOM.querySelector\",\"params\":{\"selector\":\"#status\"}}",
+    ))
+    let status_nid = match r_q.get_view("result") {
+        .Some(res) => val_opt_u64(res, "nodeId") ?? 0
+        .None => 0
+    }
+    assert status_nid > 0
+
+    // 1. CSS.getComputedStyleForNode
+    let r_cs1 = parse_json_or_fail(handle_cdp_json(
+        mut pool,
+        "{\"id\":4,\"sessionId\":\"$sid\",\"method\":\"CSS.getComputedStyleForNode\",\"params\":{\"nodeId\":$status_nid}}",
+    ))
+    let cs1_s = r_cs1.encode()
+    assert cs1_s.contains("\"name\":\"display\",\"value\":\"block\"")
+    assert cs1_s.contains("\"name\":\"width\",\"value\":\"400px\"")
+    assert cs1_s.contains("\"name\":\"padding-top\",\"value\":\"10px\"")
+
+    let .Some(bm_before) = pool.get_box_model(sid, html.NodeId { raw: status_nid.to_u32() }) else {
+        assert false
+        return
+    }
+
+    // 2. CSS.setStyleTexts (inline edit -> incremental restyle + FragmentTree relayout)
+    let r_edit = parse_json_or_fail(handle_cdp_json(
+        mut pool,
+        "{\"id\":5,\"sessionId\":\"$sid\",\"method\":\"CSS.setStyleTexts\",\"params\":{\"edits\":[{\"nodeId\":$status_nid,\"text\":\"padding: 24px; color: #ef4444;\"}]}}",
+    ))
+    let edit_s = r_edit.encode()
+    assert r_edit.get_view("error").is_none()
+    assert edit_s.contains("\"incrementalStyle\":true")
+    assert edit_s.contains("\"incrementalLayout\":true")
+    assert edit_s.contains("\"fullRebuilds\":0")
+
+    let r_cs2 = parse_json_or_fail(handle_cdp_json(
+        mut pool,
+        "{\"id\":6,\"sessionId\":\"$sid\",\"method\":\"CSS.getComputedStyleForNode\",\"params\":{\"nodeId\":$status_nid}}",
+    ))
+    let cs2_s = r_cs2.encode()
+    assert cs2_s.contains("\"name\":\"padding-top\",\"value\":\"24px\"")
+    assert cs2_s.contains("\"name\":\"color\",\"value\":\"rgb(239, 68, 68)\"")
+
+    let .Some(bm_after) = pool.get_box_model(sid, html.NodeId { raw: status_nid.to_u32() }) else {
+        assert false
+        return
+    }
+    assert std.f32.abs((bm_after.height - bm_before.height) - 28.0) < 0.5
+
+    // 3. CSS.setStyleTexts stylesheet rule splice (`styleSheetId: "0"`, `ruleIndex: 4` -> `.card`)
+    let r_rule = parse_json_or_fail(handle_cdp_json(
+        mut pool,
+        "{\"id\":7,\"sessionId\":\"$sid\",\"method\":\"CSS.setStyleTexts\",\"params\":{\"edits\":[{\"styleSheetId\":\"0\",\"ruleIndex\":4,\"property\":\"width\",\"value\":\"520px\"}]}}",
+    ))
+    assert r_rule.get_view("error").is_none()
+    assert r_rule.encode().contains("\"fullRebuilds\":0")
+    let .Some(bm_wide) = pool.get_box_model(sid, html.NodeId { raw: status_nid.to_u32() }) else {
+        assert false
+        return
+    }
+    // `box-sizing: content-box` with `padding: 24px` => content_width=520, border-box width=568
+    assert std.f32.abs(bm_wide.content_width - 520.0) < 0.5
+    assert std.f32.abs(bm_wide.width - 568.0) < 0.5
+
+    // 4. DOM.setAttributeValue & DOM.setNodeValue (incremental)
+    let r_attr = parse_json_or_fail(handle_cdp_json(
+        mut pool,
+        "{\"id\":8,\"sessionId\":\"$sid\",\"method\":\"DOM.setAttributeValue\",\"params\":{\"nodeId\":$status_nid,\"name\":\"data-state\",\"value\":\"ready\"}}",
+    ))
+    assert r_attr.get_view("error").is_none()
+
+    let r_val = parse_json_or_fail(handle_cdp_json(
+        mut pool,
+        "{\"id\":9,\"sessionId\":\"$sid\",\"method\":\"DOM.setNodeValue\",\"params\":{\"nodeId\":$status_nid,\"value\":\"live-updated\"}}",
+    ))
+    assert r_val.get_view("error").is_none()
+    let .Some(stats_after_val) = pool.last_frame_stats(sid) else { assert false; return }
+    assert stats_after_val.incremental_layout
+    assert stats_after_val.full_rebuilds == 0
+
+    let r_outer = parse_json_or_fail(handle_cdp_json(
+        mut pool,
+        "{\"id\":10,\"sessionId\":\"$sid\",\"method\":\"DOM.getOuterHTML\",\"params\":{\"nodeId\":$status_nid}}",
+    ))
+    let outer_s = r_outer.encode()
+    assert outer_s.contains("data-state")
+    assert outer_s.contains("live-updated")
+
+    // 5. Accessibility.getFullAXTree
+    let r_ax = parse_json_or_fail(handle_cdp_json(
+        mut pool,
+        "{\"id\":11,\"sessionId\":\"$sid\",\"method\":\"Accessibility.getFullAXTree\",\"params\":{}}",
+    ))
+    let ax_s = r_ax.encode()
+    assert r_ax.get_view("error").is_none()
+    assert ax_s.contains("\"@e1\"")
+    assert ax_s.contains("\"role\":{\"type\":\"role\",\"value\":\"heading\"}")
+    assert ax_s.contains("Welcome to Blood")
+    assert ax_s.contains("\"bounds\":{")
+
+    // 6. Page.getLayoutMetrics
+    let r_lm = parse_json_or_fail(handle_cdp_json(
+        mut pool,
+        "{\"id\":12,\"sessionId\":\"$sid\",\"method\":\"Page.getLayoutMetrics\",\"params\":{}}",
+    ))
+    let lm_s = r_lm.encode()
+    assert r_lm.get_view("error").is_none()
+    assert lm_s.contains("\"layoutViewport\":")
+    assert lm_s.contains("\"clientWidth\":1280")
+    assert lm_s.contains("\"clientHeight\":720")
+    assert lm_s.contains("\"contentSize\":")
+    assert lm_s.contains("\"cssLayoutViewport\":")
+}
+
+test "w4l MCP exposes 11 built-in tools including browser_set_style, browser_query_selector, browser_get_layout_metrics" {
+    let pool = SessionPool.new()
+
+    // 1. tools/list has exactly 11 tools
+    let r_list = parse_json_or_fail(handle_mcp_json(
+        mut pool,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}",
+    ))
+    let tool_count = match r_list.get_view("result") {
+        .Some(res) => match res.get_view("tools") {
+            .Some(arr) => arr.len()
+            .None => 0
+        }
+        .None => 0
+    }
+    assert tool_count == 11
+    let list_s = r_list.encode()
+    assert list_s.contains("browser_set_style")
+    assert list_s.contains("browser_query_selector")
+    assert list_s.contains("browser_get_layout_metrics")
+
+    // 2. Open page
+    let html_lit = std.json.encode(sample_rich_html())
+    let _ = handle_mcp_json(
+        mut pool,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_open_html\",\"arguments\":{\"url\":\"https://mcp-w4l.test/\",\"html\":$html_lit,\"width\":1024,\"height\":640}}}",
+    )
+
+    // 3. browser_query_selector (single + all)
+    let r_q1 = parse_json_or_fail(handle_mcp_json(
+        mut pool,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_query_selector\",\"arguments\":{\"selector\":\"#status\"}}}",
+    ))
+    assert r_q1.encode().contains("\"isError\":false")
+    assert r_q1.encode().contains("idle")
+
+    let r_qall = parse_json_or_fail(handle_mcp_json(
+        mut pool,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_query_selector\",\"arguments\":{\"selector\":\"li\",\"all\":true}}}",
+    ))
+    assert r_qall.encode().contains("\"isError\":false")
+    assert r_qall.encode().contains("\\\"count\\\":4")
+
+    // 4. browser_set_style (incremental)
+    let r_style = parse_json_or_fail(handle_mcp_json(
+        mut pool,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_set_style\",\"arguments\":{\"selector\":\"#status\",\"property\":\"padding-top\",\"value\":\"30px\"}}}",
+    ))
+    let st_s = r_style.encode()
+    assert st_s.contains("\"isError\":false")
+    assert st_s.contains("incremental_layout\\\":true")
+    assert st_s.contains("full_rebuilds\\\":0")
+
+    // 5. browser_get_layout_metrics
+    let r_metrics = parse_json_or_fail(handle_mcp_json(
+        mut pool,
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_get_layout_metrics\",\"arguments\":{}}}",
+    ))
+    let m_s = r_metrics.encode()
+    assert m_s.contains("\"isError\":false")
+    assert m_s.contains("1024")
+    assert m_s.contains("640")
+    assert m_s.contains("frame_stats")
+    assert m_s.contains("reused_subtrees")
+}
+
+test "w4l SessionPool multi-page isolation with incremental click, type, style, and attribute mutations" {
+    let pool = SessionPool.new()
+    let p1 = pool.create_page("https://p1.test/")
+    let p2 = pool.create_page("https://p2.test/")
+    assert pool.load_html(p1, "https://p1.test/", sample_rich_html())
+    assert pool.load_html(p2, "https://p2.test/", sample_rich_html())
+
+    // Mutate style on p1 incrementally; verify p2 is completely isolated
+    let .Some(s1) = pool.set_style(p1, "#status", StyleEdit { property: "padding-top", value: "32px" }) else {
+        assert false
+        return
+    }
+    assert s1.incremental_style
+    assert s1.incremental_layout
+    assert s1.full_rebuilds == 0
+    assert s1.reused_subtrees > 0
+
+    let .Some(n1) = pool.query_selector(p1, "#status") else { assert false; return }
+    let .Some(n2) = pool.query_selector(p2, "#status") else { assert false; return }
+    let .Some(m1) = pool.get_computed_style(p1, n1) else { assert false; return }
+    let .Some(m2) = pool.get_computed_style(p2, n2) else { assert false; return }
+    assert m1.lookup("padding-top") == .Some("32px")
+    assert m2.lookup("padding-top") == .Some("10px")
+
+    // Incremental checkbox click, attribute mutation, and in-place text mutation on p1
+    assert pool.click_selector(p1, "#agree")
+    let .Some(st_chk) = pool.last_frame_stats(p1) else { assert false; return }
+    assert st_chk.incremental_layout
+    assert st_chk.full_rebuilds == 0
+
+    let .Some(st_attr) = pool.set_attribute(p1, n1, "data-flag", "on") else { assert false; return }
+    assert st_attr.incremental_layout
+    assert st_attr.full_rebuilds == 0
+
+    let .Some(st_val) = pool.set_node_value(p1, n1, "direct-inc") else { assert false; return }
+    assert st_val.incremental_layout
+    assert st_val.full_rebuilds == 0
+
+    // Click handler mutating class/style via JS runs 100% incrementally (no new arena node allocated)
+    let p3 = pool.create_page("https://p3.test/")
+    assert pool.load_html(
+        p3,
+        "https://p3.test/",
+        """
+        <!doctype html><html><head><style>.box{padding:8px;}.box.hot{padding:24px;}</style></head><body>
+        <button id="b" type="button">Go</button><div id="x" class="box">Box</div>
+        <input id="inp" type="text" value="">
+        <script>
+          document.getElementById("b").addEventListener("click", function() {
+            document.getElementById("x").setAttribute("class", "box hot");
+          });
+          document.getElementById("inp").addEventListener("input", function() {
+            document.getElementById("x").setAttribute("style", "padding-top: 30px;");
+          });
+        </script></body></html>
+        """,
+    )
+    assert pool.click_selector(p3, "#b")
+    let .Some(st_click) = pool.last_frame_stats(p3) else { assert false; return }
+    assert st_click.incremental_layout
+    assert st_click.full_rebuilds == 0
+
+    assert pool.type_text(p3, "#inp", "neo")
+    let .Some(st_type) = pool.last_frame_stats(p3) else { assert false; return }
+    assert st_type.incremental_layout
+    assert st_type.full_rebuilds == 0
+
+    // Structural click on p1 (JS textContent allocates a new text node) seamlessly updates p1 without affecting p2
+    assert pool.click_selector(p1, "#go-btn")
+    let .Some(o1) = pool.get_outer_html(p1, n1) else { assert false; return }
+    assert o1.contains("clicked:1")
+
+    // Page 2 status text remains untouched
+    let .Some(o2) = pool.get_outer_html(p2, n2) else { assert false; return }
+    assert o2.contains("idle")
+}
+
+pub fn bench_automation_cdp_full_reload_1000(mut b: std.perf.Bencher) -> u64 {
+    let pool = SessionPool.new()
+    let sid = pool.create_page("https://bench.test/")
+    let html_src = make_1000_node_automation_html()
+    let _ = pool.load_html(sid, "https://bench.test/", html_src)
+    let target = pool.query_selector(sid, "#target-item") ?? html.ROOT_NODE
+    let html_lit = std.json.encode(html_src)
+    let reload_req = "{\"id\":1,\"sessionId\":\"$sid\",\"method\":\"Page.setDocumentContent\",\"params\":{\"html\":$html_lit,\"url\":\"https://bench.test/\"}}"
+    let acc: u64 = 0
+    while b.step() {
+        let _ = handle_cdp_json(mut pool, reload_req)
+        let h = match pool.get_box_model(sid, target) {
+            .Some(bm) => bm.height.to_u64()
+            .None => 1u64
+        }
+        acc = acc.wrapping_add(h | 1u64)
+    }
+    acc
+}
+
+pub fn bench_automation_cdp_style_mutation_1000(mut b: std.perf.Bencher) -> u64 {
+    let pool = SessionPool.new()
+    let sid = pool.create_page("https://bench.test/")
+    let _ = pool.load_html(sid, "https://bench.test/", make_1000_node_automation_html())
+    let target = pool.query_selector(sid, "#target-item") ?? html.ROOT_NODE
+    let nid_u64 = target.raw.to_u64()
+    let req_a = "{\"id\":1,\"sessionId\":\"$sid\",\"method\":\"CSS.setStyleTexts\",\"params\":{\"edits\":[{\"nodeId\":$nid_u64,\"property\":\"padding-top\",\"value\":\"22px\"}]}}"
+    let req_b = "{\"id\":2,\"sessionId\":\"$sid\",\"method\":\"CSS.setStyleTexts\",\"params\":{\"edits\":[{\"nodeId\":$nid_u64,\"property\":\"padding-top\",\"value\":\"6px\"}]}}"
+    let on = false
+    let acc: u64 = 0
+    while b.step() {
+        on = !on
+        let _ = handle_cdp_json(mut pool, if on { req_a } else { req_b })
+        let h = match pool.get_box_model(sid, target) {
+            .Some(bm) => bm.height.to_u64()
+            .None => 1u64
+        }
+        acc = acc.wrapping_add(h | 1u64)
+    }
+    acc
+}

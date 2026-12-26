@@ -1916,3 +1916,270 @@ pub fn bench_browser_tab_rerender_incremental_headless_frag_1500(mut b: std.perf
     }
     acc
 }
+
+// ---------------------------------------------------------------------------
+// Wave 4L: IncrementalLayoutState + CSSOM DeclBlock/RuleIndex Splice Tests
+// ---------------------------------------------------------------------------
+
+priv fn make_w4l_1000_node_page() -> (str, str) {
+    let sheet = """
+        body { margin: 0; font-size: 16px; }
+        .row { display: block; padding: 6px; margin-bottom: 4px; background: #1e293b; }
+        #target-row { display: block; padding: 6px; margin-bottom: 4px; background: #0f172a; }
+        .lbl { font-weight: bold; }
+        .txt { margin: 0; }
+        .unused-w4l { padding: 12px; }
+    """
+    let sb = std.bytes.Bytes.with_capacity(32 * 1024)
+    sb.push_str("<!doctype html><html><head><title>W4L 1000</title></head><body><main id=\"root\">")
+    // 200 rows x 5 nodes each (div + span + text + p + text) = 1,000+ DOM nodes
+    for i in 0..200u64 {
+        if i == 100 {
+            sb.push_str("<div id=\"target-row\" class=\"row\"><span class=\"lbl\">Target</span><p id=\"target-p\" class=\"txt\">Target item text</p></div>")
+        } else if i == 101 {
+            sb.push_str("<div id=\"after-row\" class=\"row\"><span class=\"lbl\">After</span><p class=\"txt\">Following item text</p></div>")
+        } else {
+            sb.push_str("<div class=\"row\"><span class=\"lbl\">Row ")
+            sb.push_u64(i)
+            sb.push_str("</span><p class=\"txt\">Body text ")
+            sb.push_u64(i)
+            sb.push_str("</p></div>")
+        }
+    }
+    sb.push_str("</main></body></html>")
+    (sb.to_str() ?? "<html><body></body></html>", sheet)
+}
+
+test "w4l apply_inline_style_mutation matches full reload bit-for-bit and updates computed styles" {
+    let pair = make_s19_large_page(80)
+    let page_html = pair.0
+    let ext_css = pair.1
+    let url = web_cap.Url.parse("https://example.org/w4l-inline")?
+
+    let inc = State.new(860.0, true)
+    inc.commit_page_with_sheets(url, page_html.clone(), [ext_css.clone()], true, 0)
+
+    let full = State.new(860.0, true)
+    full.commit_page_with_sheets(url, page_html.clone(), [ext_css.clone()], true, 0)
+
+    let .Some(target) = inc.tabs[0].dom.get_element_by_id("target-card") else { assert false; return }
+    let .Some(target_f) = full.tabs[0].dom.get_element_by_id("target-card") else { assert false; return }
+    let .Some(paint_card) = inc.tabs[0].dom.get_element_by_id("paint-card") else { assert false; return }
+    let .Some(paint_card_f) = full.tabs[0].dom.get_element_by_id("paint-card") else { assert false; return }
+
+    // 1. Shorthand inline-style mutation (`padding: 24px`) via css.DeclBlock + IncrementalLayoutState
+    let st1 = inc.apply_inline_style_mutation(target, "padding", "24px")
+    assert st1.incremental_style
+    assert st1.incremental_layout
+    assert st1.full_rebuilds == 0
+    assert st1.reused_subtrees >= 50
+    assert st1.relaid_out_blocks > 0
+    assert inc.last_frame_stats() == st1
+    assert inc.tabs[0].last_frame_stats() == st1
+
+    let cmap = inc.get_computed_style_map(target)
+    assert cmap.lookup("padding-top") == .Some("24px")
+    assert cmap.lookup("padding-bottom") == .Some("24px")
+    assert cmap.lookup("display") == .Some("block")
+
+    let st_attr = match inc.tabs[0].dom.nodes[target.index()].kind {
+        .Element(el) => el.attr("style") ?? ""
+        _ => ""
+    }
+    full.tabs[0].dom.set_element_attr(target_f, "style", st_attr)
+    full.relayout_active()
+    assert_tabs_render_equal(inc.tabs[0], full.tabs[0])
+
+    // 2. Paint-only inline mutation (`color: #ef4444`) -> 0 relaid out blocks
+    let st2 = inc.apply_inline_style_mutation(paint_card, "color", "#ef4444")
+    assert st2.incremental_style
+    assert st2.incremental_layout
+    assert st2.full_rebuilds == 0
+    assert st2.relaid_out_blocks == 0
+    assert st2.paint_only_skips >= 1
+    assert inc.get_computed_style_map(paint_card).lookup("color") == .Some("rgb(239, 68, 68)")
+
+    let pc_attr = match inc.tabs[0].dom.nodes[paint_card.index()].kind {
+        .Element(el) => el.attr("style") ?? ""
+        _ => ""
+    }
+    full.tabs[0].dom.set_element_attr(paint_card_f, "style", pc_attr)
+    full.relayout_active()
+    assert_tabs_render_equal(inc.tabs[0], full.tabs[0])
+
+    // 3. Remove property via empty value -> bit-exact revert
+    let st3 = inc.apply_inline_style_mutation(target, "padding", "")
+    assert st3.incremental_style
+    assert st3.incremental_layout
+    assert st3.full_rebuilds == 0
+    let _ = remove_dom_attr_in_place(mut full.tabs[0].dom, target_f, "style")
+    full.relayout_active()
+    assert_tabs_render_equal(inc.tabs[0], full.tabs[0])
+}
+
+test "w4l apply_stylesheet_rule_mutation splices RuleIndex in place and matches full reload bit-for-bit" {
+    let html_src = """
+        <!doctype html>
+        <html><head><title>Rule Splice</title></head><body>
+        <div id="a" class="card"><p>Alpha</p></div>
+        <div id="b" class="card"><p>Beta</p></div>
+        <div id="c" class="solo"><p>Solo</p></div>
+        </body></html>
+    """
+    let initial_css = """
+        .card { padding: 8px; background: #1e293b; margin-bottom: 6px; }
+        .solo { padding: 10px; color: #e2e8f0; }
+        .unused-rule { margin: 20px; }
+    """
+    let expected_css = """
+        .card { padding: 24px; background: #1e293b; margin-bottom: 6px; }
+        .solo { padding: 10px; color: #22c55e; }
+        .unused-rule { margin: 40px; }
+    """
+    let url = web_cap.Url.parse("https://example.org/w4l-splice")?
+
+    let inc = State.new(860.0, true)
+    inc.commit_page_with_sheets(url, html_src.clone(), [initial_css], true, 0)
+
+    let .Some(a_id) = inc.tabs[0].dom.get_element_by_id("a") else { assert false; return }
+    let .Some(c_id) = inc.tabs[0].dom.get_element_by_id("c") else { assert false; return }
+
+    // 1. Mutate rule 0 (`.card`) padding: 8px -> 24px
+    let s1 = inc.apply_stylesheet_rule_mutation(0, "padding", "24px")
+    assert s1.incremental_style
+    assert s1.incremental_layout
+    assert s1.full_rebuilds == 0
+    assert s1.relaid_out_blocks > 0
+    assert inc.get_computed_style_map(a_id).lookup("padding-top") == .Some("24px")
+
+    // 2. Mutate rule 1 (`.solo`) color -> paint-only skip (0 layout blocks!)
+    let s2 = inc.apply_stylesheet_rule_mutation(1, "color", "#22c55e")
+    assert s2.incremental_style
+    assert s2.incremental_layout
+    assert s2.full_rebuilds == 0
+    assert s2.relaid_out_blocks == 0
+    assert s2.paint_only_skips >= 1
+    assert inc.get_computed_style_map(c_id).lookup("color") == .Some("rgb(34, 197, 94)")
+
+    // 3. Mutate rule 2 (`.unused-rule`, 0 matches) -> 0 dirty nodes, 0 relaid out blocks
+    let s3 = inc.apply_stylesheet_rule_mutation(2, "margin", "40px")
+    assert s3.incremental_style
+    assert s3.incremental_layout
+    assert s3.full_rebuilds == 0
+    assert s3.dirty_nodes == 0
+    assert s3.relaid_out_blocks == 0
+
+    // Compare bit-for-bit against a fresh full load with the mutated CSS
+    let full = State.new(860.0, true)
+    full.commit_page_with_sheets(url, html_src, [expected_css], true, 0)
+    assert_tabs_render_equal(inc.tabs[0], full.tabs[0])
+
+    // 4. Direct apply_stylesheet_decl_block path
+    let block = css.parse_inline_style("padding: 16px; color: #f59e0b;")
+    let s4 = inc.apply_stylesheet_decl_block(0, 1, block)
+    assert s4.incremental_style
+    assert s4.incremental_layout
+    assert s4.full_rebuilds == 0
+    assert inc.get_computed_style_map(c_id).lookup("padding-top") == .Some("16px")
+    assert inc.get_computed_style_map(c_id).lookup("color") == .Some("rgb(245, 158, 11)")
+}
+
+test "w4l HeadlessNoPaint 1000-node incremental inline style, text mutation, and timed stats" {
+    let pair = make_w4l_1000_node_page()
+    let url = web_cap.Url.parse("https://example.org/w4l-1000")?
+    let st = State.new_headless(1024.0, false)
+    st.commit_page_with_sheets(url, pair.0, [pair.1], true, 0)
+    assert st.tabs[0].dom.nodes.len() >= 1000
+
+    let .Some(target) = st.tabs[0].dom.get_element_by_id("target-row") else { assert false; return }
+    let .Some(after) = st.tabs[0].dom.get_element_by_id("after-row") else { assert false; return }
+    let .Some(target_p) = st.tabs[0].dom.get_element_by_id("target-p") else { assert false; return }
+
+    let .Some(before_t) = st.tabs[0].bounding_box(target) else { assert false; return }
+    let .Some(before_a) = st.tabs[0].bounding_box(after) else { assert false; return }
+
+    let r1 = st.apply_inline_style_mutation(target, "padding-top", "22px")
+    assert r1.incremental_style
+    assert r1.incremental_layout
+    assert r1.full_rebuilds == 0
+    assert r1.reused_subtrees >= 150
+
+    let .Some(after_t) = st.tabs[0].bounding_box(target) else { assert false; return }
+    let .Some(after_a) = st.tabs[0].bounding_box(after) else { assert false; return }
+    assert std.f32.abs((after_t.height - before_t.height) - 16.0) < 0.5
+    assert std.f32.abs((after_a.y - before_a.y) - 16.0) < 0.5
+
+    // In-place text mutation on 1,000-node page stays incremental with zero full rebuilds
+    let r2 = st.apply_text_mutation(target_p, "Updated text via incremental path")
+    assert r2.incremental_style
+    assert r2.incremental_layout
+    assert r2.full_rebuilds == 0
+    assert st.tabs[0].dom.text_content(target_p) == "Updated text via incremental path"
+
+    // Timed mutation under Fixed clock populates last_frame_stats cleanly
+    provide { std.sys.Clock.Fixed } {
+        let r3 = st.apply_inline_style_mutation_timed(target, "padding-top", "6px")
+        assert r3.incremental_layout
+        assert r3.full_rebuilds == 0
+        assert st.last_frame_stats() == r3
+    }
+}
+
+pub fn bench_browser_incremental_full_reload_1000(mut b: std.perf.Bencher) -> u64 {
+    let pair = make_w4l_1000_node_page()
+    let state = State.new_headless(1024.0, false)
+    state.commit_page_with_sheets(bench_s19_url(), pair.0, [pair.1], true, 0)
+    let target = state.tabs[0].dom.get_element_by_id("target-row") ?? html.ROOT_NODE
+    let on = false
+    let acc: u64 = 0
+    while b.step() {
+        on = !on
+        state.tabs[0].dom.set_element_attr(target, "style", if on { "padding-top: 22px;" } else { "padding-top: 6px;" })
+        state.relayout_active()
+        let bh = match state.tabs[0].bounding_box(target) {
+            .Some(r) => r.height.to_u64()
+            .None => 1u64
+        }
+        acc = acc.wrapping_add(bh | 1u64)
+    }
+    acc
+}
+
+pub fn bench_browser_incremental_mutation_1000(mut b: std.perf.Bencher) -> u64 {
+    let pair = make_w4l_1000_node_page()
+    let state = State.new_headless(1024.0, false)
+    state.commit_page_with_sheets(bench_s19_url(), pair.0, [pair.1], true, 0)
+    let target = state.tabs[0].dom.get_element_by_id("target-row") ?? html.ROOT_NODE
+    let on = false
+    let acc: u64 = 0
+    while b.step() {
+        on = !on
+        let _ = state.apply_inline_style_mutation(target, "padding-top", if on { "22px" } else { "6px" })
+        let bh = match state.tabs[0].bounding_box(target) {
+            .Some(r) => r.height.to_u64()
+            .None => 1u64
+        }
+        acc = acc.wrapping_add(bh | 1u64)
+    }
+    acc
+}
+
+pub fn bench_browser_incremental_rule_splice_1000(mut b: std.perf.Bencher) -> u64 {
+    let pair = make_w4l_1000_node_page()
+    let state = State.new_headless(1024.0, false)
+    state.commit_page_with_sheets(bench_s19_url(), pair.0, [pair.1], true, 0)
+    let target = state.tabs[0].dom.get_element_by_id("target-row") ?? html.ROOT_NODE
+    let on = false
+    let acc: u64 = 0
+    while b.step() {
+        on = !on
+        // Rule index 2 is `#target-row`
+        let _ = state.apply_stylesheet_rule_mutation(2, "padding-top", if on { "22px" } else { "6px" })
+        let bh = match state.tabs[0].bounding_box(target) {
+            .Some(r) => r.height.to_u64()
+            .None => 1u64
+        }
+        acc = acc.wrapping_add(bh | 1u64)
+    }
+    acc
+}
