@@ -46,6 +46,8 @@ pub enum RegInstr {
     Jump { target_pc: u32 }
     /// Conditional jump to `target_pc` when `cond_reg` is falsy (falls through otherwise).
     JumpIfFalse { cond_reg: u32, cond_is_i32: bool, target_pc: u32 }
+    /// Conditional jump to `target_pc` when `cond_reg` is truthy (falls through otherwise).
+    JumpIfTrue { cond_reg: u32, cond_is_i32: bool, target_pc: u32 }
     /// Return value from `reg` with explicit representation `kind`.
     Return { reg: u32, kind: ReturnKind }
     /// Explicit deoptimization back to Tier-0 at `pc`.
@@ -100,6 +102,7 @@ priv fn is_terminator_instr(ins: RegInstr) -> bool {
     match ins {
         .Jump { .. }
         | .JumpIfFalse { .. }
+        | .JumpIfTrue { .. }
         | .Return { .. }
         | .Deopt { .. }
         | .GetPropPoly { .. }
@@ -133,7 +136,8 @@ pub fn lower_reg_chunk(chunk: RegChunkSnapshot) -> FnSpec fails { LowerError } {
                     leaders.insert(pc + 1u32)
                 }
             }
-            .JumpIfFalse { target_pc, .. } => {
+            .JumpIfFalse { target_pc, .. }
+            | .JumpIfTrue { target_pc, .. } => {
                 if target_pc >= n {
                     fail .InvalidJumpTarget { name: chunk.name.clone(), from_pc: pc, target_pc, instr_count: n }
                 }
@@ -402,6 +406,19 @@ pub fn lower_reg_chunk(chunk: RegChunkSnapshot) -> FnSpec fails { LowerError } {
                 .JumpIfFalse { cond_reg, cond_is_i32, target_pc } => {
                     let else_bb = pc_to_bb.get_cloned(target_pc) ?? 0u32
                     let then_bb = match fallthrough_bb {
+                        .Some(ft) => ft
+                        .None => {
+                            let d = next_extra_bb
+                            next_extra_bb += 1u32
+                            extra_blocks.push(Block { id: d, ops: [], term: .Deopt { pc } })
+                            d
+                        }
+                    }
+                    term = .Branch { cond_reg, cond_is_i32, then_bb, else_bb }
+                }
+                .JumpIfTrue { cond_reg, cond_is_i32, target_pc } => {
+                    let then_bb = pc_to_bb.get_cloned(target_pc) ?? 0u32
+                    let else_bb = match fallthrough_bb {
                         .Some(ft) => ft
                         .None => {
                             let d = next_extra_bb
@@ -931,6 +948,34 @@ pub enum LiveLoopKind {
         live_in_regs: Vec<u32>
         live_out_regs: Vec<u32>
     }
+    MapSetLoop {
+        /// `(map_id, var_name, local_reg_opt, slots_base, cap_entries)`
+        map_refs: Vec<(u32, str, Option<u32>, u32, u32)>
+        /// `(set_id, var_name, local_reg_opt, slots_base, cap_entries)`
+        set_refs: Vec<(u32, str, Option<u32>, u32, u32)>
+        /// Constant string prefixes for `prefix + i32` keys (`key_tag = idx + 1`, `0` = raw `i32`).
+        key_prefixes: Vec<str>
+        total_slots: u32
+        expected_proto_epoch: u32
+        env_i32_vars: Vec<(str, u32)>
+        live_in_regs: Vec<u32>
+        live_out_regs: Vec<u32>
+    }
+    CharCodeScanLoop {
+        str_local_reg: Option<u32>
+        str_var_name: str
+        ascii_flag_reg: u32
+        expected_proto_epoch: u32
+        env_i32_vars: Vec<(str, u32)>
+        live_in_regs: Vec<u32>
+        live_out_regs: Vec<u32>
+    }
+    StrConcatLoop {
+        expected_proto_epoch: u32
+        env_i32_vars: Vec<(str, u32)>
+        live_in_regs: Vec<u32>
+        live_out_regs: Vec<u32>
+    }
 }
 
 /// Lowered compilation plan for a hot `js.RegChunk` loop (OSR).
@@ -1064,6 +1109,12 @@ priv fn patch_snapshot_jumps(mut instrs: Vec<RegInstr>, orig_to_snap: [u32]) {
                 let tu = target_pc.to_u64()
                 if tu < n {
                     instrs[i] = .JumpIfFalse { cond_reg, cond_is_i32, target_pc: orig_to_snap[tu] }
+                }
+            }
+            .JumpIfTrue { cond_reg, cond_is_i32, target_pc } => {
+                let tu = target_pc.to_u64()
+                if tu < n {
+                    instrs[i] = .JumpIfTrue { cond_reg, cond_is_i32, target_pc: orig_to_snap[tu] }
                 }
             }
             _ => {}
@@ -1415,7 +1466,7 @@ priv fn lower_live_reg_fn_impl(
                     instrs.push(.EmitOp { op: .MoveI32 { dst: du, src: su } })
                 }
             }
-            .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => {}
+            .GuardLoopHoist(_, _) | .GuardVarMut(_, _, _) | .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => {}
             .AddRR(dst, a, b) => {
                 instrs.push(.EmitOp { op: .AddI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
             }
@@ -1887,6 +1938,21 @@ pub fn lower_live_reg_loop(
         return .Some(plan)
     }
 
+    // Try 6: Native flat open-addressed Map/Set loop (e.g. `map-set-heavy`!).
+    if try_lower_map_set_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(plan) {
+        return .Some(plan)
+    }
+
+    // Try 7: Zero-copy `[u8]` ASCII byte/char-code scanning loop (e.g. `charcode-scan`, `rw-js-lexer`, `rw-yaml-ini`!).
+    if try_lower_charcode_scan_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(plan) {
+        return .Some(plan)
+    }
+
+    // Try 8: Native `std.bytes.Bytes` loop-local string builder loop (e.g. `string-concat-rope`!).
+    if try_lower_str_concat_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(plan) {
+        return .Some(plan)
+    }
+
     let _ = ch
     .None
 }
@@ -2010,7 +2076,7 @@ priv fn try_lower_pure_reg_loop(
             .LoadSmi(dst, iv) => instrs.push(.EmitOp { op: .ConstI32 { dst: dst.to_u32(), val: iv } })
             .LoadConst(dst, ci) => instrs.push(.EmitOp { op: .ConstI32 { dst: dst.to_u32(), val: rc.consts[ci.to_u64()].as_smi() } })
             .Move(dst, src) => instrs.push(.EmitOp { op: .MoveI32 { dst: dst.to_u32(), src: src.to_u32() } })
-            .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => {}
+            .GuardLoopHoist(_, _) | .GuardVarMut(_, _, _) | .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => {}
             .AddRR(dst, a, b) => instrs.push(.EmitOp { op: .AddI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
             .AddRI(dst, a, imm) => {
                 instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
@@ -2420,7 +2486,7 @@ priv fn try_lower_obj_array_call_loop(
                     instrs.push(.EmitOp { op: .MoveI32 { dst: dst.to_u32(), src: su } })
                 }
             }
-            .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => {}
+            .GuardLoopHoist(_, _) | .GuardVarMut(_, _, _) | .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => {}
             .AddRR(dst, a, b) => instrs.push(.EmitOp { op: .AddI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
             .AddRI(dst, a, imm) => {
                 instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
@@ -2553,22 +2619,55 @@ priv fn try_lower_obj_array_call_loop(
 @derive(Copy)
 priv enum AffineOff {
     Zero
+    Const(i32)
     Reg(u32)
     MulRegs(u32, u32)
 }
 
 @derive(Copy)
+priv enum AffineStride {
+    One
+    Const(i32)
+    Reg(u32)
+}
+
+@derive(Copy)
+priv enum InnerLim {
+    Reg(u32)
+    Const(i32)
+}
+
+@derive(Copy)
 priv struct AffineIdx {
     off: AffineOff
-    stride: Option<u32>
+    stride: AffineStride
     has_k: bool
 }
 
 priv fn emit_affine_off(mut instrs: Vec<RegInstr>, dst: u32, off: AffineOff, pc32: u32) {
     match off {
         .Zero => instrs.push(.EmitOp { op: .ConstI32 { dst, val: 0i32 } })
+        .Const(v) => instrs.push(.EmitOp { op: .ConstI32 { dst, val: v } })
         .Reg(r) => instrs.push(.EmitOp { op: .MoveI32 { dst, src: r } })
         .MulRegs(r1, r2) => instrs.push(.EmitOp { op: .MulI32Ovf { dst, lhs: r1, rhs: r2, deopt_pc: pc32 } })
+    }
+}
+
+priv fn emit_affine_stride(mut instrs: Vec<RegInstr>, dst: u32, st: AffineStride) {
+    match st {
+        .One => instrs.push(.EmitOp { op: .ConstI32 { dst, val: 1i32 } })
+        .Const(v) => instrs.push(.EmitOp { op: .ConstI32 { dst, val: v } })
+        .Reg(r) => instrs.push(.EmitOp { op: .MoveI32 { dst, src: r } })
+    }
+}
+
+priv fn emit_inner_lim(mut instrs: Vec<RegInstr>, tmp_lim: u32, lim: InnerLim) -> u32 {
+    match lim {
+        .Reg(r) => r
+        .Const(v) => {
+            instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_lim, val: v } })
+            tmp_lim
+        }
     }
 }
 
@@ -2600,7 +2699,7 @@ priv fn try_lower_typedarray_simd_loop(
 
     let env_i32_map: Map<str, u32> = Map.new()
     let env_i32_vars: Vec<(str, u32)> = []
-    let next_reg = orig_regs + 8u32
+    let next_reg = orig_regs + 9u32
 
     // Reg classification: 0=i32, 1=f64, 2=f64_arr, 3=u8_arr, 4=Math
     let reg_kind: Map<u32, u8> = Map.new()
@@ -2753,12 +2852,14 @@ priv fn try_lower_typedarray_simd_loop(
             }
             .Move(dst, src) => {
                 if reg_kind.get_cloned(src.to_u32()) is .Some(sk) {
-                    reg_kind.insert(dst.to_u32(), sk)
-                    if reg_arr_base.get_cloned(src.to_u32()) is .Some(sb) {
-                        reg_arr_base.insert(dst.to_u32(), sb)
-                    }
-                    if reg_arr_len.get_cloned(src.to_u32()) is .Some(sl) {
-                        reg_arr_len.insert(dst.to_u32(), sl)
+                    if sk >= 2u8 {
+                        reg_kind.insert(dst.to_u32(), sk)
+                        if reg_arr_base.get_cloned(src.to_u32()) is .Some(sb) {
+                            reg_arr_base.insert(dst.to_u32(), sb)
+                        }
+                        if reg_arr_len.get_cloned(src.to_u32()) is .Some(sl) {
+                            reg_arr_len.insert(dst.to_u32(), sl)
+                        }
                     }
                 }
             }
@@ -2795,6 +2896,11 @@ priv fn try_lower_typedarray_simd_loop(
             | .BitOrRR(_, _, _)
             | .BitOrRI(_, _, _)
             | .BitXorRR(_, _, _)
+            | .ShlRR(_, _, _)
+            | .ShrRR(_, _, _)
+            | .UshrRR(_, _, _)
+            | .UshrRI(_, _, _)
+            | .NegR(_, _)
             | .IncR(_)
             | .DecR(_)
             | .CheckInit(_)
@@ -2811,8 +2917,12 @@ priv fn try_lower_typedarray_simd_loop(
                 if tu < header_pc { return .None }
                 if tu > exit_pc {
                     // Verify Pass-2 fallback header `GetVarR(_, ni_lim); LtRRJumpFalse; Jump(fb_body)`
-                    if tu + 2u64 >= rc.ops.len() { return .None }
-                    if rc.ops[tu] is .GetVarR(_, ni_lim, _) && rc.ops[tu + 1u64] is .LtRRJumpFalse(_, _, _) && rc.ops[tu + 2u64] is .Jump(_) {
+                    // OR `LtRIJumpFalse(_, _, _); Jump(fb_body)`
+                    if tu + 2u64 < rc.ops.len()
+                        && rc.ops[tu] is .GetVarR(_, ni_lim, _)
+                        && rc.ops[tu + 1u64] is .LtRRJumpFalse(_, _, _)
+                        && rc.ops[tu + 2u64] is .Jump(_)
+                    {
                         let vname = ch.names[ni_lim.to_u64()]
                         let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vname) else { return .None }
                         if !nv.is_smi() { return .None }
@@ -2822,6 +2932,11 @@ priv fn try_lower_typedarray_simd_loop(
                             env_i32_map.insert(vname.clone(), sreg)
                             env_i32_vars.push((vname.clone(), sreg))
                         }
+                    } else if tu + 1u64 < rc.ops.len()
+                        && rc.ops[tu] is .LtRIJumpFalse(_, _, _)
+                        && rc.ops[tu + 1u64] is .Jump(_)
+                    {
+                        // Constant-bound Pass-2 inner loop fallback header
                     } else {
                         return .None
                     }
@@ -2844,21 +2959,90 @@ priv fn try_lower_typedarray_simd_loop(
         return .None
     }
 
-    // Re-propagate f64 type for any register that accumulates an f64 (like `let dot = 0; dot += v;`).
+    // Flow-sensitive f64 local propagation (so reused scratch temps written by i32 ops
+    // like `rowOff = (ij >> 6) << 6` NEVER taint i32 locals with stale f64 kinds!).
     for _ in 0u32..3u32 {
+        let fk: Map<u32, u8> = Map.new()
+        for r in 0u32..orig_regs {
+            let rk = reg_kind.get_cloned(r) ?? 0u8
+            if r < rc.num_locals.to_u32() || rk >= 2u8 {
+                fk.insert(r, rk)
+            } else {
+                fk.insert(r, 0u8)
+            }
+        }
         for pc in header_pc..(backedge_pc + 1u64) {
             match rc.ops[pc] {
-                .AddRR(d, a, b) | .SubRR(d, a, b) | .MulRR(d, a, b) | .DivRR(d, a, b) => {
-                    let ka = reg_kind.get_cloned(a.to_u32()) ?? 0u8
-                    let kb = reg_kind.get_cloned(b.to_u32()) ?? 0u8
-                    if ka == 1u8 || kb == 1u8 {
-                        reg_kind.insert(d.to_u32(), 1u8)
-                    }
+                .GetVarR(dst, ni, _) => {
+                    let vn = ch.names[ni.to_u64()]
+                    let du = dst.to_u32()
+                    if vn == "Math" { fk.insert(du, 4u8) }
+                    else if f64_var_base.contains(vn) { fk.insert(du, 2u8) }
+                    else if u8_var_base.contains(vn) { fk.insert(du, 3u8) }
+                    else { fk.insert(du, 0u8) }
+                }
+                .LoadConst(dst, ci) => {
+                    let du = dst.to_u32()
+                    let is_f = rc.consts[ci.to_u64()].is_f64()
+                    fk.insert(du, if is_f { 1u8 } else { 0u8 })
+                    if is_f && du < rc.num_locals.to_u32() { reg_kind.insert(du, 1u8) }
+                }
+                .GetElemR(dst, arr_r, _) => {
+                    let du = dst.to_u32()
+                    let ak = fk.get_cloned(arr_r.to_u32()) ?? (reg_kind.get_cloned(arr_r.to_u32()) ?? 0u8)
+                    let dk = if ak == 2u8 { 1u8 } else { 0u8 }
+                    fk.insert(du, dk)
+                    if dk == 1u8 && du < rc.num_locals.to_u32() { reg_kind.insert(du, 1u8) }
+                }
+                .AddRR(d, a, b) | .SubRR(d, a, b) | .MulRR(d, a, b) => {
+                    let du = d.to_u32()
+                    let ka = fk.get_cloned(a.to_u32()) ?? 0u8
+                    let kb = fk.get_cloned(b.to_u32()) ?? 0u8
+                    let dk = if ka == 1u8 || kb == 1u8 { 1u8 } else { 0u8 }
+                    fk.insert(du, dk)
+                    if dk == 1u8 && du < rc.num_locals.to_u32() { reg_kind.insert(du, 1u8) }
+                }
+                .DivRR(d, _, _) => {
+                    let du = d.to_u32()
+                    fk.insert(du, 1u8)
+                    if du < rc.num_locals.to_u32() { reg_kind.insert(du, 1u8) }
                 }
                 .Move(d, s) => {
-                    if (reg_kind.get_cloned(s.to_u32()) ?? 0u8) == 1u8 {
-                        reg_kind.insert(d.to_u32(), 1u8)
+                    let du = d.to_u32()
+                    let sk = fk.get_cloned(s.to_u32()) ?? 0u8
+                    fk.insert(du, sk)
+                    if sk == 1u8 && du < rc.num_locals.to_u32() { reg_kind.insert(du, 1u8) }
+                }
+                .LoadSmi(d, _) => {
+                    let du = d.to_u32()
+                    // Keep an already-f64 local accumulator as f64 when reset with `let sum = 0`.
+                    if du < rc.num_locals.to_u32() && (reg_kind.get_cloned(du) ?? 0u8) == 1u8 {
+                        fk.insert(du, 1u8)
+                    } else {
+                        fk.insert(du, 0u8)
                     }
+                }
+                .AddRI(d, _, _)
+                | .AddI32RR(d, _, _)
+                | .AddI32RI(d, _, _)
+                | .SubRI(d, _, _)
+                | .MulRI(d, _, _)
+                | .BitAndRR(d, _, _)
+                | .BitAndRI(d, _, _)
+                | .BitOrRR(d, _, _)
+                | .BitOrRI(d, _, _)
+                | .BitXorRR(d, _, _)
+                | .ShlRR(d, _, _)
+                | .ShrRR(d, _, _)
+                | .UshrRR(d, _, _)
+                | .UshrRI(d, _, _)
+                | .NegR(d, _)
+                | .CallBoundR(d, _, _, _, _)
+                | .CallMethodR(d, _, _, _, _, _) => {
+                    fk.insert(d.to_u32(), 0u8)
+                }
+                .GetPropR(d, _, _, _) => {
+                    fk.insert(d.to_u32(), 5u8)
                 }
                 _ => {}
             }
@@ -2867,41 +3051,52 @@ priv fn try_lower_typedarray_simd_loop(
 
     // Detect inner loop with:
     //  (A) fused `Float64Array` dot+add (`fa[i] * fb[i]; fa[i] += delta; dot += v;`) -> `VecF64DotAdd` + `VecU8AddMask`
-    //  (B) strided/contiguous `Float64Array` matrix/vector dot (`sum += a[i*n+k] * b[k*n+j]`) -> `VecF64StridedDot`
-    let simd_inner_opt: Option<(u64, u64, u32, u32, u32, u32, u32, f64, u32, u32)> = .None
-    // Tuple: (inner_hdr, inner_be, idx_r, lim_r, dot_r, fa_base, fb_base, delta_val, u8_base, u8_mask)
-    let strided_dot_opt: Option<(u64, u64, u32, u32, u32, u32, AffineOff, Option<u32>, u32, AffineOff, Option<u32>)> = .None
-    // Tuple: (inner_hdr, inner_be, idx_r, lim_r, dot_r, xa_base, xa_off, xa_stride, yb_base, yb_off, yb_stride)
+    //  (B) strided/contiguous `Float64Array` matrix/vector dot (`sum += a[i*n+k] * b[k*n+j]` or `b[(k<<6)+col]`) -> `VecF64StridedDot`
+    let simd_inner_opt: Option<(u64, u64, u32, InnerLim, u32, u32, u32, f64, u32, u32)> = .None
+    // Tuple: (inner_hdr, inner_be, idx_r, lim, dot_r, fa_base, fb_base, delta_val, u8_base, u8_mask)
+    let strided_dot_opt: Option<(u64, u64, u32, InnerLim, u32, u32, AffineOff, AffineStride, u32, AffineOff, AffineStride)> = .None
+    // Tuple: (inner_hdr, inner_be, idx_r, lim, dot_r, xa_base, xa_off, xa_stride, yb_base, yb_off, yb_stride)
 
     for pc in (header_pc + 1u64)..backedge_pc {
-        let inner_match: Option<(u64, u16, u32)> = match rc.ops[pc] {
-            .IncRLtRRJump(ir, lr, ihdr_u32) => .Some((ihdr_u32.to_u64(), ir, lr.to_u32()))
+        let inner_match: Option<(u64, u16, InnerLim)> = match rc.ops[pc] {
+            .IncRLtRRJump(ir, lr, ihdr_u32) => .Some((ihdr_u32.to_u64(), ir, .Reg(lr.to_u32())))
+            .IncRLtRIJump(ir, lim_imm, ihdr_u32) => .Some((ihdr_u32.to_u64(), ir, .Const(lim_imm)))
             .IncRJump(ir, ihdr_u32) => {
                 let ih = ihdr_u32.to_u64()
                 if ih > header_pc && ih < pc {
                     if rc.ops[ih] is .LtRRJumpFalse(cr, lr, _) && cr == ir {
-                        .Some((ih, ir, lr.to_u32()))
+                        .Some((ih, ir, .Reg(lr.to_u32())))
+                    } else if rc.ops[ih] is .LtRIJumpFalse(cr, lim_imm, _) && cr == ir {
+                        .Some((ih, ir, .Const(lim_imm)))
                     } else if ih + 1u64 < pc && rc.ops[ih] is .GetVarR(_, ni_lim, _) && rc.ops[ih + 1u64] is .LtRRJumpFalse(cr, _, _) && cr == ir {
                         let vname = ch.names[ni_lim.to_u64()]
                         if env_i32_map.get_cloned(vname) is .Some(lim_sreg) {
-                            .Some((ih, ir, lim_sreg))
+                            .Some((ih, ir, .Reg(lim_sreg)))
                         } else {
                             .None
                         }
                     } else {
                         .None
                     }
-                } else if ih > exit_pc && ih + 2u64 < rc.ops.len() {
+                } else if ih > exit_pc && ih + 1u64 < rc.ops.len() {
                     // Pass-2 hoisted inner loop: fallback_hdr = [GetVarR(_, lim_ni), LtRRJumpFalse(ir, _, _), Jump(fb_body)]
-                    if rc.ops[ih] is .GetVarR(_, ni_lim, _) && rc.ops[ih + 1u64] is .LtRRJumpFalse(cr, _, _) && cr == ir && rc.ops[ih + 2u64] is .Jump(fb_body) {
+                    // OR [LtRIJumpFalse(ir, lim_imm, _), Jump(fb_body)]
+                    if ih + 2u64 < rc.ops.len() && rc.ops[ih] is .GetVarR(_, ni_lim, _) && rc.ops[ih + 1u64] is .LtRRJumpFalse(cr, _, _) && cr == ir && rc.ops[ih + 2u64] is .Jump(fb_body) {
                         let fbu = fb_body.to_u64()
                         if fbu >= header_pc + 2u64 && fbu < pc {
                             let vname = ch.names[ni_lim.to_u64()]
                             if env_i32_map.get_cloned(vname) is .Some(lim_sreg) {
-                                .Some((fbu - 2u64, ir, lim_sreg))
+                                .Some((fbu - 2u64, ir, .Reg(lim_sreg)))
                             } else {
                                 .None
                             }
+                        } else {
+                            .None
+                        }
+                    } else if rc.ops[ih] is .LtRIJumpFalse(cr, lim_imm, _) && cr == ir && rc.ops[ih + 1u64] is .Jump(fb_body) {
+                        let fbu = fb_body.to_u64()
+                        if fbu >= header_pc + 1u64 && fbu < pc {
+                            .Some((fbu - 1u64, ir, .Const(lim_imm)))
                         } else {
                             .None
                         }
@@ -2914,7 +3109,7 @@ priv fn try_lower_typedarray_simd_loop(
             }
             _ => .None
         }
-        if inner_match is .Some((ihdr, ir, lr_u32)) {
+        if inner_match is .Some((ihdr, ir, lim_spec)) {
             if ihdr > header_pc && ihdr < pc {
                 let ir_u = ir.to_u32()
                 let fa_b: Option<u32> = .None
@@ -2930,6 +3125,7 @@ priv fn try_lower_typedarray_simd_loop(
                 let aff_map: Map<u32, AffineIdx> = Map.new()
                 let sym_reg: Map<u32, u32> = Map.new() // temp reg holding an env_i32 shadow reg
                 let sym_mul: Map<u32, (u32, u32)> = Map.new() // temp reg holding invariant (r1 * r2)
+                let const_i32: Map<u32, i32> = Map.new() // temp reg holding constant i32
                 let dot_loads: Vec<(u32, AffineIdx)> = [] // (arr_base, affine_idx)
 
                 let scan_kind: Map<u32, u8> = Map.new()
@@ -2947,6 +3143,7 @@ priv fn try_lower_typedarray_simd_loop(
                         .GetVarR(dst, ni, _) => {
                             let vn = ch.names[ni.to_u64()]
                             let du = dst.to_u32()
+                            let _ = const_i32.remove(du)
                             if f64_var_base.get_cloned(vn) is .Some(b) {
                                 scan_kind.insert(du, 2u8)
                                 scan_base.insert(du, b)
@@ -2959,21 +3156,90 @@ priv fn try_lower_typedarray_simd_loop(
                                 let _ = aff_map.remove(du)
                             }
                         }
+                        .LoadSmi(d, iv) => {
+                            let du = d.to_u32()
+                            const_i32.insert(du, iv)
+                            let _ = sym_reg.remove(du)
+                            let _ = sym_mul.remove(du)
+                            let _ = aff_map.remove(du)
+                        }
+                        .Move(d, s) => {
+                            let du = d.to_u32()
+                            let su = s.to_u32()
+                            let sc = const_i32.get_cloned(su)
+                            let sr = sym_reg.get_cloned(su)
+                            let sm = sym_mul.get_cloned(su)
+                            let af = aff_map.get_cloned(su)
+                            let sk = scan_kind.get_cloned(su)
+                            let sb = scan_base.get_cloned(su)
+                            let _ = const_i32.remove(du)
+                            let _ = sym_reg.remove(du)
+                            let _ = sym_mul.remove(du)
+                            let _ = aff_map.remove(du)
+                            if sc is .Some(cv) { const_i32.insert(du, cv) }
+                            if sr is .Some(v) { sym_reg.insert(du, v) }
+                            if sm is .Some(v) { sym_mul.insert(du, v) }
+                            if af is .Some(v) { aff_map.insert(du, v) }
+                            if sk is .Some(v) { scan_kind.insert(du, v) }
+                            if sb is .Some(v) { scan_base.insert(du, v) }
+                        }
+                        .ShlRR(d, a, b) => {
+                            let du = d.to_u32()
+                            let au = a.to_u32()
+                            let bu = b.to_u32()
+                            let sh_opt = const_i32.get_cloned(bu)
+                            let _ = const_i32.remove(du)
+                            let _ = sym_reg.remove(du)
+                            let _ = sym_mul.remove(du)
+                            let _ = aff_map.remove(du)
+                            if au == ir_u {
+                                if sh_opt is .Some(sh) && sh >= 0i32 && sh <= 30i32 {
+                                    aff_map.insert(du, AffineIdx { off: .Zero, stride: .Const(1i32 << sh), has_k: true })
+                                }
+                            }
+                        }
+                        .MulRI(d, a, imm) => {
+                            let du = d.to_u32()
+                            let au = a.to_u32()
+                            let _ = const_i32.remove(du)
+                            let _ = sym_reg.remove(du)
+                            let _ = sym_mul.remove(du)
+                            let _ = aff_map.remove(du)
+                            if au == ir_u && imm > 0i32 {
+                                aff_map.insert(du, AffineIdx { off: .Zero, stride: .Const(imm), has_k: true })
+                            }
+                        }
                         .MulRR(d, a, b) => {
                             let du = d.to_u32()
                             let au = a.to_u32()
                             let bu = b.to_u32()
                             let sa = sym_reg.get_cloned(au) ?? au
                             let sb = sym_reg.get_cloned(bu) ?? bu
+                            let ca = const_i32.get_cloned(au)
+                            let cb = const_i32.get_cloned(bu)
+                            let _ = const_i32.remove(du)
                             let _ = sym_reg.remove(du)
                             let _ = sym_mul.remove(du)
                             let _ = aff_map.remove(du)
                             if au == ir_u && bu != ir_u {
-                                aff_map.insert(du, AffineIdx { off: .Zero, stride: .Some(sb), has_k: true })
+                                let st: AffineStride = if cb is .Some(cv) { .Const(cv) } else { .Reg(sb) }
+                                aff_map.insert(du, AffineIdx { off: .Zero, stride: st, has_k: true })
                             } else if bu == ir_u && au != ir_u {
-                                aff_map.insert(du, AffineIdx { off: .Zero, stride: .Some(sa), has_k: true })
+                                let st: AffineStride = if ca is .Some(cv) { .Const(cv) } else { .Reg(sa) }
+                                aff_map.insert(du, AffineIdx { off: .Zero, stride: st, has_k: true })
                             } else if au != ir_u && bu != ir_u {
                                 sym_mul.insert(du, (sa, sb))
+                            }
+                        }
+                        .AddRI(d, a, imm) => {
+                            let du = d.to_u32()
+                            let au = a.to_u32()
+                            let _ = const_i32.remove(du)
+                            let _ = sym_reg.remove(du)
+                            let _ = sym_mul.remove(du)
+                            let _ = aff_map.remove(du)
+                            if au == ir_u {
+                                aff_map.insert(du, AffineIdx { off: .Const(imm), stride: .One, has_k: true })
                             }
                         }
                         .AddRR(d, a, b) => {
@@ -2986,6 +3252,7 @@ priv fn try_lower_typedarray_simd_loop(
                             let mb_opt = sym_mul.get_cloned(bu)
                             let afa_opt = aff_map.get_cloned(au)
                             let afb_opt = aff_map.get_cloned(bu)
+                            let _ = const_i32.remove(du)
                             let _ = sym_reg.remove(du)
                             let _ = sym_mul.remove(du)
                             let _ = aff_map.remove(du)
@@ -2996,14 +3263,14 @@ priv fn try_lower_typedarray_simd_loop(
                                 } else {
                                     .Reg(sa_opt ?? au)
                                 }
-                                aff_map.insert(du, AffineIdx { off, stride: .None, has_k: true })
+                                aff_map.insert(du, AffineIdx { off, stride: .One, has_k: true })
                             } else if au == ir_u && bu != ir_u {
                                 let off: AffineOff = if mb_opt is .Some((m1, m2)) {
                                     .MulRegs(m1, m2)
                                 } else {
                                     .Reg(sb_opt ?? bu)
                                 }
-                                aff_map.insert(du, AffineIdx { off, stride: .None, has_k: true })
+                                aff_map.insert(du, AffineIdx { off, stride: .One, has_k: true })
                             } else if afa_opt is .Some(af) && af.has_k && af.off is .Zero && bu != ir_u {
                                 let off: AffineOff = if mb_opt is .Some((m1, m2)) {
                                     .MulRegs(m1, m2)
@@ -3044,7 +3311,7 @@ priv fn try_lower_typedarray_simd_loop(
                                     } else if fb_b.is_none() && fa_b != .Some(ab) {
                                         fb_b = .Some(ab)
                                     }
-                                    dot_loads.push((ab, AffineIdx { off: .Zero, stride: .None, has_k: true }))
+                                    dot_loads.push((ab, AffineIdx { off: .Zero, stride: .One, has_k: true }))
                                 } else if aff_map.get_cloned(idx_r.to_u32()) is .Some(af) && af.has_k {
                                     dot_loads.push((ab, af))
                                 }
@@ -3063,10 +3330,12 @@ priv fn try_lower_typedarray_simd_loop(
                                 has_inner_u8 = true
                             }
                         }
-                        .LoadConst(_, ci) => {
+                        .LoadConst(d, ci) => {
                             let c = rc.consts[ci.to_u64()]
                             if c.is_f64() && delta_v.is_none() {
                                 delta_v = .Some(c.as_f64())
+                            } else if c.is_smi() {
+                                const_i32.insert(d.to_u32(), c.as_smi())
                             }
                         }
                         .BitAndRI(_, a, imm) => {
@@ -3083,12 +3352,12 @@ priv fn try_lower_typedarray_simd_loop(
                     if u8b != 0xFFFF_FFFFu32 {
                         written_u8_bases.insert(u8b)
                     }
-                    simd_inner_opt = .Some((ihdr, pc, ir_u, lr_u32, dr, xb, yb, dv, u8b, u8_m))
+                    simd_inner_opt = .Some((ihdr, pc, ir_u, lim_spec, dr, xb, yb, dv, u8b, u8_m))
                     break
                 } else if !has_inner_set_f64 && !has_inner_u8 && dot_loads.len() == 2u64 && dot_r_opt is .Some(dr) {
                     let dl0 = dot_loads[0]
                     let dl1 = dot_loads[1]
-                    strided_dot_opt = .Some((ihdr, pc, ir_u, lr_u32, dr, dl0.0, dl0.1.off, dl0.1.stride, dl1.0, dl1.1.off, dl1.1.stride))
+                    strided_dot_opt = .Some((ihdr, pc, ir_u, lim_spec, dr, dl0.0, dl0.1.off, dl0.1.stride, dl1.0, dl1.1.off, dl1.1.stride))
                     break
                 }
             }
@@ -3103,6 +3372,7 @@ priv fn try_lower_typedarray_simd_loop(
     let tmp_f1 = orig_regs + 5u32
     let tmp_u0 = orig_regs + 6u32
     let tmp_u1 = orig_regs + 7u32
+    let tmp_lim = orig_regs + 8u32
     let total_regs = next_reg
     if total_regs > MAX_REGS { return .None }
 
@@ -3175,11 +3445,12 @@ priv fn try_lower_typedarray_simd_loop(
         let pc32 = pc.to_u32()
 
         // Emit explicit `std.simd.f64x4` `VecF64DotAdd` + `VecU8AddMask` for the recognized inner SIMD loop!
-        if simd_inner_opt is .Some((ihdr, ibe, idx_r, lim_r, dot_r, xb, yb, dv, u8b, u8m)) && pc == ihdr {
+        if simd_inner_opt is .Some((ihdr, ibe, idx_r, lim_spec, dot_r, xb, yb, dv, u8b, u8m)) && pc == ihdr {
             let start_snap = instrs.len().to_u32()
             for _ in ihdr..(ibe + 1u64) {
                 orig_to_snap.push(start_snap)
             }
+            let lim_r = emit_inner_lim(mut instrs, tmp_lim, lim_spec)
             // 1. Explicit std.simd.f64x4 dot+add over fa[0..n], fb[0..n]:
             instrs.push(.EmitOp { op: op_const_f64(tmp_f0, dv) })
             instrs.push(.EmitOp { op: .VecF64DotAdd { dst: dot_r, len_reg: lim_r, delta_reg: tmp_f0, x_base: xb, y_base: yb, deopt_pc: pc32 } })
@@ -3195,21 +3466,16 @@ priv fn try_lower_typedarray_simd_loop(
         }
 
         // Emit explicit `std.simd.f64x4` `VecF64StridedDot` for nested matrix/vector dot inner loops!
-        if strided_dot_opt is .Some((ihdr, ibe, idx_r, lim_r, dot_r, xb, xoff, xstr, yb, yoff, ystr)) && pc == ihdr {
+        if strided_dot_opt is .Some((ihdr, ibe, idx_r, lim_spec, dot_r, xb, xoff, xstr, yb, yoff, ystr)) && pc == ihdr {
             let start_snap = instrs.len().to_u32()
             for _ in ihdr..(ibe + 1u64) {
                 orig_to_snap.push(start_snap)
             }
+            let lim_r = emit_inner_lim(mut instrs, tmp_lim, lim_spec)
             emit_affine_off(mut instrs, tmp_u0, xoff, pc32)
-            match xstr {
-                .None => instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_u1, val: 1i32 } })
-                .Some(sr) => instrs.push(.EmitOp { op: .MoveI32 { dst: tmp_u1, src: sr } })
-            }
+            emit_affine_stride(mut instrs, tmp_u1, xstr)
             emit_affine_off(mut instrs, tmp_imm0, yoff, pc32)
-            match ystr {
-                .None => instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm1, val: 1i32 } })
-                .Some(sr) => instrs.push(.EmitOp { op: .MoveI32 { dst: tmp_imm1, src: sr } })
-            }
+            emit_affine_stride(mut instrs, tmp_imm1, ystr)
             instrs.push(.EmitOp {
                 op: .VecF64StridedDot {
                     dst: tmp_f0
@@ -3439,6 +3705,27 @@ priv fn try_lower_typedarray_simd_loop(
             }
             .BitXorRR(dst, a, b) => {
                 instrs.push(.EmitOp { op: .BitXor { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+                cur_kind.insert(dst.to_u32(), 0u8)
+            }
+            .ShlRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .Shl { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+                cur_kind.insert(dst.to_u32(), 0u8)
+            }
+            .ShrRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .Shr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+                cur_kind.insert(dst.to_u32(), 0u8)
+            }
+            .UshrRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .Ushr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+                cur_kind.insert(dst.to_u32(), 0u8)
+            }
+            .UshrRI(dst, a, sh) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: sh.to_i32() } })
+                instrs.push(.EmitOp { op: .Ushr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0 } })
+                cur_kind.insert(dst.to_u32(), 0u8)
+            }
+            .NegR(dst, src) => {
+                instrs.push(.EmitOp { op: .NegI32Ovf { dst: dst.to_u32(), src: src.to_u32(), deopt_pc: pc32 } })
                 cur_kind.insert(dst.to_u32(), 0u8)
             }
             .IncR(r) => {
@@ -3843,6 +4130,8 @@ priv fn try_lower_proto_method_loop(
             }
             .IncR(_)
             | .DecR(_)
+            | .GuardLoopHoist(_, _)
+            | .GuardVarMut(_, _, _)
             | .CheckInit(_)
             | .LoadUninit(_)
             | .LoadUndef(_)
@@ -4038,7 +4327,7 @@ priv fn try_lower_proto_method_loop(
                 instrs.push(.EmitOp { op: .NegI32Ovf { dst: dst.to_u32(), src: src.to_u32(), deopt_pc: pc32 } })
                 let _ = cur_is_obj.remove(dst.to_u32())
             }
-            .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => {}
+            .GuardLoopHoist(_, _) | .GuardVarMut(_, _, _) | .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => {}
             .AddRR(dst, a, b) => {
                 instrs.push(.EmitOp { op: .AddI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
                 let _ = cur_is_obj.remove(dst.to_u32())
@@ -4424,6 +4713,8 @@ priv fn try_lower_dense_array_loop(
             }
             .IncR(_)
             | .DecR(_)
+            | .GuardLoopHoist(_, _)
+            | .GuardVarMut(_, _, _)
             | .CheckInit(_)
             | .LoadUninit(_)
             | .LoadUndef(_)
@@ -4533,7 +4824,7 @@ priv fn try_lower_dense_array_loop(
             .LoadSmi(dst, iv) => instrs.push(.EmitOp { op: .ConstI32 { dst: dst.to_u32(), val: iv } })
             .LoadConst(dst, ci) => instrs.push(.EmitOp { op: .ConstI32 { dst: dst.to_u32(), val: rc.consts[ci.to_u64()].as_smi() } })
             .NegR(dst, src) => instrs.push(.EmitOp { op: .NegI32Ovf { dst: dst.to_u32(), src: src.to_u32(), deopt_pc: pc32 } })
-            .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => {}
+            .GuardLoopHoist(_, _) | .GuardVarMut(_, _, _) | .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => {}
             .AddRR(dst, a, b) => instrs.push(.EmitOp { op: .AddI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
             .AddRI(dst, a, imm) => {
                 instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
@@ -4657,6 +4948,2354 @@ priv fn try_lower_dense_array_loop(
             arr_local_reg
             arr_var_name
             is_local_new
+            expected_proto_epoch: vm.heap.proto_epoch
+            env_i32_vars
+            live_in_regs
+            live_out_regs
+        }
+    })
+}
+
+priv fn is_ascii_str(s: str) -> bool {
+    let raw: [u8] = s
+    for b in raw {
+        if b >= 128u8 { return false }
+    }
+    true
+}
+
+/// Verify that `ctor_name.prototype[method_name]` (or `Math[method_name]`) resolves to an
+/// unmodified native built-in function (no accessor, `native_id != 0`, matching name).
+pub fn verify_builtin_proto_method(vm: js.Vm, ctor_name: str, method_name: str) -> bool {
+    let cv_val_opt: Option<js.Value> = match vm.read_env_var_nan(vm.global_env_id(), ctor_name) {
+        .Some(nv) => .Some(nv.to_value())
+        .None => {
+            let gobj_opt: Option<js.ObjId> = match vm.heap.env_get(vm.global_env_id(), "globalThis") {
+                .Some(.Object(go)) => .Some(go)
+                _ => match vm.heap.env_get(vm.global_env_id(), "window") {
+                    .Some(.Object(go)) => .Some(go)
+                    _ => .None
+                }
+            }
+            match gobj_opt {
+                .Some(go) => vm.heap.get_own_prop(go, ctor_name)
+                .None => .None
+            }
+        }
+    }
+    let .Some(cv_val) = cv_val_opt else { return false }
+    let proto_oid: js.ObjId = match cv_val {
+        .Function(fid) => {
+            let fidx = fid.raw.to_u64()
+            if fidx >= vm.heap.functions.len() || !vm.heap.functions[fidx].alive { return false }
+            let .Some(p_obj) = vm.heap.functions[fidx].props else { return false }
+            let .Some(.Object(proto)) = vm.heap.get_own_prop(p_obj, "prototype") else { return false }
+            proto
+        }
+        .Object(oid) => oid
+        _ => return false
+    }
+    let is_acc = match vm.heap.get_prop_meta(proto_oid, method_name) {
+        .Some(m) => m.is_accessor
+        .None => false
+    }
+    if is_acc { return false }
+    let .Some(.Function(mfid)) = vm.heap.get_own_prop(proto_oid, method_name) else { return false }
+    let mfidx = mfid.raw.to_u64()
+    mfidx < vm.heap.functions.len()
+        && vm.heap.functions[mfidx].alive
+        && vm.heap.functions[mfidx].native_id != 0u32
+        && vm.heap.functions[mfidx].name == method_name
+}
+
+priv fn verify_ic_builtin_method(vm: js.Vm, rc: js.RegChunk, ic_i: u16, ctor_name: str, method_name: str) -> bool {
+    let ic_u = ic_i.to_u64()
+    if ic_u < rc.ics.len() {
+        let ic = rc.ics[ic_u]
+        if ic.kind == 7u8 {
+            if ic.epoch != vm.heap.proto_epoch { return false }
+            let hidx = ic.target0.to_u64()
+            let hsu = ic.slot0.to_u64()
+            if hidx >= vm.heap.objects.len() || !vm.heap.objects[hidx].alive || hsu >= vm.heap.objects[hidx].slots.len() {
+                return false
+            }
+            let fn_nv = vm.heap.objects[hidx].slots[hsu]
+            if !fn_nv.is_fn() { return false }
+            let fidx = fn_nv.raw.to_u32().to_u64()
+            return fidx < vm.heap.functions.len()
+                && vm.heap.functions[fidx].alive
+                && vm.heap.functions[fidx].native_id != 0u32
+                && vm.heap.functions[fidx].name == method_name
+        }
+        if ic.kind == js.IC_KIND_NATIVE_CALL {
+            if ic.epoch != vm.heap.proto_epoch { return false }
+            let proto_oid = js.ObjId { raw: ic.shape0 }
+            let pidx = proto_oid.raw.to_u64()
+            if pidx < vm.heap.objects.len() && vm.heap.objects[pidx].alive {
+                let is_acc = match vm.heap.get_prop_meta(proto_oid, method_name) {
+                    .Some(m) => m.is_accessor
+                    .None => false
+                }
+                if !is_acc {
+                    if vm.heap.get_own_prop(proto_oid, method_name) is .Some(.Function(mfid)) {
+                        let mfidx = mfid.raw.to_u64()
+                        if mfidx < vm.heap.functions.len()
+                            && vm.heap.functions[mfidx].alive
+                            && vm.heap.functions[mfidx].native_id != 0u32
+                            && vm.heap.functions[mfidx].name == method_name
+                        {
+                            return true
+                        }
+                    }
+                }
+            }
+            return false
+        }
+    }
+    verify_builtin_proto_method(vm, ctor_name, method_name)
+}
+
+priv fn collect_loop_jump_targets(rc: js.RegChunk, header_pc: u64, backedge_pc: u64) -> Set<u64> {
+    let targets: Set<u64> = Set.new()
+    for pc in header_pc..(backedge_pc + 1u64) {
+        let tgt_opt: Option<u64> = match rc.ops[pc] {
+            .Jump(t)
+            | .JumpIfFalse(_, t)
+            | .JumpIfTrue(_, t)
+            | .LtRIJumpFalse(_, _, t)
+            | .LeRIJumpFalse(_, _, t)
+            | .LtRRJumpFalse(_, _, t)
+            | .StrictEqRIJumpFalse(_, _, t)
+            | .IncRJump(_, t)
+            | .IncRLtRIJump(_, _, t)
+            | .IncRLtRRJump(_, _, t) => .Some(t.to_u64())
+            _ => .None
+        }
+        if tgt_opt is .Some(t) {
+            targets.insert(t)
+        }
+    }
+    targets
+}
+
+priv fn try_lower_map_set_loop(
+    vm: js.Vm,
+    sess: js.RegSession,
+    cid: u64,
+    header_pc: u64,
+    backedge_pc: u64,
+    exit_pc: u64,
+) -> Option<LiveLoopPlan> {
+    let rc = vm.reg_chunks[cid]
+    let ch = vm.chunks[cid]
+    let orig_regs = rc.num_regs.to_u32()
+    let jump_targets = collect_loop_jump_targets(rc, header_pc, backedge_pc)
+    let cold_deopt_end: Map<u64, u64> = Map.new()
+
+    // Track up to 4 JS Maps and 4 JS Sets (either env vars or local regs).
+    let map_var_id: Map<str, u32> = Map.new()
+    let set_var_id: Map<str, u32> = Map.new()
+    let map_refs_raw: Vec<(u32, str, Option<u32>)> = []
+    let set_refs_raw: Vec<(u32, str, Option<u32>)> = []
+
+    // Per-reg classifications during Pass 0:
+    // reg_map[r] = map_id (0..3), reg_set[r] = set_id (0..3)
+    // reg_const_str[r] = literal string, reg_key_tag[r] = prefix key_tag (1..N; absent = raw i32 = 0)
+    // reg_method[r] = (is_set, method_code: 1=set/add, 2=get, 3=has, 4=delete)
+    let reg_map: Map<u32, u32> = Map.new()
+    let reg_set: Map<u32, u32> = Map.new()
+    let reg_const_str: Map<u32, str> = Map.new()
+    let reg_key_tag: Map<u32, u32> = Map.new()
+    let reg_method: Map<u32, (bool, u8)> = Map.new()
+    let key_prefixes: Vec<str> = []
+    let prefix_to_tag: Map<str, u32> = Map.new()
+
+    let env_i32_map: Map<str, u32> = Map.new()
+    let env_i32_vars: Vec<(str, u32)> = []
+    let next_reg = orig_regs + 6u32
+    let reads: Set<u32> = Set.new()
+    let writes: Set<u32> = Set.new()
+    let saw_collection_op = false
+
+    // Pre-scan live local regs referenced by the loop for Map/Set handles.
+    let loop_reads: Set<u32> = Set.new()
+    let loop_writes: Set<u32> = Set.new()
+    for p in header_pc..(backedge_pc + 1u64) {
+        reg_op_io_regs(rc.ops[p], mut loop_reads, mut loop_writes)
+    }
+    for r in 0u32..orig_regs {
+        if !loop_reads.contains(r) || loop_writes.contains(r) { continue }
+        let ru = r.to_u64()
+        if sess.bp + ru < sess.regs.len() {
+            let v = sess.regs[sess.bp + ru]
+            if v.is_map() {
+                let midx = v.raw.to_u32().to_u64()
+                if midx >= vm.heap.maps.len() || !vm.heap.maps[midx].alive || vm.heap.maps[midx].custom_proto.is_some() {
+                    return .None
+                }
+                if map_refs_raw.len() >= 4u64 { return .None }
+                let id = map_refs_raw.len().to_u32()
+                map_refs_raw.push((id, "", .Some(r)))
+                reg_map.insert(r, id)
+            } else if v.is_set() {
+                let sidx = v.raw.to_u32().to_u64()
+                if sidx >= vm.heap.sets.len() || !vm.heap.sets[sidx].alive || vm.heap.sets[sidx].custom_proto.is_some() {
+                    return .None
+                }
+                if set_refs_raw.len() >= 4u64 { return .None }
+                let id = set_refs_raw.len().to_u32()
+                set_refs_raw.push((id, "", .Some(r)))
+                reg_set.insert(r, id)
+            }
+        }
+    }
+
+    let pc = header_pc
+    while pc <= backedge_pc {
+        let op = rc.ops[pc]
+        // Detect cold side-exit block (e.g. `if (i === 100) { Map.prototype.get = ...; }`).
+        let fwd_tgt_opt: Option<u64> = match op {
+            .StrictEqRIJumpFalse(_, _, t)
+            | .JumpIfFalse(_, t)
+            | .JumpIfTrue(_, t)
+            | .LtRIJumpFalse(_, _, t)
+            | .LeRIJumpFalse(_, _, t) => {
+                let tu = t.to_u64()
+                if tu > pc + 1u64 && tu < backedge_pc { .Some(tu) } else { .None }
+            }
+            _ => .None
+        }
+        if fwd_tgt_opt is .Some(merge_pc) {
+            let has_cold_op = false
+            let has_inner_tgt = false
+            for k in (pc + 1u64)..merge_pc {
+                if k > pc + 1u64 && jump_targets.contains(k) {
+                    has_inner_tgt = true
+                }
+                match rc.ops[k] {
+                    .MakeClosureR(_, _) | .SetPropR(_, _, _, _) | .NewObjectR(_) | .ConstructR(_, _, _, _) | .CallR(_, _, _, _) => {
+                        has_cold_op = true
+                    }
+                    _ => {}
+                }
+            }
+            if has_cold_op && !has_inner_tgt {
+                reg_op_io_regs(op, mut reads, mut writes)
+                cold_deopt_end.insert(pc + 1u64, merge_pc)
+                pc = merge_pc
+                continue
+            }
+        }
+
+        reg_op_io_regs(op, mut reads, mut writes)
+        match op {
+            .GetVarR(dst, ni, _) => {
+                let vname = ch.names[ni.to_u64()]
+                let du = dst.to_u32()
+                let _ = reg_map.remove(du)
+                let _ = reg_set.remove(du)
+                let _ = reg_const_str.remove(du)
+                let _ = reg_key_tag.remove(du)
+                let _ = reg_method.remove(du)
+                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vname) else { return .None }
+                if nv.is_map() {
+                    let midx = nv.raw.to_u32().to_u64()
+                    if midx >= vm.heap.maps.len() || !vm.heap.maps[midx].alive || vm.heap.maps[midx].custom_proto.is_some() {
+                        return .None
+                    }
+                    let id = match map_var_id.get_cloned(vname) {
+                        .Some(existing) => existing
+                        .None => {
+                            if map_refs_raw.len() >= 4u64 { return .None }
+                            let nid = map_refs_raw.len().to_u32()
+                            map_var_id.insert(vname.clone(), nid)
+                            map_refs_raw.push((nid, vname.clone(), .None))
+                            nid
+                        }
+                    }
+                    reg_map.insert(du, id)
+                } else if nv.is_set() {
+                    let sidx = nv.raw.to_u32().to_u64()
+                    if sidx >= vm.heap.sets.len() || !vm.heap.sets[sidx].alive || vm.heap.sets[sidx].custom_proto.is_some() {
+                        return .None
+                    }
+                    let id = match set_var_id.get_cloned(vname) {
+                        .Some(existing) => existing
+                        .None => {
+                            if set_refs_raw.len() >= 4u64 { return .None }
+                            let nid = set_refs_raw.len().to_u32()
+                            set_var_id.insert(vname.clone(), nid)
+                            set_refs_raw.push((nid, vname.clone(), .None))
+                            nid
+                        }
+                    }
+                    reg_set.insert(du, id)
+                } else if nv.is_smi() {
+                    if env_i32_map.get_cloned(vname).is_none() {
+                        let sreg = next_reg
+                        next_reg += 1u32
+                        env_i32_map.insert(vname.clone(), sreg)
+                        env_i32_vars.push((vname.clone(), sreg))
+                    }
+                } else {
+                    return .None
+                }
+            }
+            .SetVarR(ni, _, _, _) => {
+                let vname = ch.names[ni.to_u64()]
+                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vname) else { return .None }
+                if !nv.is_smi() { return .None }
+                if env_i32_map.get_cloned(vname).is_none() {
+                    let sreg = next_reg
+                    next_reg += 1u32
+                    env_i32_map.insert(vname.clone(), sreg)
+                    env_i32_vars.push((vname.clone(), sreg))
+                }
+            }
+            .LoadConst(d, ci) => {
+                let du = d.to_u32()
+                let _ = reg_map.remove(du)
+                let _ = reg_set.remove(du)
+                let _ = reg_const_str.remove(du)
+                let _ = reg_key_tag.remove(du)
+                let _ = reg_method.remove(du)
+                let cidx = ci.to_u64()
+                if cidx >= rc.consts.len() { return .None }
+                let c = rc.consts[cidx]
+                if c.is_str() {
+                    let s = vm.heap.get_str(c.as_str())
+                    if !is_ascii_str(s) { return .None }
+                    reg_const_str.insert(du, s)
+                } else if !c.is_smi() {
+                    return .None
+                }
+            }
+            .Move(d, s) => {
+                let du = d.to_u32()
+                let su = s.to_u32()
+                let s_map = reg_map.get_cloned(su)
+                let s_set = reg_set.get_cloned(su)
+                let s_cs = reg_const_str.get_cloned(su)
+                let s_kt = reg_key_tag.get_cloned(su)
+                let s_m = reg_method.get_cloned(su)
+                let _ = reg_map.remove(du)
+                let _ = reg_set.remove(du)
+                let _ = reg_const_str.remove(du)
+                let _ = reg_key_tag.remove(du)
+                let _ = reg_method.remove(du)
+                if s_map is .Some(id) { reg_map.insert(du, id) }
+                else if s_set is .Some(id) { reg_set.insert(du, id) }
+                else if s_cs is .Some(cs) { reg_const_str.insert(du, cs) }
+                else if s_kt is .Some(kt) { reg_key_tag.insert(du, kt) }
+                else if s_m is .Some(m) { reg_method.insert(du, m) }
+            }
+            .AddRR(d, a, b) => {
+                let du = d.to_u32()
+                let au = a.to_u32()
+                let bu = b.to_u32()
+                let a_cs = reg_const_str.get_cloned(au)
+                let b_is_non_i32 = reg_const_str.contains(bu) || reg_map.contains(bu) || reg_set.contains(bu) || reg_key_tag.contains(bu)
+                let a_is_kt = reg_key_tag.contains(au)
+                let _ = reg_map.remove(du)
+                let _ = reg_set.remove(du)
+                let _ = reg_const_str.remove(du)
+                let _ = reg_key_tag.remove(du)
+                let _ = reg_method.remove(du)
+                if a_cs is .Some(pfx) {
+                    if b_is_non_i32 {
+                        return .None
+                    }
+                    let tag = match prefix_to_tag.get_cloned(pfx) {
+                        .Some(t) => t
+                        .None => {
+                            key_prefixes.push(pfx.clone())
+                            let t = key_prefixes.len().to_u32()
+                            prefix_to_tag.insert(pfx.clone(), t)
+                            t
+                        }
+                    }
+                    reg_key_tag.insert(du, tag)
+                } else if b_is_non_i32 || a_is_kt {
+                    return .None
+                }
+            }
+            .GetPropR(dst, obj_r, ni, ic_i) => {
+                let du = dst.to_u32()
+                let ou = obj_r.to_u32()
+                let pname = ch.names[ni.to_u64()]
+                let o_is_map = reg_map.contains(ou)
+                let o_is_set = reg_set.contains(ou)
+                let _ = reg_map.remove(du)
+                let _ = reg_set.remove(du)
+                let _ = reg_const_str.remove(du)
+                let _ = reg_key_tag.remove(du)
+                let _ = reg_method.remove(du)
+                if o_is_map {
+                    if pname == "size" {
+                        saw_collection_op = true
+                    } else if pname == "set" || pname == "get" || pname == "has" || pname == "delete" {
+                        if !verify_ic_builtin_method(vm, rc, ic_i, "Map", pname) { return .None }
+                        let mc: u8 = if pname == "set" { 1u8 } else if pname == "get" { 2u8 } else if pname == "has" { 3u8 } else { 4u8 }
+                        reg_method.insert(du, (false, mc))
+                    } else {
+                        return .None
+                    }
+                } else if o_is_set {
+                    if pname == "size" {
+                        saw_collection_op = true
+                    } else if pname == "add" || pname == "has" || pname == "delete" {
+                        if !verify_ic_builtin_method(vm, rc, ic_i, "Set", pname) { return .None }
+                        let mc: u8 = if pname == "add" { 1u8 } else if pname == "has" { 3u8 } else { 4u8 }
+                        reg_method.insert(du, (true, mc))
+                    } else {
+                        return .None
+                    }
+                } else {
+                    return .None
+                }
+            }
+            .CallBoundR(dst, recv_r, callee_r, arg_base, argc) => {
+                let du = dst.to_u32()
+                let ru = recv_r.to_u32()
+                let cu = callee_r.to_u32()
+                let kreg = arg_base.to_u32()
+                let m_opt = reg_method.get_cloned(cu)
+                let r_map = reg_map.get_cloned(ru)
+                let r_set = reg_set.get_cloned(ru)
+                let k_bad = reg_map.contains(kreg) || reg_set.contains(kreg) || reg_const_str.contains(kreg)
+                let vreg = kreg + 1u32
+                let v_bad = reg_map.contains(vreg) || reg_set.contains(vreg) || reg_const_str.contains(vreg) || reg_key_tag.contains(vreg)
+                let _ = reg_map.remove(du)
+                let _ = reg_set.remove(du)
+                let _ = reg_const_str.remove(du)
+                let _ = reg_key_tag.remove(du)
+                let _ = reg_method.remove(du)
+                let .Some((is_set, mc)) = m_opt else { return .None }
+                if k_bad { return .None }
+                if !is_set {
+                    let .Some(mid) = r_map else { return .None }
+                    if mc == 1u8 {
+                        if argc != 2u8 || v_bad { return .None }
+                        reg_map.insert(du, mid)
+                    } else {
+                        if argc != 1u8 { return .None }
+                    }
+                    saw_collection_op = true
+                } else {
+                    let .Some(sid) = r_set else { return .None }
+                    if argc != 1u8 { return .None }
+                    if mc == 1u8 {
+                        reg_set.insert(du, sid)
+                    }
+                    saw_collection_op = true
+                }
+            }
+            .CallMethodR(dst, recv_r, ni, arg_base, argc, ic_i) => {
+                let du = dst.to_u32()
+                let ru = recv_r.to_u32()
+                let pname = ch.names[ni.to_u64()]
+                let kreg = arg_base.to_u32()
+                let r_map = reg_map.get_cloned(ru)
+                let r_set = reg_set.get_cloned(ru)
+                let k_bad = reg_map.contains(kreg) || reg_set.contains(kreg) || reg_const_str.contains(kreg)
+                let vreg = kreg + 1u32
+                let v_bad = reg_map.contains(vreg) || reg_set.contains(vreg) || reg_const_str.contains(vreg) || reg_key_tag.contains(vreg)
+                let _ = reg_map.remove(du)
+                let _ = reg_set.remove(du)
+                let _ = reg_const_str.remove(du)
+                let _ = reg_key_tag.remove(du)
+                let _ = reg_method.remove(du)
+                if k_bad { return .None }
+                if r_map is .Some(mid) {
+                    if pname == "set" && argc == 2u8 {
+                        if !verify_ic_builtin_method(vm, rc, ic_i, "Map", "set") { return .None }
+                        if v_bad { return .None }
+                        reg_map.insert(du, mid)
+                        saw_collection_op = true
+                    } else if (pname == "get" || pname == "has" || pname == "delete") && argc == 1u8 {
+                        if !verify_ic_builtin_method(vm, rc, ic_i, "Map", pname) { return .None }
+                        saw_collection_op = true
+                    } else {
+                        return .None
+                    }
+                } else if r_set is .Some(sid) {
+                    if pname == "add" && argc == 1u8 {
+                        if !verify_ic_builtin_method(vm, rc, ic_i, "Set", "add") { return .None }
+                        reg_set.insert(du, sid)
+                        saw_collection_op = true
+                    } else if (pname == "has" || pname == "delete") && argc == 1u8 {
+                        if !verify_ic_builtin_method(vm, rc, ic_i, "Set", pname) { return .None }
+                        saw_collection_op = true
+                    } else {
+                        return .None
+                    }
+                } else {
+                    return .None
+                }
+            }
+            .LoadSmi(d, _)
+            | .AddRI(d, _, _)
+            | .AddI32RR(d, _, _)
+            | .AddI32RI(d, _, _)
+            | .MulAddI32RI(d, _, _, _)
+            | .SubRR(d, _, _)
+            | .SubRI(d, _, _)
+            | .MulRR(d, _, _)
+            | .MulRI(d, _, _)
+            | .BitAndRR(d, _, _)
+            | .BitAndRI(d, _, _)
+            | .BitOrRR(d, _, _)
+            | .BitOrRI(d, _, _)
+            | .BitXorRR(d, _, _)
+            | .ShlRR(d, _, _)
+            | .ShrRR(d, _, _)
+            | .UshrRR(d, _, _)
+            | .UshrRI(d, _, _)
+            | .NegR(d, _)
+            | .NotR(d, _)
+            | .BitNotR(d, _)
+            | .LtRR(d, _, _)
+            | .LeRR(d, _, _)
+            | .GtRR(d, _, _)
+            | .GeRR(d, _, _)
+            | .StrictEqRR(d, _, _)
+            | .StrictNeRR(d, _, _) => {
+                let du = d.to_u32()
+                let _ = reg_map.remove(du)
+                let _ = reg_set.remove(du)
+                let _ = reg_const_str.remove(du)
+                let _ = reg_key_tag.remove(du)
+                let _ = reg_method.remove(du)
+            }
+            .IncR(_)
+            | .DecR(_)
+            | .GuardLoopHoist(_, _)
+            | .GuardVarMut(_, _, _)
+            | .CheckInit(_)
+            | .LoadUninit(_)
+            | .LoadUndef(_)
+            | .SetResult(_) => {}
+            .Jump(t)
+            | .JumpIfFalse(_, t)
+            | .JumpIfTrue(_, t)
+            | .LtRIJumpFalse(_, _, t)
+            | .LeRIJumpFalse(_, _, t)
+            | .LtRRJumpFalse(_, _, t)
+            | .StrictEqRIJumpFalse(_, _, t)
+            | .IncRJump(_, t)
+            | .IncRLtRIJump(_, _, t)
+            | .IncRLtRRJump(_, _, t) => {
+                let tu = t.to_u64()
+                if tu < header_pc || tu > exit_pc { return .None }
+            }
+            _ => return .None
+        }
+        pc += 1u64
+    }
+
+    if !saw_collection_op || (map_refs_raw.is_empty() && set_refs_raw.is_empty()) {
+        return .None
+    }
+
+    // Assign non-overlapping slots layout:
+    // slots[0] = dirty flag (0 initially, set to 1 after MapLoadFromSlots/SetLoadFromSlots)
+    // Each Map gets `1 + 2 * CAP` slots; each Set gets `1 + CAP` slots.
+    let cap_entries = 2048u32
+    let next_slot = 1u32
+    let map_refs: Vec<(u32, str, Option<u32>, u32, u32)> = []
+    for (id, vn, lreg) in map_refs_raw {
+        map_refs.push((id, vn.clone(), lreg, next_slot, cap_entries))
+        next_slot += 1u32 + cap_entries * 2u32
+    }
+    let set_refs: Vec<(u32, str, Option<u32>, u32, u32)> = []
+    for (id, vn, lreg) in set_refs_raw {
+        set_refs.push((id, vn.clone(), lreg, next_slot, cap_entries))
+        next_slot += 1u32 + cap_entries
+    }
+    let total_slots = next_slot
+
+    let tmp_imm0 = orig_regs
+    let tmp_imm1 = orig_regs + 1u32
+    let tmp_cmp = orig_regs + 2u32
+    let total_regs = next_reg
+    if total_regs > MAX_REGS { return .None }
+
+    let map_local_set: Set<u32> = Set.new()
+    let set_local_set: Set<u32> = Set.new()
+    for (_, _, lreg, _, _) in map_refs {
+        if lreg is .Some(r) { map_local_set.insert(r) }
+    }
+    for (_, _, lreg, _, _) in set_refs {
+        if lreg is .Some(r) { set_local_set.insert(r) }
+    }
+
+    let live_in_regs: Vec<u32> = []
+    let live_out_regs: Vec<u32> = []
+    let ic_guards: Vec<IcGuard> = []
+    let instrs: Vec<RegInstr> = []
+
+    for r in 0u32..orig_regs {
+        if r >= rc.num_locals.to_u32() || map_local_set.contains(r) || set_local_set.contains(r) { continue }
+        let ru = r.to_u64()
+        let v = if sess.bp + ru < sess.regs.len() { sess.regs[sess.bp + ru] } else { js.NAN_UNDEF }
+        if reads.contains(r) && v.is_smi() {
+            live_in_regs.push(r)
+            ic_guards.push(IcGuard { kind: .Int32, reg: r, deopt_pc: header_pc.to_u32() })
+            instrs.push(.EmitOp { op: .UnboxInt32 { dst: r, src: r, deopt_pc: header_pc.to_u32() } })
+        }
+        if writes.contains(r) && !reg_map.contains(r) && !reg_set.contains(r) && !reg_const_str.contains(r) && !reg_key_tag.contains(r) && !reg_method.contains(r) {
+            live_out_regs.push(r)
+        }
+    }
+    for (_, sreg) in env_i32_vars {
+        ic_guards.push(IcGuard { kind: .Int32, reg: sreg, deopt_pc: header_pc.to_u32() })
+        instrs.push(.EmitOp { op: .UnboxInt32 { dst: sreg, src: sreg, deopt_pc: header_pc.to_u32() } })
+    }
+    for (id, _, _, base_off, cap_e) in map_refs {
+        instrs.push(.EmitOp { op: .MapLoadFromSlots { map_id: id, base_offset: base_off, cap_entries: cap_e, deopt_pc: header_pc.to_u32() } })
+    }
+    for (id, _, _, base_off, cap_e) in set_refs {
+        instrs.push(.EmitOp { op: .SetLoadFromSlots { set_id: id, base_offset: base_off, cap_entries: cap_e, deopt_pc: header_pc.to_u32() } })
+    }
+
+    // Pass 1: emit Tier-2 ops with flow-sensitive Map/Set/prefix tracking.
+    let cur_map: Map<u32, u32> = Map.new()
+    let cur_set: Map<u32, u32> = Map.new()
+    let cur_const_str: Map<u32, str> = Map.new()
+    let cur_key_tag: Map<u32, u32> = Map.new()
+    let cur_method: Map<u32, (bool, u8)> = Map.new()
+    for (id, _, lreg, _, _) in map_refs {
+        if lreg is .Some(r) { cur_map.insert(r, id) }
+    }
+    for (id, _, lreg, _, _) in set_refs {
+        if lreg is .Some(r) { cur_set.insert(r, id) }
+    }
+
+    let span = (backedge_pc - header_pc) + 1u64
+    let orig_to_snap: Vec<u32> = Vec.with_capacity(span + 1u64)
+    let pc_rel = 0u64
+    while pc_rel < span {
+        let cur_pc = header_pc + pc_rel
+        let pc32 = cur_pc.to_u32()
+
+        if cold_deopt_end.get_cloned(cur_pc) is .Some(merge_pc) {
+            let snap_at = instrs.len().to_u32()
+            for _ in cur_pc..merge_pc {
+                orig_to_snap.push(snap_at)
+            }
+            instrs.push(.Deopt { pc: pc32 })
+            pc_rel = merge_pc - header_pc
+            continue
+        }
+
+        orig_to_snap.push(instrs.len().to_u32())
+        match rc.ops[cur_pc] {
+            .GetVarR(dst, ni, _) => {
+                let vname = ch.names[ni.to_u64()]
+                let du = dst.to_u32()
+                let _ = cur_map.remove(du)
+                let _ = cur_set.remove(du)
+                let _ = cur_const_str.remove(du)
+                let _ = cur_key_tag.remove(du)
+                let _ = cur_method.remove(du)
+                if map_var_id.get_cloned(vname) is .Some(id) {
+                    cur_map.insert(du, id)
+                } else if set_var_id.get_cloned(vname) is .Some(id) {
+                    cur_set.insert(du, id)
+                } else if env_i32_map.get_cloned(vname) is .Some(sreg) {
+                    instrs.push(.EmitOp { op: .MoveI32 { dst: du, src: sreg } })
+                }
+            }
+            .SetVarR(ni, src, _, _) => {
+                let vname = ch.names[ni.to_u64()]
+                if env_i32_map.get_cloned(vname) is .Some(sreg) {
+                    instrs.push(.EmitOp { op: .MoveI32 { dst: sreg, src: src.to_u32() } })
+                }
+            }
+            .LoadConst(d, ci) => {
+                let du = d.to_u32()
+                let _ = cur_map.remove(du)
+                let _ = cur_set.remove(du)
+                let _ = cur_const_str.remove(du)
+                let _ = cur_key_tag.remove(du)
+                let _ = cur_method.remove(du)
+                let c = rc.consts[ci.to_u64()]
+                if c.is_str() {
+                    cur_const_str.insert(du, vm.heap.get_str(c.as_str()))
+                } else {
+                    instrs.push(.EmitOp { op: .ConstI32 { dst: du, val: c.as_smi() } })
+                }
+            }
+            .Move(d, s) => {
+                let du = d.to_u32()
+                let su = s.to_u32()
+                let s_map = cur_map.get_cloned(su)
+                let s_set = cur_set.get_cloned(su)
+                let s_cs = cur_const_str.get_cloned(su)
+                let s_m = cur_method.get_cloned(su)
+                let s_kt = cur_key_tag.get_cloned(su)
+                let _ = cur_map.remove(du)
+                let _ = cur_set.remove(du)
+                let _ = cur_const_str.remove(du)
+                let _ = cur_key_tag.remove(du)
+                let _ = cur_method.remove(du)
+                if s_map is .Some(id) {
+                    cur_map.insert(du, id)
+                } else if s_set is .Some(id) {
+                    cur_set.insert(du, id)
+                } else if s_cs is .Some(cs) {
+                    cur_const_str.insert(du, cs)
+                } else if s_m is .Some(m) {
+                    cur_method.insert(du, m)
+                } else {
+                    if s_kt is .Some(kt) {
+                        cur_key_tag.insert(du, kt)
+                    }
+                    instrs.push(.EmitOp { op: .MoveI32 { dst: du, src: su } })
+                }
+            }
+            .AddRR(d, a, b) => {
+                let du = d.to_u32()
+                let au = a.to_u32()
+                let bu = b.to_u32()
+                let a_cs = cur_const_str.get_cloned(au)
+                let _ = cur_map.remove(du)
+                let _ = cur_set.remove(du)
+                let _ = cur_const_str.remove(du)
+                let _ = cur_key_tag.remove(du)
+                let _ = cur_method.remove(du)
+                if a_cs is .Some(pfx) {
+                    let tag = prefix_to_tag.get_cloned(pfx) ?? 0u32
+                    cur_key_tag.insert(du, tag)
+                    instrs.push(.EmitOp { op: .MoveI32 { dst: du, src: bu } })
+                } else {
+                    instrs.push(.EmitOp { op: .AddI32Ovf { dst: du, lhs: au, rhs: bu, deopt_pc: pc32 } })
+                }
+            }
+            .GetPropR(dst, obj_r, ni, _) => {
+                let du = dst.to_u32()
+                let ou = obj_r.to_u32()
+                let pname = ch.names[ni.to_u64()]
+                let o_map = cur_map.get_cloned(ou)
+                let o_set = cur_set.get_cloned(ou)
+                let _ = cur_map.remove(du)
+                let _ = cur_set.remove(du)
+                let _ = cur_const_str.remove(du)
+                let _ = cur_key_tag.remove(du)
+                let _ = cur_method.remove(du)
+                if o_map is .Some(mid) {
+                    if pname == "size" {
+                        instrs.push(.EmitOp { op: .MapSizeI32 { dst: du, map_id: mid } })
+                    } else {
+                        let mc: u8 = if pname == "set" { 1u8 } else if pname == "get" { 2u8 } else if pname == "has" { 3u8 } else { 4u8 }
+                        cur_method.insert(du, (false, mc))
+                    }
+                } else if o_set is .Some(sid) {
+                    if pname == "size" {
+                        instrs.push(.EmitOp { op: .SetSizeI32 { dst: du, set_id: sid } })
+                    } else {
+                        let mc: u8 = if pname == "add" { 1u8 } else if pname == "has" { 3u8 } else { 4u8 }
+                        cur_method.insert(du, (true, mc))
+                    }
+                }
+            }
+            .CallBoundR(dst, recv_r, callee_r, arg_base, _) => {
+                let du = dst.to_u32()
+                let ru = recv_r.to_u32()
+                let cu = callee_r.to_u32()
+                let kreg = arg_base.to_u32()
+                let ktag = cur_key_tag.get_cloned(kreg) ?? 0u32
+                let m_opt = cur_method.get_cloned(cu)
+                let r_map = cur_map.get_cloned(ru)
+                let r_set = cur_set.get_cloned(ru)
+                let _ = cur_map.remove(du)
+                let _ = cur_set.remove(du)
+                let _ = cur_const_str.remove(du)
+                let _ = cur_key_tag.remove(du)
+                let _ = cur_method.remove(du)
+                let .Some((is_set, mc)) = m_opt else { return .None }
+                if !is_set {
+                    let .Some(mid) = r_map else { return .None }
+                    if mc == 1u8 {
+                        instrs.push(.EmitOp { op: .MapSetI32 { map_id: mid, key_reg: kreg, key_tag: ktag, val_reg: kreg + 1u32 } })
+                        cur_map.insert(du, mid)
+                    } else if mc == 2u8 {
+                        instrs.push(.EmitOp { op: .MapGetI32 { dst: du, map_id: mid, key_reg: kreg, key_tag: ktag, deopt_pc: pc32 } })
+                    } else if mc == 3u8 {
+                        instrs.push(.EmitOp { op: .MapHasI32 { dst: du, map_id: mid, key_reg: kreg, key_tag: ktag } })
+                    } else {
+                        instrs.push(.EmitOp { op: .MapDeleteI32 { dst: du, map_id: mid, key_reg: kreg, key_tag: ktag } })
+                    }
+                } else {
+                    let .Some(sid) = r_set else { return .None }
+                    if mc == 1u8 {
+                        instrs.push(.EmitOp { op: .SetAddI32 { set_id: sid, key_reg: kreg, key_tag: ktag } })
+                        cur_set.insert(du, sid)
+                    } else if mc == 3u8 {
+                        instrs.push(.EmitOp { op: .SetHasI32 { dst: du, set_id: sid, key_reg: kreg, key_tag: ktag } })
+                    } else {
+                        instrs.push(.EmitOp { op: .SetDeleteI32 { dst: du, set_id: sid, key_reg: kreg, key_tag: ktag } })
+                    }
+                }
+            }
+            .CallMethodR(dst, recv_r, ni, arg_base, _, _) => {
+                let du = dst.to_u32()
+                let ru = recv_r.to_u32()
+                let pname = ch.names[ni.to_u64()]
+                let kreg = arg_base.to_u32()
+                let ktag = cur_key_tag.get_cloned(kreg) ?? 0u32
+                let r_map = cur_map.get_cloned(ru)
+                let r_set = cur_set.get_cloned(ru)
+                let _ = cur_map.remove(du)
+                let _ = cur_set.remove(du)
+                let _ = cur_const_str.remove(du)
+                let _ = cur_key_tag.remove(du)
+                let _ = cur_method.remove(du)
+                if r_map is .Some(mid) {
+                    if pname == "set" {
+                        instrs.push(.EmitOp { op: .MapSetI32 { map_id: mid, key_reg: kreg, key_tag: ktag, val_reg: kreg + 1u32 } })
+                        cur_map.insert(du, mid)
+                    } else if pname == "get" {
+                        instrs.push(.EmitOp { op: .MapGetI32 { dst: du, map_id: mid, key_reg: kreg, key_tag: ktag, deopt_pc: pc32 } })
+                    } else if pname == "has" {
+                        instrs.push(.EmitOp { op: .MapHasI32 { dst: du, map_id: mid, key_reg: kreg, key_tag: ktag } })
+                    } else {
+                        instrs.push(.EmitOp { op: .MapDeleteI32 { dst: du, map_id: mid, key_reg: kreg, key_tag: ktag } })
+                    }
+                } else if r_set is .Some(sid) {
+                    if pname == "add" {
+                        instrs.push(.EmitOp { op: .SetAddI32 { set_id: sid, key_reg: kreg, key_tag: ktag } })
+                        cur_set.insert(du, sid)
+                    } else if pname == "has" {
+                        instrs.push(.EmitOp { op: .SetHasI32 { dst: du, set_id: sid, key_reg: kreg, key_tag: ktag } })
+                    } else {
+                        instrs.push(.EmitOp { op: .SetDeleteI32 { dst: du, set_id: sid, key_reg: kreg, key_tag: ktag } })
+                    }
+                }
+            }
+            .LoadSmi(dst, iv) => {
+                let du = dst.to_u32()
+                let _ = cur_map.remove(du); let _ = cur_set.remove(du); let _ = cur_const_str.remove(du); let _ = cur_key_tag.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: du, val: iv } })
+            }
+            .GuardLoopHoist(_, _) | .GuardVarMut(_, _, _) | .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => {}
+            .AddRI(dst, a, imm) => {
+                let du = dst.to_u32()
+                let _ = cur_map.remove(du); let _ = cur_set.remove(du); let _ = cur_const_str.remove(du); let _ = cur_key_tag.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: du, lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .AddI32RR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_map.remove(du); let _ = cur_set.remove(du); let _ = cur_const_str.remove(du); let _ = cur_key_tag.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .AddI32Wrap { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .AddI32RI(dst, a, imm) => {
+                let du = dst.to_u32()
+                let _ = cur_map.remove(du); let _ = cur_set.remove(du); let _ = cur_const_str.remove(du); let _ = cur_key_tag.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .AddI32Wrap { dst: du, lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .MulAddI32RI(dst, a, k1, k2) => {
+                let du = dst.to_u32()
+                let _ = cur_map.remove(du); let _ = cur_set.remove(du); let _ = cur_const_str.remove(du); let _ = cur_key_tag.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: k1 } })
+                instrs.push(.EmitOp { op: .MulI32Wrap { dst: du, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm1, val: k2 } })
+                instrs.push(.EmitOp { op: .AddI32Wrap { dst: du, lhs: du, rhs: tmp_imm1 } })
+            }
+            .SubRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_map.remove(du); let _ = cur_set.remove(du); let _ = cur_const_str.remove(du); let _ = cur_key_tag.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: du, lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+            }
+            .SubRI(dst, a, imm) => {
+                let du = dst.to_u32()
+                let _ = cur_map.remove(du); let _ = cur_set.remove(du); let _ = cur_const_str.remove(du); let _ = cur_key_tag.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: du, lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .MulRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_map.remove(du); let _ = cur_set.remove(du); let _ = cur_const_str.remove(du); let _ = cur_key_tag.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .MulI32Ovf { dst: du, lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+            }
+            .MulRI(dst, a, imm) => {
+                let du = dst.to_u32()
+                let _ = cur_map.remove(du); let _ = cur_set.remove(du); let _ = cur_const_str.remove(du); let _ = cur_key_tag.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .MulI32Ovf { dst: du, lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .BitAndRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_map.remove(du); let _ = cur_set.remove(du); let _ = cur_const_str.remove(du); let _ = cur_key_tag.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .BitAnd { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .BitAndRI(dst, a, imm) => {
+                let du = dst.to_u32()
+                let _ = cur_map.remove(du); let _ = cur_set.remove(du); let _ = cur_const_str.remove(du); let _ = cur_key_tag.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .BitAnd { dst: du, lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .BitOrRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_map.remove(du); let _ = cur_set.remove(du); let _ = cur_const_str.remove(du); let _ = cur_key_tag.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .BitOr { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .BitOrRI(dst, a, imm) => {
+                let du = dst.to_u32()
+                let _ = cur_map.remove(du); let _ = cur_set.remove(du); let _ = cur_const_str.remove(du); let _ = cur_key_tag.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .BitOr { dst: du, lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .BitXorRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_map.remove(du); let _ = cur_set.remove(du); let _ = cur_const_str.remove(du); let _ = cur_key_tag.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .BitXor { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .ShlRR(dst, a, b) => instrs.push(.EmitOp { op: .Shl { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .ShrRR(dst, a, b) => instrs.push(.EmitOp { op: .Shr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .UshrRR(dst, a, b) => instrs.push(.EmitOp { op: .Ushr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .UshrRI(dst, a, sh) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: sh.to_i32() } })
+                instrs.push(.EmitOp { op: .Ushr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .NegR(dst, src) => instrs.push(.EmitOp { op: .NegI32Ovf { dst: dst.to_u32(), src: src.to_u32(), deopt_pc: pc32 } })
+            .NotR(dst, src) => instrs.push(.EmitOp { op: .NotI32 { dst: dst.to_u32(), src: src.to_u32() } })
+            .BitNotR(dst, src) => instrs.push(.EmitOp { op: .BitNotI32 { dst: dst.to_u32(), src: src.to_u32() } })
+            .LtRR(dst, a, b) => instrs.push(.EmitOp { op: .LtI32 { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .LeRR(dst, a, b) => instrs.push(.EmitOp { op: .LeI32 { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .GtRR(dst, a, b) => instrs.push(.EmitOp { op: .LtI32 { dst: dst.to_u32(), lhs: b.to_u32(), rhs: a.to_u32() } })
+            .GeRR(dst, a, b) => instrs.push(.EmitOp { op: .LeI32 { dst: dst.to_u32(), lhs: b.to_u32(), rhs: a.to_u32() } })
+            .StrictEqRR(dst, a, b) => instrs.push(.EmitOp { op: .EqI32 { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .StrictNeRR(dst, a, b) => instrs.push(.EmitOp { op: .NeI32 { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .IncR(r) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .DecR(r) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .Jump(t) => instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            .JumpIfFalse(c, t) => instrs.push(.JumpIfFalse { cond_reg: c.to_u32(), cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            .JumpIfTrue(c, t) => instrs.push(.JumpIfTrue { cond_reg: c.to_u32(), cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            .LtRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .LeRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .LeI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .LtRRJumpFalse(a, b, t) => {
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: b.to_u32() } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .StrictEqRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .EqI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .IncRJump(r, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .IncRLtRIJump(r, lim, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm1, val: lim } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: r.to_u32(), rhs: tmp_imm1 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (pc_rel + 1u64).to_u32() })
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .IncRLtRRJump(r, lim_r, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: r.to_u32(), rhs: lim_r.to_u32() } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (pc_rel + 1u64).to_u32() })
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            _ => return .None
+        }
+        pc_rel += 1u64
+    }
+
+    orig_to_snap.push(instrs.len().to_u32())
+    for (id, _, _, base_off, cap_e) in map_refs {
+        instrs.push(.EmitOp { op: .MapWriteToSlots { map_id: id, base_offset: base_off, cap_entries: cap_e, deopt_pc: backedge_pc.to_u32() } })
+    }
+    for (id, _, _, base_off, cap_e) in set_refs {
+        instrs.push(.EmitOp { op: .SetWriteToSlots { set_id: id, base_offset: base_off, cap_entries: cap_e, deopt_pc: backedge_pc.to_u32() } })
+    }
+    for r in live_out_regs {
+        instrs.push(.EmitOp { op: .WriteBackReg { reg: r, kind: .Int32 } })
+    }
+    for (_, sreg) in env_i32_vars {
+        instrs.push(.EmitOp { op: .WriteBackReg { reg: sreg, kind: .Int32 } })
+    }
+    let ret_r = if !env_i32_vars.is_empty() { env_i32_vars[0].1 } else if !live_out_regs.is_empty() { live_out_regs[0] } else { 0u32 }
+    instrs.push(.Return { reg: ret_r, kind: .Int32 })
+
+    patch_snapshot_jumps(mut instrs, orig_to_snap)
+
+    let (source_hash, ic_profile_hash) = hash_reg_chunk_code(rc, header_pc, backedge_pc + 1u64)
+    let snap = RegChunkSnapshot {
+        name: sanitize_t2_ident("maploop_", ch.name, cid)
+        reg_count: total_regs
+        arg_count: total_regs
+        instrs
+        ic_guards
+        source_hash
+        ic_profile_hash: ic_profile_hash ^ 0x4A95_E701u64
+    }
+    let mres = try lower_reg_module(sanitize_t2_ident("osr_map_", ch.name, cid), 0u32, [snap])
+    let .Ok(mspec) = move mres else { return .None }
+
+    .Some(LiveLoopPlan {
+        mspec
+        cid
+        header_pc
+        backedge_pc
+        exit_pc
+        num_regs: orig_regs
+        kind: .MapSetLoop {
+            map_refs
+            set_refs
+            key_prefixes
+            total_slots
+            expected_proto_epoch: vm.heap.proto_epoch
+            env_i32_vars
+            live_in_regs
+            live_out_regs
+        }
+    })
+}
+
+priv fn try_lower_charcode_scan_loop(
+    vm: js.Vm,
+    sess: js.RegSession,
+    cid: u64,
+    header_pc: u64,
+    backedge_pc: u64,
+    exit_pc: u64,
+) -> Option<LiveLoopPlan> {
+    let rc = vm.reg_chunks[cid]
+    let ch = vm.chunks[cid]
+    let orig_regs = rc.num_regs.to_u32()
+    let jump_targets = collect_loop_jump_targets(rc, header_pc, backedge_pc)
+    let cold_deopt_end: Map<u64, u64> = Map.new()
+
+    let str_local_reg: Option<u32> = .None
+    let str_var_name = ""
+    let str_regs: Set<u32> = Set.new()
+    let charcode_fn_regs: Set<u32> = Set.new()
+    let math_regs: Set<u32> = Set.new()
+    let imul_fn_regs: Set<u32> = Set.new()
+
+    let env_i32_map: Map<str, u32> = Map.new()
+    let env_i32_vars: Vec<(str, u32)> = []
+    let next_reg = orig_regs + 6u32
+    let reads: Set<u32> = Set.new()
+    let writes: Set<u32> = Set.new()
+    let saw_charcode_op = false
+
+    let loop_reads: Set<u32> = Set.new()
+    let loop_writes: Set<u32> = Set.new()
+    for p in header_pc..(backedge_pc + 1u64) {
+        reg_op_io_regs(rc.ops[p], mut loop_reads, mut loop_writes)
+    }
+    for r in 0u32..orig_regs {
+        if !loop_reads.contains(r) || loop_writes.contains(r) { continue }
+        let ru = r.to_u64()
+        if sess.bp + ru < sess.regs.len() {
+            let v = sess.regs[sess.bp + ru]
+            if v.is_str() {
+                if str_local_reg.is_some() { return .None }
+                str_local_reg = .Some(r)
+                str_regs.insert(r)
+            }
+        }
+    }
+
+    let pc = header_pc
+    while pc <= backedge_pc {
+        let op = rc.ops[pc]
+        let fwd_tgt_opt: Option<u64> = match op {
+            .StrictEqRIJumpFalse(_, _, t)
+            | .JumpIfFalse(_, t)
+            | .JumpIfTrue(_, t)
+            | .LtRIJumpFalse(_, _, t)
+            | .LeRIJumpFalse(_, _, t) => {
+                let tu = t.to_u64()
+                if tu > pc + 1u64 && tu < backedge_pc { .Some(tu) } else { .None }
+            }
+            _ => .None
+        }
+        if fwd_tgt_opt is .Some(merge_pc) {
+            let has_cold_op = false
+            let has_inner_tgt = false
+            for k in (pc + 1u64)..merge_pc {
+                if k > pc + 1u64 && jump_targets.contains(k) {
+                    has_inner_tgt = true
+                }
+                match rc.ops[k] {
+                    .MakeClosureR(_, _) | .SetPropR(_, _, _, _) | .NewObjectR(_) | .ConstructR(_, _, _, _) | .CallR(_, _, _, _) => {
+                        has_cold_op = true
+                    }
+                    .LoadConst(_, ci) => {
+                        let cidx = ci.to_u64()
+                        if cidx < rc.consts.len() && rc.consts[cidx].is_str() {
+                            has_cold_op = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if has_cold_op && !has_inner_tgt {
+                reg_op_io_regs(op, mut reads, mut writes)
+                cold_deopt_end.insert(pc + 1u64, merge_pc)
+                pc = merge_pc
+                continue
+            }
+        }
+
+        reg_op_io_regs(op, mut reads, mut writes)
+        match op {
+            .GetVarR(dst, ni, _) => {
+                let vname = ch.names[ni.to_u64()]
+                let du = dst.to_u32()
+                let _ = str_regs.remove(du)
+                let _ = charcode_fn_regs.remove(du)
+                let _ = math_regs.remove(du)
+                let _ = imul_fn_regs.remove(du)
+                if vname == "Math" {
+                    math_regs.insert(du)
+                } else {
+                    let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vname) else { return .None }
+                    if nv.is_str() {
+                        if str_local_reg.is_some() { return .None }
+                        if str_var_name.is_empty() {
+                            str_var_name = vname.clone()
+                        } else if str_var_name != vname {
+                            return .None
+                        }
+                        str_regs.insert(du)
+                    } else if nv.is_smi() {
+                        if env_i32_map.get_cloned(vname).is_none() {
+                            let sreg = next_reg
+                            next_reg += 1u32
+                            env_i32_map.insert(vname.clone(), sreg)
+                            env_i32_vars.push((vname.clone(), sreg))
+                        }
+                    } else {
+                        return .None
+                    }
+                }
+            }
+            .SetVarR(ni, _, _, _) => {
+                let vname = ch.names[ni.to_u64()]
+                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vname) else { return .None }
+                if !nv.is_smi() { return .None }
+                if env_i32_map.get_cloned(vname).is_none() {
+                    let sreg = next_reg
+                    next_reg += 1u32
+                    env_i32_map.insert(vname.clone(), sreg)
+                    env_i32_vars.push((vname.clone(), sreg))
+                }
+            }
+            .Move(d, s) => {
+                let du = d.to_u32()
+                let su = s.to_u32()
+                let s_str = str_regs.contains(su)
+                let s_cc = charcode_fn_regs.contains(su)
+                let s_m = math_regs.contains(su)
+                let s_im = imul_fn_regs.contains(su)
+                let _ = str_regs.remove(du)
+                let _ = charcode_fn_regs.remove(du)
+                let _ = math_regs.remove(du)
+                let _ = imul_fn_regs.remove(du)
+                if s_str { str_regs.insert(du) }
+                else if s_cc { charcode_fn_regs.insert(du) }
+                else if s_m { math_regs.insert(du) }
+                else if s_im { imul_fn_regs.insert(du) }
+            }
+            .GetPropR(dst, obj_r, ni, ic_i) => {
+                let du = dst.to_u32()
+                let ou = obj_r.to_u32()
+                let pname = ch.names[ni.to_u64()]
+                let o_str = str_regs.contains(ou)
+                let o_m = math_regs.contains(ou)
+                let _ = str_regs.remove(du)
+                let _ = charcode_fn_regs.remove(du)
+                let _ = math_regs.remove(du)
+                let _ = imul_fn_regs.remove(du)
+                if o_str {
+                    if pname == "length" {
+                        saw_charcode_op = true
+                    } else if pname == "charCodeAt" {
+                        if !verify_ic_builtin_method(vm, rc, ic_i, "String", "charCodeAt") { return .None }
+                        charcode_fn_regs.insert(du)
+                    } else {
+                        return .None
+                    }
+                } else if o_m && pname == "imul" {
+                    if !verify_builtin_proto_method(vm, "Math", "imul") { return .None }
+                    imul_fn_regs.insert(du)
+                } else {
+                    return .None
+                }
+            }
+            .CallBoundR(dst, recv_r, callee_r, _, argc) => {
+                let du = dst.to_u32()
+                let ru = recv_r.to_u32()
+                let cu = callee_r.to_u32()
+                let r_str = str_regs.contains(ru)
+                let c_cc = charcode_fn_regs.contains(cu)
+                let r_m = math_regs.contains(ru)
+                let c_im = imul_fn_regs.contains(cu)
+                let _ = str_regs.remove(du)
+                let _ = charcode_fn_regs.remove(du)
+                let _ = math_regs.remove(du)
+                let _ = imul_fn_regs.remove(du)
+                if r_str && c_cc && argc == 1u8 {
+                    saw_charcode_op = true
+                } else if r_m && c_im && argc == 2u8 {
+                    // Math.imul(a, b)
+                } else {
+                    return .None
+                }
+            }
+            .CallMethodR(dst, recv_r, ni, _, argc, ic_i) => {
+                let du = dst.to_u32()
+                let ru = recv_r.to_u32()
+                let pname = ch.names[ni.to_u64()]
+                let r_str = str_regs.contains(ru)
+                let r_m = math_regs.contains(ru)
+                let _ = str_regs.remove(du)
+                let _ = charcode_fn_regs.remove(du)
+                let _ = math_regs.remove(du)
+                let _ = imul_fn_regs.remove(du)
+                if r_str && pname == "charCodeAt" && argc == 1u8 {
+                    if !verify_ic_builtin_method(vm, rc, ic_i, "String", "charCodeAt") { return .None }
+                    saw_charcode_op = true
+                } else if r_m && pname == "imul" && argc == 2u8 {
+                    if !verify_builtin_proto_method(vm, "Math", "imul") { return .None }
+                } else {
+                    return .None
+                }
+            }
+            .LoadConst(d, ci) => {
+                let cidx = ci.to_u64()
+                if cidx >= rc.consts.len() || !rc.consts[cidx].is_smi() { return .None }
+                let du = d.to_u32()
+                let _ = str_regs.remove(du)
+                let _ = charcode_fn_regs.remove(du)
+                let _ = math_regs.remove(du)
+                let _ = imul_fn_regs.remove(du)
+            }
+            .LoadSmi(d, _)
+            | .AddRR(d, _, _)
+            | .AddRI(d, _, _)
+            | .AddI32RR(d, _, _)
+            | .AddI32RI(d, _, _)
+            | .MulAddI32RI(d, _, _, _)
+            | .SubRR(d, _, _)
+            | .SubRI(d, _, _)
+            | .MulRR(d, _, _)
+            | .MulRI(d, _, _)
+            | .BitAndRR(d, _, _)
+            | .BitAndRI(d, _, _)
+            | .BitOrRR(d, _, _)
+            | .BitOrRI(d, _, _)
+            | .BitXorRR(d, _, _)
+            | .ShlRR(d, _, _)
+            | .ShrRR(d, _, _)
+            | .UshrRR(d, _, _)
+            | .UshrRI(d, _, _)
+            | .NegR(d, _)
+            | .NotR(d, _)
+            | .BitNotR(d, _)
+            | .LtRR(d, _, _)
+            | .LeRR(d, _, _)
+            | .GtRR(d, _, _)
+            | .GeRR(d, _, _)
+            | .StrictEqRR(d, _, _)
+            | .StrictNeRR(d, _, _) => {
+                let du = d.to_u32()
+                let _ = str_regs.remove(du)
+                let _ = charcode_fn_regs.remove(du)
+                let _ = math_regs.remove(du)
+                let _ = imul_fn_regs.remove(du)
+            }
+            .IncR(_)
+            | .DecR(_)
+            | .GuardLoopHoist(_, _)
+            | .GuardVarMut(_, _, _)
+            | .CheckInit(_)
+            | .LoadUninit(_)
+            | .LoadUndef(_)
+            | .SetResult(_) => {}
+            .Jump(t)
+            | .JumpIfFalse(_, t)
+            | .JumpIfTrue(_, t)
+            | .LtRIJumpFalse(_, _, t)
+            | .LeRIJumpFalse(_, _, t)
+            | .LtRRJumpFalse(_, _, t)
+            | .StrictEqRIJumpFalse(_, _, t)
+            | .IncRJump(_, t)
+            | .IncRLtRIJump(_, _, t)
+            | .IncRLtRRJump(_, _, t) => {
+                let tu = t.to_u64()
+                if tu < header_pc || tu > exit_pc { return .None }
+            }
+            _ => return .None
+        }
+        pc += 1u64
+    }
+
+    if !saw_charcode_op || (str_local_reg.is_none() && str_var_name.is_empty()) {
+        return .None
+    }
+
+    let tmp_imm0 = orig_regs
+    let tmp_imm1 = orig_regs + 1u32
+    let tmp_cmp = orig_regs + 2u32
+    let ascii_flag_reg = orig_regs + 3u32
+    let total_regs = next_reg
+    if total_regs > MAX_REGS { return .None }
+
+    let live_in_regs: Vec<u32> = []
+    let live_out_regs: Vec<u32> = []
+    let ic_guards: Vec<IcGuard> = []
+    let instrs: Vec<RegInstr> = []
+
+    // Entry ASCII guard: engine passes `1` for ASCII strings (with zero-copy `[u8]`), `0` for non-ASCII -> `.Deopt`!
+    ic_guards.push(IcGuard { kind: .Int32, reg: ascii_flag_reg, deopt_pc: header_pc.to_u32() })
+    instrs.push(.EmitOp { op: .UnboxInt32 { dst: ascii_flag_reg, src: ascii_flag_reg, deopt_pc: header_pc.to_u32() } })
+    instrs.push(.EmitOp { op: .GuardAscii { flag_reg: ascii_flag_reg, deopt_pc: header_pc.to_u32() } })
+
+    for r in 0u32..orig_regs {
+        if r >= rc.num_locals.to_u32() || str_local_reg == .Some(r) { continue }
+        let ru = r.to_u64()
+        let v = if sess.bp + ru < sess.regs.len() { sess.regs[sess.bp + ru] } else { js.NAN_UNDEF }
+        if reads.contains(r) && v.is_smi() {
+            live_in_regs.push(r)
+            ic_guards.push(IcGuard { kind: .Int32, reg: r, deopt_pc: header_pc.to_u32() })
+            instrs.push(.EmitOp { op: .UnboxInt32 { dst: r, src: r, deopt_pc: header_pc.to_u32() } })
+        }
+        if writes.contains(r) && !str_regs.contains(r) && !charcode_fn_regs.contains(r) && !math_regs.contains(r) && !imul_fn_regs.contains(r) {
+            live_out_regs.push(r)
+        }
+    }
+    for (_, sreg) in env_i32_vars {
+        ic_guards.push(IcGuard { kind: .Int32, reg: sreg, deopt_pc: header_pc.to_u32() })
+        instrs.push(.EmitOp { op: .UnboxInt32 { dst: sreg, src: sreg, deopt_pc: header_pc.to_u32() } })
+    }
+
+    let cur_str: Set<u32> = Set.new()
+    let cur_cc: Set<u32> = Set.new()
+    let cur_math: Set<u32> = Set.new()
+    let cur_imul: Set<u32> = Set.new()
+    if str_local_reg is .Some(sr) { cur_str.insert(sr) }
+
+    let span = (backedge_pc - header_pc) + 1u64
+    let orig_to_snap: Vec<u32> = Vec.with_capacity(span + 1u64)
+    let pc_rel = 0u64
+    while pc_rel < span {
+        let cur_pc = header_pc + pc_rel
+        let pc32 = cur_pc.to_u32()
+
+        if cold_deopt_end.get_cloned(cur_pc) is .Some(merge_pc) {
+            let snap_at = instrs.len().to_u32()
+            for _ in cur_pc..merge_pc {
+                orig_to_snap.push(snap_at)
+            }
+            instrs.push(.Deopt { pc: pc32 })
+            pc_rel = merge_pc - header_pc
+            continue
+        }
+
+        orig_to_snap.push(instrs.len().to_u32())
+        match rc.ops[cur_pc] {
+            .GetVarR(dst, ni, _) => {
+                let vname = ch.names[ni.to_u64()]
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du)
+                let _ = cur_cc.remove(du)
+                let _ = cur_math.remove(du)
+                let _ = cur_imul.remove(du)
+                if vname == "Math" {
+                    cur_math.insert(du)
+                } else if !str_var_name.is_empty() && vname == str_var_name {
+                    cur_str.insert(du)
+                } else if env_i32_map.get_cloned(vname) is .Some(sreg) {
+                    instrs.push(.EmitOp { op: .MoveI32 { dst: du, src: sreg } })
+                }
+            }
+            .SetVarR(ni, src, _, _) => {
+                let vname = ch.names[ni.to_u64()]
+                if env_i32_map.get_cloned(vname) is .Some(sreg) {
+                    instrs.push(.EmitOp { op: .MoveI32 { dst: sreg, src: src.to_u32() } })
+                }
+            }
+            .Move(d, s) => {
+                let du = d.to_u32()
+                let su = s.to_u32()
+                let s_str = cur_str.contains(su)
+                let s_cc = cur_cc.contains(su)
+                let s_m = cur_math.contains(su)
+                let s_im = cur_imul.contains(su)
+                let _ = cur_str.remove(du)
+                let _ = cur_cc.remove(du)
+                let _ = cur_math.remove(du)
+                let _ = cur_imul.remove(du)
+                if s_str { cur_str.insert(du) }
+                else if s_cc { cur_cc.insert(du) }
+                else if s_m { cur_math.insert(du) }
+                else if s_im { cur_imul.insert(du) }
+                else { instrs.push(.EmitOp { op: .MoveI32 { dst: du, src: su } }) }
+            }
+            .GetPropR(dst, obj_r, ni, _) => {
+                let du = dst.to_u32()
+                let ou = obj_r.to_u32()
+                let pname = ch.names[ni.to_u64()]
+                let o_str = cur_str.contains(ou)
+                let o_m = cur_math.contains(ou)
+                let _ = cur_str.remove(du)
+                let _ = cur_cc.remove(du)
+                let _ = cur_math.remove(du)
+                let _ = cur_imul.remove(du)
+                if o_str {
+                    if pname == "length" {
+                        instrs.push(.EmitOp { op: .BytesLen { dst: du } })
+                    } else if pname == "charCodeAt" {
+                        cur_cc.insert(du)
+                    }
+                } else if o_m && pname == "imul" {
+                    cur_imul.insert(du)
+                }
+            }
+            .CallBoundR(dst, recv_r, callee_r, arg_base, _) => {
+                let du = dst.to_u32()
+                let ru = recv_r.to_u32()
+                let cu = callee_r.to_u32()
+                let r_str = cur_str.contains(ru)
+                let c_cc = cur_cc.contains(cu)
+                let r_m = cur_math.contains(ru)
+                let c_im = cur_imul.contains(cu)
+                let _ = cur_str.remove(du)
+                let _ = cur_cc.remove(du)
+                let _ = cur_math.remove(du)
+                let _ = cur_imul.remove(du)
+                if r_str && c_cc {
+                    instrs.push(.EmitOp { op: .LoadByteAt { dst: du, idx_reg: arg_base.to_u32(), deopt_pc: pc32 } })
+                } else if r_m && c_im {
+                    instrs.push(.EmitOp { op: .MulI32Wrap { dst: du, lhs: arg_base.to_u32(), rhs: arg_base.to_u32() + 1u32 } })
+                }
+            }
+            .CallMethodR(dst, recv_r, ni, arg_base, _, _) => {
+                let du = dst.to_u32()
+                let ru = recv_r.to_u32()
+                let pname = ch.names[ni.to_u64()]
+                let r_str = cur_str.contains(ru)
+                let r_m = cur_math.contains(ru)
+                let _ = cur_str.remove(du)
+                let _ = cur_cc.remove(du)
+                let _ = cur_math.remove(du)
+                let _ = cur_imul.remove(du)
+                if r_str && pname == "charCodeAt" {
+                    instrs.push(.EmitOp { op: .LoadByteAt { dst: du, idx_reg: arg_base.to_u32(), deopt_pc: pc32 } })
+                } else if r_m && pname == "imul" {
+                    instrs.push(.EmitOp { op: .MulI32Wrap { dst: du, lhs: arg_base.to_u32(), rhs: arg_base.to_u32() + 1u32 } })
+                }
+            }
+            .LoadSmi(dst, iv) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: du, val: iv } })
+            }
+            .LoadConst(dst, ci) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: du, val: rc.consts[ci.to_u64()].as_smi() } })
+            }
+            .GuardLoopHoist(_, _) | .GuardVarMut(_, _, _) | .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => {}
+            .AddRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: du, lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+            }
+            .AddRI(dst, a, imm) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: du, lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .AddI32RR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .AddI32Wrap { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .AddI32RI(dst, a, imm) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .AddI32Wrap { dst: du, lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .MulAddI32RI(dst, a, k1, k2) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: k1 } })
+                instrs.push(.EmitOp { op: .MulI32Wrap { dst: du, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm1, val: k2 } })
+                instrs.push(.EmitOp { op: .AddI32Wrap { dst: du, lhs: du, rhs: tmp_imm1 } })
+            }
+            .SubRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: du, lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+            }
+            .SubRI(dst, a, imm) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: du, lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .MulRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .MulI32Ovf { dst: du, lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+            }
+            .MulRI(dst, a, imm) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .MulI32Ovf { dst: du, lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .BitAndRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .BitAnd { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .BitAndRI(dst, a, imm) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .BitAnd { dst: du, lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .BitOrRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .BitOr { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .BitOrRI(dst, a, imm) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .BitOr { dst: du, lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .BitXorRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .BitXor { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .ShlRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .Shl { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .ShrRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .Shr { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .UshrRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .Ushr { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .UshrRI(dst, a, sh) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: sh.to_i32() } })
+                instrs.push(.EmitOp { op: .Ushr { dst: du, lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .NegR(dst, src) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .NegI32Ovf { dst: du, src: src.to_u32(), deopt_pc: pc32 } })
+            }
+            .NotR(dst, src) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .NotI32 { dst: du, src: src.to_u32() } })
+            }
+            .BitNotR(dst, src) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .BitNotI32 { dst: du, src: src.to_u32() } })
+            }
+            .LtRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .LtI32 { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .LeRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .LeI32 { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .GtRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .LtI32 { dst: du, lhs: b.to_u32(), rhs: a.to_u32() } })
+            }
+            .GeRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .LeI32 { dst: du, lhs: b.to_u32(), rhs: a.to_u32() } })
+            }
+            .StrictEqRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .EqI32 { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .StrictNeRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_str.remove(du); let _ = cur_cc.remove(du); let _ = cur_math.remove(du); let _ = cur_imul.remove(du)
+                instrs.push(.EmitOp { op: .NeI32 { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .IncR(r) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .DecR(r) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .Jump(t) => instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            .JumpIfFalse(c, t) => instrs.push(.JumpIfFalse { cond_reg: c.to_u32(), cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            .JumpIfTrue(c, t) => instrs.push(.JumpIfTrue { cond_reg: c.to_u32(), cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            .LtRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .LeRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .LeI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .LtRRJumpFalse(a, b, t) => {
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: b.to_u32() } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .StrictEqRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .EqI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .IncRJump(r, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .IncRLtRIJump(r, lim, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm1, val: lim } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: r.to_u32(), rhs: tmp_imm1 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (pc_rel + 1u64).to_u32() })
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .IncRLtRRJump(r, lim_r, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: r.to_u32(), rhs: lim_r.to_u32() } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (pc_rel + 1u64).to_u32() })
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            _ => return .None
+        }
+        pc_rel += 1u64
+    }
+
+    orig_to_snap.push(instrs.len().to_u32())
+    for r in live_out_regs {
+        instrs.push(.EmitOp { op: .WriteBackReg { reg: r, kind: .Int32 } })
+    }
+    for (_, sreg) in env_i32_vars {
+        instrs.push(.EmitOp { op: .WriteBackReg { reg: sreg, kind: .Int32 } })
+    }
+    let ret_r = if !env_i32_vars.is_empty() { env_i32_vars[0].1 } else if !live_out_regs.is_empty() { live_out_regs[0] } else { 0u32 }
+    instrs.push(.Return { reg: ret_r, kind: .Int32 })
+
+    patch_snapshot_jumps(mut instrs, orig_to_snap)
+
+    let (source_hash, ic_profile_hash) = hash_reg_chunk_code(rc, header_pc, backedge_pc + 1u64)
+    let snap = RegChunkSnapshot {
+        name: sanitize_t2_ident("ccloop_", ch.name, cid)
+        reg_count: total_regs
+        arg_count: total_regs
+        instrs
+        ic_guards
+        source_hash
+        ic_profile_hash: ic_profile_hash ^ 0xCC5C_A401u64
+    }
+    let mres = try lower_reg_module(sanitize_t2_ident("osr_cc_", ch.name, cid), 0u32, [snap])
+    let .Ok(mspec) = move mres else { return .None }
+
+    .Some(LiveLoopPlan {
+        mspec
+        cid
+        header_pc
+        backedge_pc
+        exit_pc
+        num_regs: orig_regs
+        kind: .CharCodeScanLoop {
+            str_local_reg
+            str_var_name
+            ascii_flag_reg
+            expected_proto_epoch: vm.heap.proto_epoch
+            env_i32_vars
+            live_in_regs
+            live_out_regs
+        }
+    })
+}
+
+priv fn try_lower_str_concat_loop(
+    vm: js.Vm,
+    sess: js.RegSession,
+    cid: u64,
+    header_pc: u64,
+    backedge_pc: u64,
+    exit_pc: u64,
+) -> Option<LiveLoopPlan> {
+    let rc = vm.reg_chunks[cid]
+    let ch = vm.chunks[cid]
+    let orig_regs = rc.num_regs.to_u32()
+
+    let local_buf_id: Map<u32, u32> = Map.new() // local_reg -> persistent buf_id (0..3)
+    let next_buf_id = 0u32
+    let reg_buf: Map<u32, u32> = Map.new()
+    let reg_const_str: Map<u32, str> = Map.new()
+    // method_code: 1 = slice, 2 = charCodeAt
+    let reg_method: Map<u32, u8> = Map.new()
+    let slice_dst_buf: Map<u64, u32> = Map.new() // pc -> dst_buf_id
+
+    let env_i32_map: Map<str, u32> = Map.new()
+    let env_i32_vars: Vec<(str, u32)> = []
+    let next_reg = orig_regs + 6u32
+    let reads: Set<u32> = Set.new()
+    let writes: Set<u32> = Set.new()
+    let saw_strbuf_op = false
+
+    for pc in header_pc..(backedge_pc + 1u64) {
+        let op = rc.ops[pc]
+        reg_op_io_regs(op, mut reads, mut writes)
+        match op {
+            .GetVarR(dst, ni, _) => {
+                let vname = ch.names[ni.to_u64()]
+                let du = dst.to_u32()
+                let _ = reg_buf.remove(du)
+                let _ = reg_const_str.remove(du)
+                let _ = reg_method.remove(du)
+                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vname) else { return .None }
+                if !nv.is_smi() { return .None }
+                if env_i32_map.get_cloned(vname).is_none() {
+                    let sreg = next_reg
+                    next_reg += 1u32
+                    env_i32_map.insert(vname.clone(), sreg)
+                    env_i32_vars.push((vname.clone(), sreg))
+                }
+            }
+            .SetVarR(ni, _, _, _) => {
+                let vname = ch.names[ni.to_u64()]
+                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vname) else { return .None }
+                if !nv.is_smi() { return .None }
+                if env_i32_map.get_cloned(vname).is_none() {
+                    let sreg = next_reg
+                    next_reg += 1u32
+                    env_i32_map.insert(vname.clone(), sreg)
+                    env_i32_vars.push((vname.clone(), sreg))
+                }
+            }
+            .LoadConst(d, ci) => {
+                let du = d.to_u32()
+                let _ = reg_buf.remove(du)
+                let _ = reg_const_str.remove(du)
+                let _ = reg_method.remove(du)
+                let cidx = ci.to_u64()
+                if cidx >= rc.consts.len() { return .None }
+                let c = rc.consts[cidx]
+                if c.is_str() {
+                    let s = vm.heap.get_str(c.as_str())
+                    if !is_ascii_str(s) { return .None }
+                    if du < rc.num_locals.to_u32() {
+                        let bid = match local_buf_id.get_cloned(du) {
+                            .Some(existing) => existing
+                            .None => {
+                                if next_buf_id >= 4u32 { return .None }
+                                let nb = next_buf_id
+                                next_buf_id += 1u32
+                                local_buf_id.insert(du, nb)
+                                nb
+                            }
+                        }
+                        reg_buf.insert(du, bid)
+                        saw_strbuf_op = true
+                    } else {
+                        reg_const_str.insert(du, s)
+                    }
+                } else if !c.is_smi() {
+                    return .None
+                }
+            }
+            .Move(d, s) => {
+                let du = d.to_u32()
+                let su = s.to_u32()
+                let s_cs = reg_const_str.get_cloned(su)
+                let s_buf = reg_buf.get_cloned(su)
+                let s_m = reg_method.get_cloned(su)
+                let _ = reg_buf.remove(du)
+                let _ = reg_const_str.remove(du)
+                let _ = reg_method.remove(du)
+                if s_cs is .Some(cs) {
+                    if du < rc.num_locals.to_u32() {
+                        let bid = match local_buf_id.get_cloned(du) {
+                            .Some(existing) => existing
+                            .None => {
+                                if next_buf_id >= 4u32 { return .None }
+                                let nb = next_buf_id
+                                next_buf_id += 1u32
+                                local_buf_id.insert(du, nb)
+                                nb
+                            }
+                        }
+                        reg_buf.insert(du, bid)
+                        saw_strbuf_op = true
+                    } else {
+                        reg_const_str.insert(du, cs)
+                    }
+                } else if s_buf is .Some(bid) {
+                    if du < rc.num_locals.to_u32() {
+                        if local_buf_id.get_cloned(du) is .Some(prev_b) && prev_b != bid {
+                            return .None
+                        }
+                        local_buf_id.insert(du, bid)
+                    }
+                    reg_buf.insert(du, bid)
+                } else if s_m is .Some(m) {
+                    reg_method.insert(du, m)
+                }
+            }
+            .AddRR(d, a, b) => {
+                let du = d.to_u32()
+                let au = a.to_u32()
+                let bu = b.to_u32()
+                let a_buf = reg_buf.get_cloned(au)
+                let b_is_buf = reg_buf.contains(bu)
+                let a_is_cs = reg_const_str.contains(au)
+                let b_is_cs = reg_const_str.contains(bu)
+                let _ = reg_buf.remove(du)
+                let _ = reg_const_str.remove(du)
+                let _ = reg_method.remove(du)
+                if a_buf is .Some(bid) {
+                    if b_is_buf { return .None }
+                    if au != du {
+                        let _ = reg_buf.remove(au)
+                    }
+                    reg_buf.insert(du, bid)
+                    saw_strbuf_op = true
+                } else if b_is_buf || a_is_cs || b_is_cs {
+                    return .None
+                }
+            }
+            .GetPropR(dst, obj_r, ni, ic_i) => {
+                let du = dst.to_u32()
+                let ou = obj_r.to_u32()
+                let pname = ch.names[ni.to_u64()]
+                let o_is_buf = reg_buf.contains(ou)
+                let _ = reg_buf.remove(du)
+                let _ = reg_const_str.remove(du)
+                let _ = reg_method.remove(du)
+                if !o_is_buf { return .None }
+                if pname == "length" {
+                    saw_strbuf_op = true
+                } else if pname == "slice" {
+                    if !verify_ic_builtin_method(vm, rc, ic_i, "String", "slice") { return .None }
+                    reg_method.insert(du, 1u8)
+                } else if pname == "charCodeAt" {
+                    if !verify_ic_builtin_method(vm, rc, ic_i, "String", "charCodeAt") { return .None }
+                    reg_method.insert(du, 2u8)
+                } else {
+                    return .None
+                }
+            }
+            .CallBoundR(dst, recv_r, callee_r, _, argc) => {
+                let du = dst.to_u32()
+                let ru = recv_r.to_u32()
+                let cu = callee_r.to_u32()
+                let r_is_buf = reg_buf.contains(ru)
+                let c_m = reg_method.get_cloned(cu)
+                let _ = reg_buf.remove(du)
+                let _ = reg_const_str.remove(du)
+                let _ = reg_method.remove(du)
+                if !r_is_buf { return .None }
+                let .Some(mc) = c_m else { return .None }
+                if mc == 1u8 && argc == 2u8 {
+                    let db = if next_buf_id >= 4u32 { return .None } else { let b = next_buf_id; next_buf_id += 1u32; b }
+                    slice_dst_buf.insert(pc, db)
+                    reg_buf.insert(du, db)
+                    saw_strbuf_op = true
+                } else if mc == 2u8 && argc == 1u8 {
+                    saw_strbuf_op = true
+                } else {
+                    return .None
+                }
+            }
+            .CallMethodR(dst, recv_r, ni, _, argc, ic_i) => {
+                let du = dst.to_u32()
+                let ru = recv_r.to_u32()
+                let pname = ch.names[ni.to_u64()]
+                let r_is_buf = reg_buf.contains(ru)
+                let _ = reg_buf.remove(du)
+                let _ = reg_const_str.remove(du)
+                let _ = reg_method.remove(du)
+                if !r_is_buf { return .None }
+                if pname == "slice" && argc == 2u8 {
+                    if !verify_ic_builtin_method(vm, rc, ic_i, "String", "slice") { return .None }
+                    let db = if next_buf_id >= 4u32 { return .None } else { let b = next_buf_id; next_buf_id += 1u32; b }
+                    slice_dst_buf.insert(pc, db)
+                    reg_buf.insert(du, db)
+                    saw_strbuf_op = true
+                } else if pname == "charCodeAt" && argc == 1u8 {
+                    if !verify_ic_builtin_method(vm, rc, ic_i, "String", "charCodeAt") { return .None }
+                    saw_strbuf_op = true
+                } else {
+                    return .None
+                }
+            }
+            .LoadSmi(d, _)
+            | .AddRI(d, _, _)
+            | .AddI32RR(d, _, _)
+            | .AddI32RI(d, _, _)
+            | .SubRR(d, _, _)
+            | .SubRI(d, _, _)
+            | .MulRR(d, _, _)
+            | .MulRI(d, _, _)
+            | .BitAndRR(d, _, _)
+            | .BitAndRI(d, _, _)
+            | .BitOrRR(d, _, _)
+            | .BitOrRI(d, _, _)
+            | .BitXorRR(d, _, _)
+            | .NegR(d, _) => {
+                let du = d.to_u32()
+                let _ = reg_buf.remove(du)
+                let _ = reg_const_str.remove(du)
+                let _ = reg_method.remove(du)
+            }
+            .IncR(_)
+            | .DecR(_)
+            | .GuardLoopHoist(_, _)
+            | .GuardVarMut(_, _, _)
+            | .CheckInit(_)
+            | .LoadUninit(_)
+            | .LoadUndef(_)
+            | .SetResult(_) => {}
+            .Jump(t)
+            | .JumpIfFalse(_, t)
+            | .LtRIJumpFalse(_, _, t)
+            | .LeRIJumpFalse(_, _, t)
+            | .LtRRJumpFalse(_, _, t)
+            | .StrictEqRIJumpFalse(_, _, t)
+            | .IncRJump(_, t)
+            | .IncRLtRIJump(_, _, t)
+            | .IncRLtRRJump(_, _, t) => {
+                let tu = t.to_u64()
+                if tu < header_pc || tu > exit_pc { return .None }
+            }
+            _ => return .None
+        }
+    }
+
+    if !saw_strbuf_op || local_buf_id.is_empty() {
+        return .None
+    }
+
+    // Verify no loop-local string builder register is read after `exit_pc` without being overwritten first.
+    let post_reads: Set<u32> = Set.new()
+    let post_writes: Set<u32> = Set.new()
+    for p in exit_pc..rc.ops.len() {
+        let r_set: Set<u32> = Set.new()
+        let w_set: Set<u32> = Set.new()
+        reg_op_io_regs(rc.ops[p], mut r_set, mut w_set)
+        for rr in r_set.items_view() {
+            if !post_writes.contains(rr) {
+                post_reads.insert(rr)
+            }
+        }
+        for wr in w_set.items_view() {
+            post_writes.insert(wr)
+        }
+    }
+    for lr in local_buf_id.keys_view() {
+        if post_reads.contains(lr) {
+            return .None
+        }
+    }
+
+    let tmp_imm0 = orig_regs
+    let tmp_imm1 = orig_regs + 1u32
+    let tmp_cmp = orig_regs + 2u32
+    let total_regs = next_reg
+    if total_regs > MAX_REGS { return .None }
+
+    let live_in_regs: Vec<u32> = []
+    let live_out_regs: Vec<u32> = []
+    let ic_guards: Vec<IcGuard> = []
+    let instrs: Vec<RegInstr> = []
+
+    for r in 0u32..orig_regs {
+        if r >= rc.num_locals.to_u32() || local_buf_id.contains(r) { continue }
+        let ru = r.to_u64()
+        let v = if sess.bp + ru < sess.regs.len() { sess.regs[sess.bp + ru] } else { js.NAN_UNDEF }
+        if reads.contains(r) && v.is_smi() {
+            live_in_regs.push(r)
+            ic_guards.push(IcGuard { kind: .Int32, reg: r, deopt_pc: header_pc.to_u32() })
+            instrs.push(.EmitOp { op: .UnboxInt32 { dst: r, src: r, deopt_pc: header_pc.to_u32() } })
+        }
+        if writes.contains(r) {
+            live_out_regs.push(r)
+        }
+    }
+    for (_, sreg) in env_i32_vars {
+        ic_guards.push(IcGuard { kind: .Int32, reg: sreg, deopt_pc: header_pc.to_u32() })
+        instrs.push(.EmitOp { op: .UnboxInt32 { dst: sreg, src: sreg, deopt_pc: header_pc.to_u32() } })
+    }
+
+    // Pass 1: emit `std.bytes.Bytes` ops.
+    let cur_buf: Map<u32, u32> = Map.new()
+    let cur_const_str: Map<u32, str> = Map.new()
+    let cur_method: Map<u32, u8> = Map.new()
+    let span = (backedge_pc - header_pc) + 1u64
+    let orig_to_snap: Vec<u32> = Vec.with_capacity(span + 1u64)
+
+    for rel in 0u64..span {
+        let cur_pc = header_pc + rel
+        let pc32 = cur_pc.to_u32()
+        orig_to_snap.push(instrs.len().to_u32())
+        match rc.ops[cur_pc] {
+            .GetVarR(dst, ni, _) => {
+                let vname = ch.names[ni.to_u64()]
+                let du = dst.to_u32()
+                let _ = cur_buf.remove(du)
+                let _ = cur_const_str.remove(du)
+                let _ = cur_method.remove(du)
+                if env_i32_map.get_cloned(vname) is .Some(sreg) {
+                    instrs.push(.EmitOp { op: .MoveI32 { dst: du, src: sreg } })
+                }
+            }
+            .SetVarR(ni, src, _, _) => {
+                let vname = ch.names[ni.to_u64()]
+                if env_i32_map.get_cloned(vname) is .Some(sreg) {
+                    instrs.push(.EmitOp { op: .MoveI32 { dst: sreg, src: src.to_u32() } })
+                }
+            }
+            .LoadConst(d, ci) => {
+                let du = d.to_u32()
+                let _ = cur_buf.remove(du)
+                let _ = cur_const_str.remove(du)
+                let _ = cur_method.remove(du)
+                let c = rc.consts[ci.to_u64()]
+                if c.is_str() {
+                    let s = vm.heap.get_str(c.as_str())
+                    if local_buf_id.get_cloned(du) is .Some(bid) {
+                        instrs.push(.EmitOp { op: .StrBufClear { buf_id: bid } })
+                        if !s.is_empty() {
+                            instrs.push(.EmitOp { op: .StrBufPushLit { buf_id: bid, lit: s } })
+                        }
+                        cur_buf.insert(du, bid)
+                    } else {
+                        cur_const_str.insert(du, s)
+                    }
+                } else {
+                    instrs.push(.EmitOp { op: .ConstI32 { dst: du, val: c.as_smi() } })
+                }
+            }
+            .Move(d, s) => {
+                let du = d.to_u32()
+                let su = s.to_u32()
+                let s_cs = cur_const_str.get_cloned(su)
+                let s_buf = cur_buf.get_cloned(su)
+                let s_m = cur_method.get_cloned(su)
+                let _ = cur_buf.remove(du)
+                let _ = cur_const_str.remove(du)
+                let _ = cur_method.remove(du)
+                if s_cs is .Some(cs) {
+                    if local_buf_id.get_cloned(du) is .Some(bid) {
+                        instrs.push(.EmitOp { op: .StrBufClear { buf_id: bid } })
+                        if !cs.is_empty() {
+                            instrs.push(.EmitOp { op: .StrBufPushLit { buf_id: bid, lit: cs } })
+                        }
+                        cur_buf.insert(du, bid)
+                    } else {
+                        cur_const_str.insert(du, cs)
+                    }
+                } else if s_buf is .Some(bid) {
+                    cur_buf.insert(du, bid)
+                } else if s_m is .Some(m) {
+                    cur_method.insert(du, m)
+                } else {
+                    instrs.push(.EmitOp { op: .MoveI32 { dst: du, src: su } })
+                }
+            }
+            .AddRR(d, a, b) => {
+                let du = d.to_u32()
+                let au = a.to_u32()
+                let bu = b.to_u32()
+                let a_buf = cur_buf.get_cloned(au)
+                let b_cs = cur_const_str.get_cloned(bu)
+                let _ = cur_buf.remove(du)
+                let _ = cur_const_str.remove(du)
+                let _ = cur_method.remove(du)
+                if a_buf is .Some(bid) {
+                    if b_cs is .Some(lit) {
+                        if !lit.is_empty() {
+                            instrs.push(.EmitOp { op: .StrBufPushLit { buf_id: bid, lit } })
+                        }
+                    } else {
+                        instrs.push(.EmitOp { op: .StrBufPushI32 { buf_id: bid, val_reg: bu } })
+                    }
+                    if au != du {
+                        let _ = cur_buf.remove(au)
+                    }
+                    cur_buf.insert(du, bid)
+                } else {
+                    instrs.push(.EmitOp { op: .AddI32Ovf { dst: du, lhs: au, rhs: bu, deopt_pc: pc32 } })
+                }
+            }
+            .GetPropR(dst, obj_r, ni, _) => {
+                let du = dst.to_u32()
+                let ou = obj_r.to_u32()
+                let pname = ch.names[ni.to_u64()]
+                let o_buf = cur_buf.get_cloned(ou)
+                let _ = cur_buf.remove(du)
+                let _ = cur_const_str.remove(du)
+                let _ = cur_method.remove(du)
+                let .Some(bid) = o_buf else { return .None }
+                if pname == "length" {
+                    instrs.push(.EmitOp { op: .StrBufLen { dst: du, buf_id: bid } })
+                } else if pname == "slice" {
+                    cur_method.insert(du, 1u8)
+                } else if pname == "charCodeAt" {
+                    cur_method.insert(du, 2u8)
+                }
+            }
+            .CallBoundR(dst, recv_r, callee_r, arg_base, _) => {
+                let du = dst.to_u32()
+                let ru = recv_r.to_u32()
+                let cu = callee_r.to_u32()
+                let r_buf = cur_buf.get_cloned(ru)
+                let c_m = cur_method.get_cloned(cu)
+                let _ = cur_buf.remove(du)
+                let _ = cur_const_str.remove(du)
+                let _ = cur_method.remove(du)
+                let .Some(sbid) = r_buf else { return .None }
+                let .Some(mc) = c_m else { return .None }
+                if mc == 1u8 {
+                    let dbid = slice_dst_buf.get_cloned(cur_pc) ?? 0u32
+                    instrs.push(.EmitOp { op: .StrBufSlice { dst_buf_id: dbid, src_buf_id: sbid, start_reg: arg_base.to_u32(), end_reg: arg_base.to_u32() + 1u32 } })
+                    cur_buf.insert(du, dbid)
+                } else {
+                    instrs.push(.EmitOp { op: .StrBufByteAt { dst: du, buf_id: sbid, idx_reg: arg_base.to_u32(), deopt_pc: pc32 } })
+                }
+            }
+            .CallMethodR(dst, recv_r, ni, arg_base, _, _) => {
+                let du = dst.to_u32()
+                let ru = recv_r.to_u32()
+                let pname = ch.names[ni.to_u64()]
+                let r_buf = cur_buf.get_cloned(ru)
+                let _ = cur_buf.remove(du)
+                let _ = cur_const_str.remove(du)
+                let _ = cur_method.remove(du)
+                let .Some(sbid) = r_buf else { return .None }
+                if pname == "slice" {
+                    let dbid = slice_dst_buf.get_cloned(cur_pc) ?? 0u32
+                    instrs.push(.EmitOp { op: .StrBufSlice { dst_buf_id: dbid, src_buf_id: sbid, start_reg: arg_base.to_u32(), end_reg: arg_base.to_u32() + 1u32 } })
+                    cur_buf.insert(du, dbid)
+                } else {
+                    instrs.push(.EmitOp { op: .StrBufByteAt { dst: du, buf_id: sbid, idx_reg: arg_base.to_u32(), deopt_pc: pc32 } })
+                }
+            }
+            .LoadSmi(dst, iv) => {
+                let du = dst.to_u32()
+                let _ = cur_buf.remove(du); let _ = cur_const_str.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: du, val: iv } })
+            }
+            .GuardLoopHoist(_, _) | .GuardVarMut(_, _, _) | .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => {}
+            .AddRI(dst, a, imm) => {
+                let du = dst.to_u32()
+                let _ = cur_buf.remove(du); let _ = cur_const_str.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: du, lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .AddI32RR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_buf.remove(du); let _ = cur_const_str.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .AddI32Wrap { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .AddI32RI(dst, a, imm) => {
+                let du = dst.to_u32()
+                let _ = cur_buf.remove(du); let _ = cur_const_str.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .AddI32Wrap { dst: du, lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .SubRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_buf.remove(du); let _ = cur_const_str.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: du, lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+            }
+            .SubRI(dst, a, imm) => {
+                let du = dst.to_u32()
+                let _ = cur_buf.remove(du); let _ = cur_const_str.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: du, lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .MulRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_buf.remove(du); let _ = cur_const_str.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .MulI32Ovf { dst: du, lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+            }
+            .MulRI(dst, a, imm) => {
+                let du = dst.to_u32()
+                let _ = cur_buf.remove(du); let _ = cur_const_str.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .MulI32Ovf { dst: du, lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .BitAndRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_buf.remove(du); let _ = cur_const_str.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .BitAnd { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .BitAndRI(dst, a, imm) => {
+                let du = dst.to_u32()
+                let _ = cur_buf.remove(du); let _ = cur_const_str.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .BitAnd { dst: du, lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .BitOrRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_buf.remove(du); let _ = cur_const_str.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .BitOr { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .BitOrRI(dst, a, imm) => {
+                let du = dst.to_u32()
+                let _ = cur_buf.remove(du); let _ = cur_const_str.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .BitOr { dst: du, lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .BitXorRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let _ = cur_buf.remove(du); let _ = cur_const_str.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .BitXor { dst: du, lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .NegR(dst, src) => {
+                let du = dst.to_u32()
+                let _ = cur_buf.remove(du); let _ = cur_const_str.remove(du); let _ = cur_method.remove(du)
+                instrs.push(.EmitOp { op: .NegI32Ovf { dst: du, src: src.to_u32(), deopt_pc: pc32 } })
+            }
+            .IncR(r) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .DecR(r) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .Jump(t) => instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            .JumpIfFalse(c, t) => instrs.push(.JumpIfFalse { cond_reg: c.to_u32(), cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            .LtRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .LeRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .LeI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .LtRRJumpFalse(a, b, t) => {
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: b.to_u32() } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .StrictEqRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .EqI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .IncRJump(r, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .IncRLtRIJump(r, lim, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm1, val: lim } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: r.to_u32(), rhs: tmp_imm1 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (rel + 1u64).to_u32() })
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .IncRLtRRJump(r, lim_r, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: r.to_u32(), rhs: lim_r.to_u32() } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (rel + 1u64).to_u32() })
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            _ => return .None
+        }
+    }
+
+    orig_to_snap.push(instrs.len().to_u32())
+    for r in live_out_regs {
+        instrs.push(.EmitOp { op: .WriteBackReg { reg: r, kind: .Int32 } })
+    }
+    for (_, sreg) in env_i32_vars {
+        instrs.push(.EmitOp { op: .WriteBackReg { reg: sreg, kind: .Int32 } })
+    }
+    let ret_r = if !env_i32_vars.is_empty() { env_i32_vars[0].1 } else if !live_out_regs.is_empty() { live_out_regs[0] } else { 0u32 }
+    instrs.push(.Return { reg: ret_r, kind: .Int32 })
+
+    patch_snapshot_jumps(mut instrs, orig_to_snap)
+
+    let (source_hash, ic_profile_hash) = hash_reg_chunk_code(rc, header_pc, backedge_pc + 1u64)
+    let snap = RegChunkSnapshot {
+        name: sanitize_t2_ident("strloop_", ch.name, cid)
+        reg_count: total_regs
+        arg_count: total_regs
+        instrs
+        ic_guards
+        source_hash
+        ic_profile_hash: ic_profile_hash ^ 0x5712_B0F1u64
+    }
+    let mres = try lower_reg_module(sanitize_t2_ident("osr_str_", ch.name, cid), 0u32, [snap])
+    let .Ok(mspec) = move mres else { return .None }
+
+    .Some(LiveLoopPlan {
+        mspec
+        cid
+        header_pc
+        backedge_pc
+        exit_pc
+        num_regs: orig_regs
+        kind: .StrConcatLoop {
             expected_proto_epoch: vm.heap.proto_epoch
             env_i32_vars
             live_in_regs
