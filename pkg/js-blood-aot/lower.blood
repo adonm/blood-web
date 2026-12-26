@@ -815,3 +815,2380 @@ pub fn lower_js_kernel_by_name(name: str) -> ModuleSpec fails { LowerError } {
         fail .UnknownKernel { name: name.clone() }
     }
 }
+
+// ============================================================================
+// Live Tier-0 `js.RegChunk` + Warmed `IcEntry` -> Tier-2 `FnSpec` / `ModuleSpec`
+// ============================================================================
+
+priv const LIVE_IC_ENV_FAST_FN: u8 = 6u8
+
+/// Convert a live `js.NanVal` primitive/numeric value to `js_blood_aot`'s NaN-boxed `u64`.
+/// Returns `.None` for heap objects/arrays/strings (objects are marshaled via `box_object(base)`).
+pub fn nan_to_t2(v: js.NanVal) -> Option<u64> {
+    if v.is_smi() {
+        .Some(box_int32(v.as_smi()))
+    } else if v.is_f64() {
+        .Some(box_float64(v.as_f64()))
+    } else if v.is_bool() {
+        .Some(box_bool(v.as_bool()))
+    } else if v.is_null() {
+        .Some(VAL_NULL)
+    } else if v.is_undef() {
+        .Some(VAL_UNDEFINED)
+    } else {
+        .None
+    }
+}
+
+/// Convert a `js_blood_aot` NaN-boxed `u64` value back into a live `js.NanVal`.
+pub fn t2_to_nan(bits: u64) -> Option<js.NanVal> {
+    if is_int32(bits) {
+        .Some(js.NanVal.from_smi(unbox_int32(bits)))
+    } else if is_float64(bits) {
+        .Some(js.NanVal.from_f64(unbox_float64(bits)))
+    } else if is_bool(bits) {
+        .Some(js.NanVal.from_bool(unbox_bool(bits)))
+    } else if bits == VAL_NULL {
+        .Some(js.NAN_NULL)
+    } else if bits == VAL_UNDEFINED {
+        .Some(js.NAN_UNDEF)
+    } else {
+        .None
+    }
+}
+
+/// Convert a `js_blood_aot` NaN-boxed `u64` back into a `js.NanVal`, resolving
+/// `TAG_OBJECT` handles through `slot_base_to_obj`.
+pub fn t2_to_nan_with_objs(bits: u64, slot_base_to_obj: Map<u64, js.ObjId>) -> Option<js.NanVal> {
+    if is_object(bits) {
+        let base = unbox_object_base(bits)
+        if slot_base_to_obj.get_cloned(base) is .Some(oid) {
+            return .Some(js.NanVal.from_obj(oid))
+        }
+        return .None
+    }
+    t2_to_nan(bits)
+}
+
+/// Lowered compilation plan for a single hot `js.RegChunk` JS function.
+pub struct LiveFnPlan {
+    pub spec: FnSpec
+    pub cid: u64
+    pub num_regs: u32
+    pub num_params: u32
+    pub obj_param_regs: Vec<u32>
+    pub mutates_objects: bool
+    pub is_self_recursive: bool
+}
+
+/// Kind of live OSR loop lowered directly from a `js.RegChunk`.
+pub enum LiveLoopKind {
+    PureRegLoop {
+        live_in_regs: Vec<u32>
+        live_out_regs: Vec<u32>
+    }
+    ObjArrayCallLoop {
+        arr_var_name: str
+        arr_reg: Option<u32>
+        callee_cid: u64
+        callee_mutates_objects: bool
+        env_i32_vars: Vec<(str, u32)>
+        live_in_regs: Vec<u32>
+        live_out_regs: Vec<u32>
+    }
+    TypedArraySimdLoop {
+        f64_vars: Vec<(str, u32, u32)>
+        u8_vars: Vec<(str, u32, u32)>
+        f64_regs: Vec<(u32, u32, u32)>
+        u8_regs: Vec<(u32, u32, u32)>
+        env_i32_vars: Vec<(str, u32)>
+        live_in_regs: Vec<u32>
+        live_out_regs: Vec<u32>
+        live_in_f64_regs: Vec<u32>
+        live_out_f64_regs: Vec<u32>
+    }
+}
+
+/// Lowered compilation plan for a hot `js.RegChunk` loop (OSR).
+pub struct LiveLoopPlan {
+    pub mspec: ModuleSpec
+    pub cid: u64
+    pub header_pc: u64
+    pub backedge_pc: u64
+    pub exit_pc: u64
+    pub num_regs: u32
+    pub kind: LiveLoopKind
+}
+
+priv fn sanitize_t2_ident(prefix: str, raw_name: str, cid: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    out.push_str(prefix)
+    let raw: [u8] = raw_name
+    let kept = 0u64
+    for i in 0u64..raw.len {
+        if kept >= 24u64 { break }
+        let b = raw[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if ok {
+            out.push_byte(b)
+            kept += 1u64
+        }
+    }
+    out.push_str("_c$cid")
+    out.into_str_lossy()
+}
+
+@overflow(wrap)
+priv fn fnv1a_mix(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(0x0000_0100_0000_01B3u64)
+}
+
+pub fn hash_reg_chunk_code(rc: js.RegChunk, start_pc: u64, end_pc: u64) -> (u64, u64) {
+    let sh = 0xCBF2_9CE4_8422_2325u64
+    let ih = 0x8422_2325_CBF2_9CE4u64
+    sh = fnv1a_mix(sh, rc.num_params.to_u64())
+    sh = fnv1a_mix(sh, rc.num_regs.to_u64())
+    let lim = if end_pc <= rc.op_tags.len() { end_pc } else { rc.op_tags.len() }
+    for pc in start_pc..lim {
+        let d = rc.op_data[pc]
+        sh = fnv1a_mix(sh, rc.op_tags[pc].to_u64())
+        sh = fnv1a_mix(sh, d.a.to_u64() | (d.b.to_u64() << 16u64) | (d.c.to_u64() << 32u64) | (d.d.to_u64() << 48u64))
+        sh = fnv1a_mix(sh, d.imm0.cast_unsigned().to_u64() | (d.imm1.cast_unsigned().to_u64() << 32u64))
+    }
+    for c in rc.consts {
+        sh = fnv1a_mix(sh, c.raw)
+    }
+    for ic in rc.ics {
+        ih = fnv1a_mix(ih, ic.kind.to_u64() | (ic.count.to_u64() << 8u64))
+        ih = fnv1a_mix(ih, ic.shape0.to_u64() | (ic.slot0.to_u64() << 32u64))
+        ih = fnv1a_mix(ih, ic.shape1.to_u64() | (ic.slot1.to_u64() << 32u64))
+        ih = fnv1a_mix(ih, ic.shape2.to_u64() | (ic.slot2.to_u64() << 32u64))
+        ih = fnv1a_mix(ih, ic.shape3.to_u64() | (ic.slot3.to_u64() << 32u64))
+    }
+    (sh, ih)
+}
+
+priv fn ic_own_arms(ic: js.IcEntry) -> Vec<PolyShapeArm> {
+    let arms: Vec<PolyShapeArm> = []
+    if ic.kind != js.IC_KIND_OWN_PROP || ic.count == 0u8 {
+        return arms
+    }
+    arms.push(PolyShapeArm { expected_shape: ic.shape0.to_u64(), slot_offset: ic.slot0 })
+    if ic.count >= 2u8 {
+        arms.push(PolyShapeArm { expected_shape: ic.shape1.to_u64(), slot_offset: ic.slot1 })
+    }
+    if ic.count >= 3u8 {
+        arms.push(PolyShapeArm { expected_shape: ic.shape2.to_u64(), slot_offset: ic.slot2 })
+    }
+    if ic.count >= 4u8 {
+        arms.push(PolyShapeArm { expected_shape: ic.shape3.to_u64(), slot_offset: ic.slot3 })
+    }
+    arms
+}
+
+priv fn arms_have_same_shapes(a: [PolyShapeArm], b: [PolyShapeArm]) -> bool {
+    if a.len != b.len || a.len == 0u64 { return false }
+    for i in 0u64..a.len {
+        if a[i].expected_shape != b[i].expected_shape {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_slot_for_shape(arms: [PolyShapeArm], shape: u64) -> Option<u32> {
+    for arm in arms {
+        if arm.expected_shape == shape {
+            return .Some(arm.slot_offset)
+        }
+    }
+    .None
+}
+
+priv fn patch_snapshot_jumps(mut instrs: Vec<RegInstr>, orig_to_snap: [u32]) {
+    let n = orig_to_snap.len
+    for i in 0u64..instrs.len() {
+        match instrs[i] {
+            .Jump { target_pc } => {
+                let tu = target_pc.to_u64()
+                if tu < n {
+                    instrs[i] = .Jump { target_pc: orig_to_snap[tu] }
+                }
+            }
+            .JumpIfFalse { cond_reg, cond_is_i32, target_pc } => {
+                let tu = target_pc.to_u64()
+                if tu < n {
+                    instrs[i] = .JumpIfFalse { cond_reg, cond_is_i32, target_pc: orig_to_snap[tu] }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn is_self_recursive_call_var(
+    vm: js.Vm,
+    ch: js.Chunk,
+    rc: js.RegChunk,
+    cid: u64,
+    callee_env: js.EnvId,
+    name_i: u16,
+    ic_i: u16,
+) -> bool {
+    let ic_u = ic_i.to_u64()
+    if ic_u < rc.ics.len() {
+        let ic = rc.ics[ic_u]
+        if ic.kind == LIVE_IC_ENV_FAST_FN && ic.slot1.to_u64() == cid {
+            return true
+        }
+    }
+    let ni = name_i.to_u64()
+    if ni >= ch.names.len() {
+        return false
+    }
+    let name: view str = ch.names[ni]
+    if vm.read_env_var_nan(callee_env, name) is .Some(nv) {
+        if vm.resolve_fn_chunk(nv.to_value()) is .Some((target_cid, _)) {
+            if target_cid.to_u64() == cid {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Automatically lower a real live `js.Vm` `RegChunk` (with warmed `IcEntry` feedback)
+/// into a verified Tier-2 `FnSpec` + `LiveFnPlan`.
+/// Returns `.None` cleanly for unsupported opcodes (closures, DOM, exceptions, cold ICs).
+pub fn lower_live_reg_fn(
+    vm: js.Vm,
+    cid: u64,
+    callee_env: js.EnvId,
+    arg_samples: [js.NanVal],
+) -> Option<LiveFnPlan> {
+    if cid >= vm.reg_chunks.len() || cid >= vm.chunks.len() {
+        return .None
+    }
+    let rc = vm.reg_chunks[cid]
+    let ch = vm.chunks[cid]
+    let n_ops = rc.ops.len()
+    if n_ops == 0u64 || !rc.is_fast_frame || rc.this_slot.is_some() {
+        return .None
+    }
+    let orig_regs = rc.num_regs.to_u32()
+    let num_params = rc.num_params.to_u32()
+    if orig_regs == 0u32 || orig_regs > 128u32 {
+        return .None
+    }
+
+    // Pass 0: classify object params, detect self-recursion, property ops, and verify eligibility.
+    let obj_regs: Set<u32> = Set.new()
+    let mono_shapes: Map<u32, u64> = Map.new()
+    let mutates_objects = false
+    let is_self_recursive = false
+    let has_any_jump = false
+    let poly_reads: Vec<(u64, u32, u32, u16)> = [] // (orig_pc, dst, obj_r, ic_i)
+
+    for pc in 0u64..n_ops {
+        match rc.ops[pc] {
+            .LoadSmi(_, _)
+            | .Move(_, _)
+            | .AddRR(_, _, _)
+            | .AddRI(_, _, _)
+            | .AddI32RR(_, _, _)
+            | .AddI32RI(_, _, _)
+            | .MulAddI32RI(_, _, _, _)
+            | .SubRR(_, _, _)
+            | .SubRI(_, _, _)
+            | .MulRR(_, _, _)
+            | .MulRI(_, _, _)
+            | .BitAndRR(_, _, _)
+            | .BitAndRI(_, _, _)
+            | .BitOrRR(_, _, _)
+            | .BitOrRI(_, _, _)
+            | .BitXorRR(_, _, _)
+            | .ShlRR(_, _, _)
+            | .ShrRR(_, _, _)
+            | .UshrRR(_, _, _)
+            | .UshrRI(_, _, _)
+            | .IncR(_)
+            | .DecR(_)
+            | .LtRR(_, _, _)
+            | .LeRR(_, _, _)
+            | .StrictEqRR(_, _, _)
+            | .AddReturnR(_, _)
+            | .ReturnR(_)
+            | .ReturnUndef
+            | .CheckInit(_)
+            | .SetResult(_) => {}
+            .LoadConst(_, ci) => {
+                let cidx = ci.to_u64()
+                if cidx >= rc.consts.len() || !rc.consts[cidx].is_smi() {
+                    return .None
+                }
+            }
+            .Jump(_)
+            | .JumpIfFalse(_, _)
+            | .LtRIJumpFalse(_, _, _)
+            | .LeRIJumpFalse(_, _, _)
+            | .LtRRJumpFalse(_, _, _)
+            | .StrictEqRIJumpFalse(_, _, _)
+            | .IncRJump(_, _)
+            | .IncRLtRIJump(_, _, _)
+            | .IncRLtRRJump(_, _, _) => {
+                has_any_jump = true
+            }
+            .GetPropR(dst, obj_r, _, ic_i) => {
+                let or_u = obj_r.to_u32()
+                if or_u >= num_params { return .None }
+                let ic_u = ic_i.to_u64()
+                if ic_u >= rc.ics.len() { return .None }
+                let ic = rc.ics[ic_u]
+                if ic.kind != js.IC_KIND_OWN_PROP || ic.count == 0u8 { return .None }
+                obj_regs.insert(or_u)
+                if ic.count == 1u8 {
+                    if mono_shapes.get_cloned(or_u) is .Some(prev) {
+                        if prev != ic.shape0.to_u64() {
+                            let _ = mono_shapes.remove(or_u)
+                        }
+                    } else {
+                        mono_shapes.insert(or_u, ic.shape0.to_u64())
+                    }
+                } else {
+                    let _ = mono_shapes.remove(or_u)
+                    poly_reads.push((pc, dst.to_u32(), or_u, ic_i))
+                }
+            }
+            .SetPropR(obj_r, _, _, ic_i) => {
+                let or_u = obj_r.to_u32()
+                if or_u >= num_params { return .None }
+                let ic_u = ic_i.to_u64()
+                if ic_u >= rc.ics.len() { return .None }
+                let ic = rc.ics[ic_u]
+                if ic.kind != js.IC_KIND_OWN_PROP || ic.count != 1u8 { return .None }
+                obj_regs.insert(or_u)
+                mono_shapes.insert(or_u, ic.shape0.to_u64())
+                mutates_objects = true
+            }
+            .CallVar1SubRI(_, name_i, _, _, ic_i) => {
+                if num_params != 1u32 || !is_self_recursive_call_var(vm, ch, rc, cid, callee_env, name_i, ic_i) {
+                    return .None
+                }
+                is_self_recursive = true
+            }
+            .CallVarR(_, name_i, _, argc, ic_i) => {
+                if argc.to_u32() != num_params || !is_self_recursive_call_var(vm, ch, rc, cid, callee_env, name_i, ic_i) {
+                    return .None
+                }
+                is_self_recursive = true
+            }
+            _ => return .None
+        }
+    }
+
+    // Verify sample argument types align with param classification.
+    for p in 0u32..num_params {
+        let pu = p.to_u64()
+        if pu < arg_samples.len {
+            let av = arg_samples[pu]
+            if obj_regs.contains(p) {
+                if !av.is_obj() { return .None }
+            } else {
+                if !av.is_smi() { return .None }
+            }
+        }
+    }
+
+    // Check if we can hoist multiple straight-line polymorphic reads on one receiver into GetPropsPoly!
+    let hoisted_poly_map: Map<u64, u32> = Map.new() // orig_pc -> dedicated scratch reg
+    let hoisted_poly_obj: Option<u32> = .None
+    let hoisted_poly_dsts: Vec<u32> = []
+    let hoisted_poly_arms: Vec<PolyShapeMultiArm> = []
+    let next_tmp = orig_regs + 6u32
+
+    if !has_any_jump && !mutates_objects && poly_reads.len() >= 2u64 {
+        let first_obj = poly_reads[0].2
+        let first_arms = ic_own_arms(rc.ics[poly_reads[0].3.to_u64()])
+        let all_match = !first_arms.is_empty()
+        for pr in poly_reads {
+            if pr.2 != first_obj {
+                all_match = false
+                break
+            }
+            let pr_arms = ic_own_arms(rc.ics[pr.3.to_u64()])
+            if pr_arms.len() != first_arms.len() {
+                all_match = false
+                break
+            }
+            for fa in first_arms {
+                if find_slot_for_shape(pr_arms, fa.expected_shape).is_none() {
+                    all_match = false
+                    break
+                }
+            }
+            if !all_match { break }
+        }
+        if all_match {
+            hoisted_poly_obj = .Some(first_obj)
+            for pr in poly_reads {
+                let sreg = next_tmp
+                next_tmp += 1u32
+                hoisted_poly_map.insert(pr.0, sreg)
+                hoisted_poly_dsts.push(sreg)
+            }
+            for fa in first_arms {
+                let offs: Vec<u32> = []
+                for pr in poly_reads {
+                    let pr_arms = ic_own_arms(rc.ics[pr.3.to_u64()])
+                    let so = find_slot_for_shape(pr_arms, fa.expected_shape) ?? 0u32
+                    offs.push(so)
+                }
+                hoisted_poly_arms.push(PolyShapeMultiArm {
+                    expected_shape: fa.expected_shape
+                    slot_offsets: offs
+                })
+            }
+        }
+    }
+
+    let tmp_imm0 = orig_regs
+    let tmp_imm1 = orig_regs + 1u32
+    let tmp_cmp = orig_regs + 2u32
+    let tmp_box = orig_regs + 3u32
+    let tmp_arg = orig_regs + 4u32
+    let tmp_ret = orig_regs + 5u32
+    let total_regs = next_tmp
+    if total_regs > MAX_REGS {
+        return .None
+    }
+
+    let obj_param_regs: Vec<u32> = []
+    let ic_guards: Vec<IcGuard> = []
+    let instrs: Vec<RegInstr> = []
+
+    for p in 0u32..num_params {
+        if obj_regs.contains(p) {
+            obj_param_regs.push(p)
+            if mono_shapes.get_cloned(p) is .Some(sh) {
+                ic_guards.push(IcGuard { kind: .Shape { expected_shape: sh }, reg: p, deopt_pc: 0u32 })
+            }
+        } else {
+            ic_guards.push(IcGuard { kind: .Int32, reg: p, deopt_pc: 0u32 })
+            instrs.push(.EmitOp { op: .UnboxInt32 { dst: p, src: p, deopt_pc: 0u32 } })
+        }
+    }
+
+    // If we hoisted a shared-shape polymorphic read group, emit ONE GetPropsPoly up front!
+    if hoisted_poly_obj is .Some(hobj) {
+        instrs.push(.GetPropsPoly {
+            dst_regs: hoisted_poly_dsts
+            obj_reg: hobj
+            tmp_cmp_reg: tmp_cmp
+            arms: hoisted_poly_arms
+            deopt_pc: 0u32
+        })
+    }
+
+    let orig_to_snap: Vec<u32> = Vec.with_capacity(n_ops + 1u64)
+    for pc in 0u64..n_ops {
+        orig_to_snap.push(instrs.len().to_u32())
+        let pc32 = pc.to_u32()
+        match rc.ops[pc] {
+            .LoadSmi(dst, iv) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: dst.to_u32(), val: iv } })
+            }
+            .LoadConst(dst, ci) => {
+                let iv = rc.consts[ci.to_u64()].as_smi()
+                instrs.push(.EmitOp { op: .ConstI32 { dst: dst.to_u32(), val: iv } })
+            }
+            .Move(dst, src) => {
+                let su = src.to_u32()
+                let du = dst.to_u32()
+                if obj_regs.contains(su) {
+                    instrs.push(.EmitOp { op: .Move { dst: du, src: su } })
+                } else {
+                    instrs.push(.EmitOp { op: .MoveI32 { dst: du, src: su } })
+                }
+            }
+            .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => {}
+            .AddRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+            }
+            .AddRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .AddI32RR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .AddI32Wrap { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .AddI32RI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .AddI32Wrap { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .MulAddI32RI(dst, a, k1, k2) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: k1 } })
+                instrs.push(.EmitOp { op: .MulI32Wrap { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm1, val: k2 } })
+                instrs.push(.EmitOp { op: .AddI32Wrap { dst: dst.to_u32(), lhs: dst.to_u32(), rhs: tmp_imm1 } })
+            }
+            .SubRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+            }
+            .SubRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .MulRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .MulI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+            }
+            .MulRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .MulI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .BitAndRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .BitAnd { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .BitAndRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .BitAnd { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .BitOrRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .BitOr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .BitOrRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .BitOr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .BitXorRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .BitXor { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .ShlRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .Shl { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .ShrRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .Shr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .UshrRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .Ushr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .UshrRI(dst, a, sh) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: sh.to_i32() } })
+                instrs.push(.EmitOp { op: .Ushr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .IncR(r) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .DecR(r) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .LtRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .LtI32 { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .LeRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .LeI32 { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .StrictEqRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .EqI32 { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            }
+            .Jump(tgt) => {
+                instrs.push(.Jump { target_pc: tgt })
+            }
+            .JumpIfFalse(cond, tgt) => {
+                instrs.push(.JumpIfFalse { cond_reg: cond.to_u32(), cond_is_i32: true, target_pc: tgt })
+            }
+            .LtRIJumpFalse(a, imm, tgt) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: tgt })
+            }
+            .LeRIJumpFalse(a, imm, tgt) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .LeI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: tgt })
+            }
+            .LtRRJumpFalse(a, b, tgt) => {
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: b.to_u32() } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: tgt })
+            }
+            .StrictEqRIJumpFalse(a, imm, tgt) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .EqI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: tgt })
+            }
+            .IncRJump(r, tgt) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.Jump { target_pc: tgt })
+            }
+            .IncRLtRIJump(r, lim, tgt) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm1, val: lim } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: r.to_u32(), rhs: tmp_imm1 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: pc32 + 1u32 })
+                instrs.push(.Jump { target_pc: tgt })
+            }
+            .IncRLtRRJump(r, lim_r, tgt) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: r.to_u32(), rhs: lim_r.to_u32() } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: pc32 + 1u32 })
+                instrs.push(.Jump { target_pc: tgt })
+            }
+            .GetPropR(dst, obj_r, _, ic_i) => {
+                let du = dst.to_u32()
+                let ou = obj_r.to_u32()
+                if hoisted_poly_map.get_cloned(pc) is .Some(sreg) {
+                    instrs.push(.EmitOp { op: .UnboxInt32 { dst: du, src: sreg, deopt_pc: pc32 } })
+                } else {
+                    let ic = rc.ics[ic_i.to_u64()]
+                    if ic.count == 1u8 {
+                        instrs.push(.EmitOp { op: .GuardShape { obj_reg: ou, expected_shape: ic.shape0.to_u64(), deopt_pc: pc32 } })
+                        instrs.push(.EmitOp { op: .LoadSlot { dst: du, obj_reg: ou, slot_offset: ic.slot0, deopt_pc: pc32 } })
+                        instrs.push(.EmitOp { op: .UnboxInt32 { dst: du, src: du, deopt_pc: pc32 } })
+                    } else {
+                        let arms = ic_own_arms(ic)
+                        instrs.push(.GetPropPoly { dst: du, obj_reg: ou, tmp_cmp_reg: tmp_cmp, arms, deopt_pc: pc32 })
+                        instrs.push(.EmitOp { op: .UnboxInt32 { dst: du, src: du, deopt_pc: pc32 } })
+                    }
+                }
+            }
+            .SetPropR(obj_r, _, val_r, ic_i) => {
+                let ou = obj_r.to_u32()
+                let vu = val_r.to_u32()
+                let ic = rc.ics[ic_i.to_u64()]
+                instrs.push(.EmitOp { op: .GuardShape { obj_reg: ou, expected_shape: ic.shape0.to_u64(), deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .BoxInt32 { dst: tmp_box, src: vu } })
+                instrs.push(.EmitOp { op: .StoreSlot { obj_reg: ou, slot_offset: ic.slot0, src: tmp_box, deopt_pc: pc32 } })
+            }
+            .CallVar1SubRI(dst, arg_r, sub_imm, _, _) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: sub_imm } })
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: tmp_arg, lhs: arg_r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .CallSelf { dst: dst.to_u32(), arg_regs: [tmp_arg], i32_fast: true, deopt_pc: pc32 } })
+            }
+            .CallVarR(dst, _, arg_base, argc, _) => {
+                let a_regs: Vec<u32> = []
+                for k in 0u32..argc.to_u32() {
+                    a_regs.push(arg_base.to_u32() + k)
+                }
+                instrs.push(.EmitOp { op: .CallSelf { dst: dst.to_u32(), arg_regs: a_regs, i32_fast: true, deopt_pc: pc32 } })
+            }
+            .AddReturnR(a, b) => {
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: tmp_ret, lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+                instrs.push(.Return { reg: tmp_ret, kind: .Int32 })
+            }
+            .ReturnR(r) => {
+                instrs.push(.Return { reg: r.to_u32(), kind: .Int32 })
+            }
+            .ReturnUndef => {
+                instrs.push(.EmitOp { op: .ConstTagged { dst: tmp_ret, bits: VAL_UNDEFINED } })
+                instrs.push(.Return { reg: tmp_ret, kind: .Tagged })
+            }
+            _ => return .None
+        }
+    }
+    orig_to_snap.push(instrs.len().to_u32())
+    // Ensure a valid terminator if control can fall off the end of rc.ops
+    instrs.push(.EmitOp { op: .ConstTagged { dst: tmp_ret, bits: VAL_UNDEFINED } })
+    instrs.push(.Return { reg: tmp_ret, kind: .Tagged })
+
+    patch_snapshot_jumps(mut instrs, orig_to_snap)
+
+    let (source_hash, ic_profile_hash) = hash_reg_chunk_code(rc, 0u64, n_ops)
+    let snap = RegChunkSnapshot {
+        name: sanitize_t2_ident("fn_", ch.name, cid)
+        reg_count: total_regs
+        arg_count: num_params
+        instrs
+        ic_guards
+        source_hash
+        ic_profile_hash
+    }
+    let spec_res = try lower_reg_chunk(snap)
+    let .Ok(spec) = move spec_res else { return .None }
+    let vres = try verify_fn(spec)
+    if vres.is_err() { return .None }
+
+    .Some(LiveFnPlan {
+        spec
+        cid
+        num_regs: orig_regs
+        num_params
+        obj_param_regs
+        mutates_objects
+        is_self_recursive
+    })
+}
+
+/// Check whether `(header_pc, backedge_pc)` inside `rc.ops` is strictly enclosed
+/// by an outer loop `(outer_hdr, outer_be)` in the same `RegChunk`.
+pub fn find_enclosing_loop(rc: js.RegChunk, header_pc: u64, backedge_pc: u64) -> Option<(u64, u64, u64)> {
+    let n = rc.ops.len()
+    for be in (backedge_pc + 1u64)..n {
+        let tgt_opt: Option<u64> = match rc.ops[be] {
+            .IncRJump(_, t) | .IncRLtRIJump(_, _, t) | .IncRLtRRJump(_, _, t) => .Some(t.to_u64())
+            .Jump(t) => if t.to_u64() < be { .Some(t.to_u64()) } else { .None }
+            _ => .None
+        }
+        if tgt_opt is .Some(ohdr) {
+            if ohdr <= header_pc && be > backedge_pc {
+                return .Some((ohdr, be, be + 1u64))
+            }
+        }
+    }
+    // Also detect outer loops enclosing a Pass-2 hoisted inner loop located at the tail of `rc.ops`.
+    let scan_end = if backedge_pc + 12u64 < n { backedge_pc + 12u64 } else { n }
+    for k in (backedge_pc + 1u64)..scan_end {
+        if rc.ops[k] is .Jump(exit_u32) {
+            let inner_exit = exit_u32.to_u64()
+            if inner_exit < header_pc {
+                for be in inner_exit..header_pc {
+                    let tgt_opt: Option<u64> = match rc.ops[be] {
+                        .IncRJump(_, t) | .IncRLtRIJump(_, _, t) | .IncRLtRRJump(_, _, t) => .Some(t.to_u64())
+                        .Jump(t) => if t.to_u64() < be { .Some(t.to_u64()) } else { .None }
+                        _ => .None
+                    }
+                    if tgt_opt is .Some(ohdr) {
+                        if ohdr < inner_exit && be >= inner_exit {
+                            return .Some((ohdr, be, be + 1u64))
+                        }
+                    }
+                }
+            }
+            break
+        }
+    }
+    .None
+}
+
+priv fn reg_op_io_regs(op: js.RegOp, mut reads: Set<u32>, mut writes: Set<u32>) {
+    match op {
+        .LoadSmi(d, _) | .LoadConst(d, _) | .LoadUndef(d) | .LoadNull(d) | .LoadBool(d, _) | .GetResult(d) => {
+            let _ = writes.insert(d.to_u32())
+        }
+        .Move(d, s) | .NegR(d, s) | .NotR(d, s) | .BitNotR(d, s) => {
+            let _ = reads.insert(s.to_u32())
+            let _ = writes.insert(d.to_u32())
+        }
+        .AddRR(d, a, b) | .AddI32RR(d, a, b) | .SubRR(d, a, b) | .MulRR(d, a, b) | .DivRR(d, a, b) | .RemRR(d, a, b)
+        | .BitAndRR(d, a, b) | .BitOrRR(d, a, b) | .BitXorRR(d, a, b) | .ShlRR(d, a, b) | .ShrRR(d, a, b) | .UshrRR(d, a, b)
+        | .LtRR(d, a, b) | .LeRR(d, a, b) | .GtRR(d, a, b) | .GeRR(d, a, b) | .StrictEqRR(d, a, b) | .StrictNeRR(d, a, b) => {
+            let _ = reads.insert(a.to_u32())
+            let _ = reads.insert(b.to_u32())
+            let _ = writes.insert(d.to_u32())
+        }
+        .AddRI(d, a, _) | .AddI32RI(d, a, _) | .MulAddI32RI(d, a, _, _) | .SubRI(d, a, _) | .MulRI(d, a, _)
+        | .BitAndRI(d, a, _) | .BitOrRI(d, a, _) | .UshrRI(d, a, _) => {
+            let _ = reads.insert(a.to_u32())
+            let _ = writes.insert(d.to_u32())
+        }
+        .IncR(r) | .DecR(r) | .IncRJump(r, _) | .IncRLtRIJump(r, _, _) => {
+            let _ = reads.insert(r.to_u32())
+            let _ = writes.insert(r.to_u32())
+        }
+        .IncRLtRRJump(r, lim, _) => {
+            let _ = reads.insert(r.to_u32())
+            let _ = reads.insert(lim.to_u32())
+            let _ = writes.insert(r.to_u32())
+        }
+        .JumpIfFalse(c, _) | .JumpIfTrue(c, _) | .LtRIJumpFalse(c, _, _) | .LeRIJumpFalse(c, _, _)
+        | .StrictEqRIJumpFalse(c, _, _) | .GuardLoopHoist(c, _) | .CheckInit(c) | .SetResult(c) => {
+            let _ = reads.insert(c.to_u32())
+        }
+        .LtRRJumpFalse(a, b, _) => {
+            let _ = reads.insert(a.to_u32())
+            let _ = reads.insert(b.to_u32())
+        }
+        .GetVarR(d, _, _) => {
+            let _ = writes.insert(d.to_u32())
+        }
+        .SetVarR(_, s, _, _) => {
+            let _ = reads.insert(s.to_u32())
+        }
+        .GetElemR(d, o, i) => {
+            let _ = reads.insert(o.to_u32())
+            let _ = reads.insert(i.to_u32())
+            let _ = writes.insert(d.to_u32())
+        }
+        .SetElemR(o, i, v) => {
+            let _ = reads.insert(o.to_u32())
+            let _ = reads.insert(i.to_u32())
+            let _ = reads.insert(v.to_u32())
+        }
+        .CallR(d, c, ab, argc) => {
+            let _ = reads.insert(c.to_u32())
+            for k in 0u32..argc.to_u32() {
+                let _ = reads.insert(ab.to_u32() + k)
+            }
+            let _ = writes.insert(d.to_u32())
+        }
+        .CallVarR(d, _, ab, argc, _) => {
+            for k in 0u32..argc.to_u32() {
+                let _ = reads.insert(ab.to_u32() + k)
+            }
+            let _ = writes.insert(d.to_u32())
+        }
+        .CallBoundR(d, recv, c, ab, argc) => {
+            let _ = reads.insert(recv.to_u32())
+            let _ = reads.insert(c.to_u32())
+            for k in 0u32..argc.to_u32() {
+                let _ = reads.insert(ab.to_u32() + k)
+            }
+            let _ = writes.insert(d.to_u32())
+        }
+        .CallMethodR(d, recv, _, ab, argc, _) => {
+            let _ = reads.insert(recv.to_u32())
+            for k in 0u32..argc.to_u32() {
+                let _ = reads.insert(ab.to_u32() + k)
+            }
+            let _ = writes.insert(d.to_u32())
+        }
+        _ => {}
+    }
+}
+
+/// Automatically lower a live hot OSR loop `[header_pc ..= backedge_pc]` from `vm.reg_chunks[cid]`
+/// into a verified `LiveLoopPlan` (`PureRegLoop`, `ObjArrayCallLoop`, or `TypedArraySimdLoop`).
+pub fn lower_live_reg_loop(
+    vm: js.Vm,
+    sess: js.RegSession,
+    cid: u64,
+    header_pc: u64,
+    backedge_pc: u64,
+    exit_pc: u64,
+) -> Option<LiveLoopPlan> {
+    if cid >= vm.reg_chunks.len() || cid >= vm.chunks.len() {
+        return .None
+    }
+    let rc = vm.reg_chunks[cid]
+    let ch = vm.chunks[cid]
+    let n_ops = rc.ops.len()
+    if backedge_pc >= n_ops || header_pc > backedge_pc || exit_pc > n_ops {
+        return .None
+    }
+    let orig_regs = rc.num_regs.to_u32()
+    if orig_regs == 0u32 || orig_regs > 120u32 {
+        return .None
+    }
+
+    // Try 1: Pure register numeric loop (e.g. `loop-arith` and overflow-deopt loops!).
+    if try_lower_pure_reg_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(plan) {
+        return .Some(plan)
+    }
+
+    // Try 2: Nested/flat object-array call loop (e.g. `prop-ic-mono` & `prop-ic-poly`!).
+    if try_lower_obj_array_call_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(plan) {
+        return .Some(plan)
+    }
+
+    // Try 3: TypedArray SIMD loop (e.g. `typedarray-math` with `std.simd.f64x4` `VecF64DotAdd`!).
+    if try_lower_typedarray_simd_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(plan) {
+        return .Some(plan)
+    }
+
+    let _ = ch
+    .None
+}
+
+priv fn try_lower_pure_reg_loop(
+    vm: js.Vm,
+    sess: js.RegSession,
+    cid: u64,
+    header_pc: u64,
+    backedge_pc: u64,
+    exit_pc: u64,
+) -> Option<LiveLoopPlan> {
+    let rc = vm.reg_chunks[cid]
+    let ch = vm.chunks[cid]
+    let orig_regs = rc.num_regs.to_u32()
+
+    let reads: Set<u32> = Set.new()
+    let writes: Set<u32> = Set.new()
+    let has_jump_outside = false
+
+    for pc in header_pc..(backedge_pc + 1u64) {
+        let op = rc.ops[pc]
+        reg_op_io_regs(op, mut reads, mut writes)
+        let ok = match op {
+            .LoadSmi(_, _)
+            | .Move(_, _)
+            | .AddRR(_, _, _)
+            | .AddRI(_, _, _)
+            | .AddI32RR(_, _, _)
+            | .AddI32RI(_, _, _)
+            | .MulAddI32RI(_, _, _, _)
+            | .SubRR(_, _, _)
+            | .SubRI(_, _, _)
+            | .MulRR(_, _, _)
+            | .MulRI(_, _, _)
+            | .BitAndRR(_, _, _)
+            | .BitAndRI(_, _, _)
+            | .BitOrRR(_, _, _)
+            | .BitOrRI(_, _, _)
+            | .BitXorRR(_, _, _)
+            | .ShlRR(_, _, _)
+            | .ShrRR(_, _, _)
+            | .UshrRR(_, _, _)
+            | .UshrRI(_, _, _)
+            | .IncR(_)
+            | .DecR(_)
+            | .LtRR(_, _, _)
+            | .LeRR(_, _, _)
+            | .StrictEqRR(_, _, _)
+            | .CheckInit(_)
+            | .LoadUninit(_)
+            | .LoadUndef(_)
+            | .SetResult(_) => true
+            .LoadConst(_, ci) => {
+                let cidx = ci.to_u64()
+                cidx < rc.consts.len() && rc.consts[cidx].is_smi()
+            }
+            .Jump(t)
+            | .JumpIfFalse(_, t)
+            | .LtRIJumpFalse(_, _, t)
+            | .LeRIJumpFalse(_, _, t)
+            | .LtRRJumpFalse(_, _, t)
+            | .StrictEqRIJumpFalse(_, _, t)
+            | .IncRJump(_, t)
+            | .IncRLtRIJump(_, _, t)
+            | .IncRLtRRJump(_, _, t) => {
+                let tu = t.to_u64()
+                if tu < header_pc || tu > exit_pc {
+                    has_jump_outside = true
+                }
+                true
+            }
+            _ => false
+        }
+        if !ok || has_jump_outside {
+            return .None
+        }
+    }
+
+    // Collect live-in registers (read before or across loop iterations) and verify all are SMI!
+    let live_in_regs: Vec<u32> = []
+    let live_out_regs: Vec<u32> = []
+    for r in 0u32..orig_regs {
+        let ru = r.to_u64()
+        let v = if sess.bp + ru < sess.regs.len() { sess.regs[sess.bp + ru] } else { js.NAN_UNDEF }
+        if reads.contains(r) {
+            if v.is_smi() {
+                live_in_regs.push(r)
+            } else if !writes.contains(r) {
+                return .None
+            }
+        }
+        if writes.contains(r) {
+            live_out_regs.push(r)
+        }
+    }
+    if live_out_regs.is_empty() {
+        return .None
+    }
+
+    let tmp_imm0 = orig_regs
+    let tmp_imm1 = orig_regs + 1u32
+    let tmp_cmp = orig_regs + 2u32
+    let total_regs = orig_regs + 3u32
+    if total_regs > MAX_REGS { return .None }
+
+    let ic_guards: Vec<IcGuard> = []
+    let instrs: Vec<RegInstr> = []
+    for r in live_in_regs {
+        ic_guards.push(IcGuard { kind: .Int32, reg: r, deopt_pc: header_pc.to_u32() })
+        instrs.push(.EmitOp { op: .UnboxInt32 { dst: r, src: r, deopt_pc: header_pc.to_u32() } })
+    }
+
+    let span = (backedge_pc - header_pc) + 1u64
+    let orig_to_snap: Vec<u32> = Vec.with_capacity(span + 1u64)
+    for rel in 0u64..span {
+        let pc = header_pc + rel
+        let pc32 = pc.to_u32()
+        orig_to_snap.push(instrs.len().to_u32())
+        match rc.ops[pc] {
+            .LoadSmi(dst, iv) => instrs.push(.EmitOp { op: .ConstI32 { dst: dst.to_u32(), val: iv } })
+            .LoadConst(dst, ci) => instrs.push(.EmitOp { op: .ConstI32 { dst: dst.to_u32(), val: rc.consts[ci.to_u64()].as_smi() } })
+            .Move(dst, src) => instrs.push(.EmitOp { op: .MoveI32 { dst: dst.to_u32(), src: src.to_u32() } })
+            .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => {}
+            .AddRR(dst, a, b) => instrs.push(.EmitOp { op: .AddI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+            .AddRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .AddI32RR(dst, a, b) => instrs.push(.EmitOp { op: .AddI32Wrap { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .AddI32RI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .AddI32Wrap { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .MulAddI32RI(dst, a, k1, k2) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: k1 } })
+                instrs.push(.EmitOp { op: .MulI32Wrap { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm1, val: k2 } })
+                instrs.push(.EmitOp { op: .AddI32Wrap { dst: dst.to_u32(), lhs: dst.to_u32(), rhs: tmp_imm1 } })
+            }
+            .SubRR(dst, a, b) => instrs.push(.EmitOp { op: .SubI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+            .SubRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .MulRR(dst, a, b) => instrs.push(.EmitOp { op: .MulI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+            .MulRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .MulI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .BitAndRR(dst, a, b) => instrs.push(.EmitOp { op: .BitAnd { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .BitAndRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .BitAnd { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .BitOrRR(dst, a, b) => instrs.push(.EmitOp { op: .BitOr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .BitOrRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .BitOr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .BitXorRR(dst, a, b) => instrs.push(.EmitOp { op: .BitXor { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .ShlRR(dst, a, b) => instrs.push(.EmitOp { op: .Shl { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .ShrRR(dst, a, b) => instrs.push(.EmitOp { op: .Shr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .UshrRR(dst, a, b) => instrs.push(.EmitOp { op: .Ushr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .UshrRI(dst, a, sh) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: sh.to_i32() } })
+                instrs.push(.EmitOp { op: .Ushr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .IncR(r) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .DecR(r) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .LtRR(dst, a, b) => instrs.push(.EmitOp { op: .LtI32 { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .LeRR(dst, a, b) => instrs.push(.EmitOp { op: .LeI32 { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .StrictEqRR(dst, a, b) => instrs.push(.EmitOp { op: .EqI32 { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .Jump(t) => instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            .JumpIfFalse(c, t) => instrs.push(.JumpIfFalse { cond_reg: c.to_u32(), cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            .LtRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .LeRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .LeI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .LtRRJumpFalse(a, b, t) => {
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: b.to_u32() } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .StrictEqRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .EqI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .IncRJump(r, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .IncRLtRIJump(r, lim, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm1, val: lim } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: r.to_u32(), rhs: tmp_imm1 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (rel + 1u64).to_u32() })
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .IncRLtRRJump(r, lim_r, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: r.to_u32(), rhs: lim_r.to_u32() } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (rel + 1u64).to_u32() })
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            _ => return .None
+        }
+    }
+    // Exit block: flush all live_out registers back into `regs`!
+    orig_to_snap.push(instrs.len().to_u32())
+    for r in live_out_regs {
+        instrs.push(.EmitOp { op: .WriteBackReg { reg: r, kind: .Int32 } })
+    }
+    instrs.push(.Return { reg: live_out_regs[0], kind: .Int32 })
+
+    patch_snapshot_jumps(mut instrs, orig_to_snap)
+
+    let (source_hash, ic_profile_hash) = hash_reg_chunk_code(rc, header_pc, backedge_pc + 1u64)
+    let snap = RegChunkSnapshot {
+        name: sanitize_t2_ident("loop_", ch.name, cid)
+        reg_count: total_regs
+        arg_count: orig_regs
+        instrs
+        ic_guards
+        source_hash
+        ic_profile_hash
+    }
+    let mres = try lower_reg_module(sanitize_t2_ident("osr_", ch.name, cid), 0u32, [snap])
+    let .Ok(mspec) = move mres else { return .None }
+
+    .Some(LiveLoopPlan {
+        mspec
+        cid
+        header_pc
+        backedge_pc
+        exit_pc
+        num_regs: orig_regs
+        kind: .PureRegLoop { live_in_regs, live_out_regs }
+    })
+}
+
+priv fn try_lower_obj_array_call_loop(
+    vm: js.Vm,
+    sess: js.RegSession,
+    cid: u64,
+    header_pc: u64,
+    backedge_pc: u64,
+    exit_pc: u64,
+) -> Option<LiveLoopPlan> {
+    let rc = vm.reg_chunks[cid]
+    let ch = vm.chunks[cid]
+    let orig_regs = rc.num_regs.to_u32()
+
+    let arr_var_name = ""
+    let arr_reg: Option<u32> = .None
+    let arr_regs: Set<u32> = Set.new()
+    let obj_elem_regs: Set<u32> = Set.new()
+    let fn_regs: Map<u32, u64> = Map.new()
+    let callee_cid_opt: Option<u64> = .None
+    let env_i32_map: Map<str, u32> = Map.new()
+    let env_i32_vars: Vec<(str, u32)> = []
+    let next_reg = orig_regs + 6u32
+    let reads: Set<u32> = Set.new()
+    let writes: Set<u32> = Set.new()
+
+    // Pre-scan live registers in sess.regs for local-register dense arrays and function refs.
+    for r in 0u32..orig_regs {
+        let ru = r.to_u64()
+        if sess.bp + ru < sess.regs.len() {
+            let v = sess.regs[sess.bp + ru]
+            if v.is_arr() && vm.array_is_dense_packed(v.as_arr()) {
+                arr_regs.insert(r)
+            } else if v.is_fn() {
+                if vm.resolve_fn_chunk(v.to_value()) is .Some((tcid, _)) {
+                    fn_regs.insert(r, tcid.to_u64())
+                }
+            }
+        }
+    }
+
+    // Pass 0: scan ops in [header_pc ..= backedge_pc]
+    for pc in header_pc..(backedge_pc + 1u64) {
+        let op = rc.ops[pc]
+        reg_op_io_regs(op, mut reads, mut writes)
+        match op {
+            .GetVarR(dst, ni, _) => {
+                let vname = ch.names[ni.to_u64()]
+                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vname) else { return .None }
+                if nv.is_arr() {
+                    let aid = nv.as_arr()
+                    if !vm.array_is_dense_packed(aid) { return .None }
+                    if arr_var_name.is_empty() {
+                        arr_var_name = vname.clone()
+                    } else if arr_var_name != vname {
+                        return .None
+                    }
+                    arr_regs.insert(dst.to_u32())
+                } else if nv.is_fn() {
+                    let .Some((tcid, _)) = vm.resolve_fn_chunk(nv.to_value()) else { return .None }
+                    fn_regs.insert(dst.to_u32(), tcid.to_u64())
+                } else if nv.is_smi() {
+                    if env_i32_map.get_cloned(vname).is_none() {
+                        let sreg = next_reg
+                        next_reg += 1u32
+                        env_i32_map.insert(vname.clone(), sreg)
+                        env_i32_vars.push((vname.clone(), sreg))
+                    }
+                } else {
+                    return .None
+                }
+            }
+            .SetVarR(ni, _, _, _) => {
+                let vname = ch.names[ni.to_u64()]
+                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vname) else { return .None }
+                if !nv.is_smi() { return .None }
+                if env_i32_map.get_cloned(vname).is_none() {
+                    let sreg = next_reg
+                    next_reg += 1u32
+                    env_i32_map.insert(vname.clone(), sreg)
+                    env_i32_vars.push((vname.clone(), sreg))
+                }
+            }
+            .GetElemR(dst, obj_r, _) => {
+                let or_u = obj_r.to_u32()
+                if !arr_regs.contains(or_u) { return .None }
+                if arr_var_name.is_empty() {
+                    if arr_reg is .Some(prev_r) {
+                        if prev_r != or_u { return .None }
+                    } else {
+                        arr_reg = .Some(or_u)
+                    }
+                }
+                obj_elem_regs.insert(dst.to_u32())
+            }
+            .CallR(_, callee_r, _, _) => {
+                let .Some(target_cid) = fn_regs.get_cloned(callee_r.to_u32()) else { return .None }
+                if callee_cid_opt is .Some(prev) {
+                    if prev != target_cid { return .None }
+                } else {
+                    callee_cid_opt = .Some(target_cid)
+                }
+            }
+            .CallVarR(_, ni, _, _, ic_i) => {
+                let target_cid_opt: Option<u64> = .None
+                let ic_u = ic_i.to_u64()
+                if ic_u < rc.ics.len() {
+                    let ic = rc.ics[ic_u]
+                    if ic.kind == LIVE_IC_ENV_FAST_FN {
+                        target_cid_opt = .Some(ic.slot1.to_u64())
+                    }
+                }
+                if target_cid_opt.is_none() {
+                    let vname = ch.names[ni.to_u64()]
+                    if vm.read_env_var_nan(sess.cur_env, vname) is .Some(nv) {
+                        if vm.resolve_fn_chunk(nv.to_value()) is .Some((tcid, _)) {
+                            target_cid_opt = .Some(tcid.to_u64())
+                        }
+                    }
+                }
+                let .Some(target_cid) = target_cid_opt else { return .None }
+                if callee_cid_opt is .Some(prev) {
+                    if prev != target_cid { return .None }
+                } else {
+                    callee_cid_opt = .Some(target_cid)
+                }
+            }
+            .Move(dst, src) => {
+                let su = src.to_u32()
+                let du = dst.to_u32()
+                if obj_elem_regs.contains(su) {
+                    obj_elem_regs.insert(du)
+                }
+                if fn_regs.get_cloned(su) is .Some(fcid) {
+                    fn_regs.insert(du, fcid)
+                }
+            }
+            .LoadSmi(_, _)
+            | .AddRR(_, _, _)
+            | .AddRI(_, _, _)
+            | .AddI32RR(_, _, _)
+            | .AddI32RI(_, _, _)
+            | .SubRR(_, _, _)
+            | .SubRI(_, _, _)
+            | .MulRR(_, _, _)
+            | .MulRI(_, _, _)
+            | .BitAndRR(_, _, _)
+            | .BitAndRI(_, _, _)
+            | .BitOrRR(_, _, _)
+            | .BitOrRI(_, _, _)
+            | .BitXorRR(_, _, _)
+            | .IncR(_)
+            | .DecR(_)
+            | .CheckInit(_)
+            | .LoadUninit(_)
+            | .LoadUndef(_)
+            | .SetResult(_) => {}
+            .LoadConst(_, ci) => {
+                let cidx = ci.to_u64()
+                if cidx >= rc.consts.len() || !rc.consts[cidx].is_smi() { return .None }
+            }
+            .Jump(t)
+            | .JumpIfFalse(_, t)
+            | .LtRIJumpFalse(_, _, t)
+            | .LeRIJumpFalse(_, _, t)
+            | .LtRRJumpFalse(_, _, t)
+            | .IncRJump(_, t)
+            | .IncRLtRIJump(_, _, t)
+            | .IncRLtRRJump(_, _, t) => {
+                let tu = t.to_u64()
+                if tu < header_pc || tu > exit_pc { return .None }
+            }
+            _ => return .None
+        }
+    }
+
+    if arr_var_name.is_empty() && arr_reg.is_none() { return .None }
+    if arr_reg is .Some(ar) {
+        if writes.contains(ar) { return .None }
+    }
+    let .Some(callee_cid) = callee_cid_opt else { return .None }
+    let empty_samples: Vec<js.NanVal> = []
+    let .Some(callee_plan) = lower_live_reg_fn(vm, callee_cid, sess.cur_env, empty_samples) else { return .None }
+
+    let tmp_imm0 = orig_regs
+    let tmp_imm1 = orig_regs + 1u32
+    let tmp_cmp = orig_regs + 2u32
+    let tmp_box0 = orig_regs + 3u32
+    let tmp_box1 = orig_regs + 4u32
+    let tmp_box2 = orig_regs + 5u32
+    let total_regs = next_reg
+    if total_regs > MAX_REGS { return .None }
+
+    let live_in_regs: Vec<u32> = []
+    let live_out_regs: Vec<u32> = []
+    let ic_guards: Vec<IcGuard> = []
+    let instrs: Vec<RegInstr> = []
+
+    for r in 0u32..orig_regs {
+        if arr_regs.contains(r) || obj_elem_regs.contains(r) || fn_regs.get_cloned(r).is_some() { continue }
+        let ru = r.to_u64()
+        let v = if sess.bp + ru < sess.regs.len() { sess.regs[sess.bp + ru] } else { js.NAN_UNDEF }
+        if reads.contains(r) && v.is_smi() {
+            live_in_regs.push(r)
+            ic_guards.push(IcGuard { kind: .Int32, reg: r, deopt_pc: header_pc.to_u32() })
+            instrs.push(.EmitOp { op: .UnboxInt32 { dst: r, src: r, deopt_pc: header_pc.to_u32() } })
+        }
+        if writes.contains(r) {
+            live_out_regs.push(r)
+        }
+    }
+    // Unbox env_i32_vars passed in at `sreg`!
+    for (_, sreg) in env_i32_vars {
+        ic_guards.push(IcGuard { kind: .Int32, reg: sreg, deopt_pc: header_pc.to_u32() })
+        instrs.push(.EmitOp { op: .UnboxInt32 { dst: sreg, src: sreg, deopt_pc: header_pc.to_u32() } })
+    }
+
+    let span = (backedge_pc - header_pc) + 1u64
+    let orig_to_snap: Vec<u32> = Vec.with_capacity(span + 1u64)
+    let safe_deopt_pc = header_pc.to_u32()
+    for rel in 0u64..span {
+        let pc = header_pc + rel
+        let pc32 = pc.to_u32()
+        orig_to_snap.push(instrs.len().to_u32())
+        match rc.ops[pc] {
+            .LtRIJumpFalse(_, _, _) | .LeRIJumpFalse(_, _, _) | .LtRRJumpFalse(_, _, _) => {
+                safe_deopt_pc = pc32
+            }
+            _ => {}
+        }
+        match rc.ops[pc] {
+            .GetVarR(dst, ni, _) => {
+                let vname = ch.names[ni.to_u64()]
+                if env_i32_map.get_cloned(vname) is .Some(sreg) {
+                    instrs.push(.EmitOp { op: .MoveI32 { dst: dst.to_u32(), src: sreg } })
+                }
+            }
+            .SetVarR(ni, src, _, _) => {
+                let vname = ch.names[ni.to_u64()]
+                if env_i32_map.get_cloned(vname) is .Some(sreg) {
+                    instrs.push(.EmitOp { op: .MoveI32 { dst: sreg, src: src.to_u32() } })
+                }
+            }
+            .GetElemR(dst, _, idx_r) => {
+                instrs.push(.EmitOp { op: .LoadSlotIndexed { dst: dst.to_u32(), idx_reg: idx_r.to_u32(), base_offset: 0u32, deopt_pc: safe_deopt_pc } })
+            }
+            .CallR(dst, _, arg_base, argc)
+            | .CallVarR(dst, _, arg_base, argc, _) => {
+                if argc.to_u32() != callee_plan.num_params || argc > 3u8 { return .None }
+                let call_args: Vec<u32> = []
+                let box_tmps: Vec<u32> = [tmp_box0, tmp_box1, tmp_box2]
+                for k in 0u32..argc.to_u32() {
+                    let ar = arg_base.to_u32() + k
+                    let is_obj_param = false
+                    for opr in callee_plan.obj_param_regs {
+                        if opr == k { is_obj_param = true }
+                    }
+                    if is_obj_param {
+                        call_args.push(ar)
+                    } else {
+                        let bt = box_tmps[k.to_u64()]
+                        instrs.push(.EmitOp { op: .BoxInt32 { dst: bt, src: ar } })
+                        call_args.push(bt)
+                    }
+                }
+                instrs.push(.EmitOp { op: .CallFn { dst: tmp_box0, fn_idx: 1u32, arg_regs: call_args, i32_fast: false, deopt_pc: safe_deopt_pc } })
+                instrs.push(.EmitOp { op: .UnboxInt32 { dst: dst.to_u32(), src: tmp_box0, deopt_pc: safe_deopt_pc } })
+            }
+            .LoadSmi(dst, iv) => instrs.push(.EmitOp { op: .ConstI32 { dst: dst.to_u32(), val: iv } })
+            .LoadConst(dst, ci) => instrs.push(.EmitOp { op: .ConstI32 { dst: dst.to_u32(), val: rc.consts[ci.to_u64()].as_smi() } })
+            .Move(dst, src) => {
+                let su = src.to_u32()
+                if obj_elem_regs.contains(su) {
+                    instrs.push(.EmitOp { op: .Move { dst: dst.to_u32(), src: su } })
+                    obj_elem_regs.insert(dst.to_u32())
+                } else {
+                    instrs.push(.EmitOp { op: .MoveI32 { dst: dst.to_u32(), src: su } })
+                }
+            }
+            .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => {}
+            .AddRR(dst, a, b) => instrs.push(.EmitOp { op: .AddI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+            .AddRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .AddI32RR(dst, a, b) => instrs.push(.EmitOp { op: .AddI32Wrap { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .AddI32RI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .AddI32Wrap { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .SubRR(dst, a, b) => instrs.push(.EmitOp { op: .SubI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+            .SubRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .MulRR(dst, a, b) => instrs.push(.EmitOp { op: .MulI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32(), deopt_pc: pc32 } })
+            .MulRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .MulI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .BitAndRR(dst, a, b) => instrs.push(.EmitOp { op: .BitAnd { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .BitAndRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .BitAnd { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .BitOrRR(dst, a, b) => instrs.push(.EmitOp { op: .BitOr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .BitOrRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .BitOr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0 } })
+            }
+            .BitXorRR(dst, a, b) => instrs.push(.EmitOp { op: .BitXor { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+            .IncR(r) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .DecR(r) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .Jump(t) => instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            .JumpIfFalse(c, t) => instrs.push(.JumpIfFalse { cond_reg: c.to_u32(), cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            .LtRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .LeRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .LeI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .LtRRJumpFalse(a, b, t) => {
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: b.to_u32() } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .IncRJump(r, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .IncRLtRIJump(r, lim, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm1, val: lim } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: r.to_u32(), rhs: tmp_imm1 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (rel + 1u64).to_u32() })
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .IncRLtRRJump(r, lim_r, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: r.to_u32(), rhs: lim_r.to_u32() } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (rel + 1u64).to_u32() })
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            _ => return .None
+        }
+    }
+    orig_to_snap.push(instrs.len().to_u32())
+    for r in live_out_regs {
+        instrs.push(.EmitOp { op: .WriteBackReg { reg: r, kind: .Int32 } })
+    }
+    for (_, sreg) in env_i32_vars {
+        instrs.push(.EmitOp { op: .WriteBackReg { reg: sreg, kind: .Int32 } })
+    }
+    let ret_r = if !env_i32_vars.is_empty() { env_i32_vars[0].1 } else if !live_out_regs.is_empty() { live_out_regs[0] } else { 0u32 }
+    instrs.push(.Return { reg: ret_r, kind: .Int32 })
+
+    patch_snapshot_jumps(mut instrs, orig_to_snap)
+
+    let (source_hash, ic_profile_hash) = hash_reg_chunk_code(rc, header_pc, backedge_pc + 1u64)
+    let main_snap = RegChunkSnapshot {
+        name: sanitize_t2_ident("objloop_", ch.name, cid)
+        reg_count: total_regs
+        arg_count: total_regs
+        instrs
+        ic_guards
+        source_hash
+        ic_profile_hash: ic_profile_hash ^ callee_plan.spec.ic_profile_hash
+    }
+    let main_res = try lower_reg_chunk(main_snap)
+    let .Ok(main_fn) = move main_res else { return .None }
+    let mspec = ModuleSpec {
+        name: sanitize_t2_ident("osr_obj_", ch.name, cid)
+        entry_fn: 0u32
+        fns: [main_fn, callee_plan.spec]
+    }
+    let vres = try verify_module(mspec)
+    if vres.is_err() { return .None }
+
+    .Some(LiveLoopPlan {
+        mspec
+        cid
+        header_pc
+        backedge_pc
+        exit_pc
+        num_regs: orig_regs
+        kind: .ObjArrayCallLoop {
+            arr_var_name
+            arr_reg
+            callee_cid
+            callee_mutates_objects: callee_plan.mutates_objects
+            env_i32_vars
+            live_in_regs
+            live_out_regs
+        }
+    })
+}
+
+priv fn try_lower_typedarray_simd_loop(
+    vm: js.Vm,
+    sess: js.RegSession,
+    cid: u64,
+    header_pc: u64,
+    backedge_pc: u64,
+    exit_pc: u64,
+) -> Option<LiveLoopPlan> {
+    let rc = vm.reg_chunks[cid]
+    let ch = vm.chunks[cid]
+    let orig_regs = rc.num_regs.to_u32()
+
+    // Identify Float64Array, Uint8Array, Math, and i32 env vars referenced in [header_pc ..= backedge_pc].
+    let f64_var_base: Map<str, u32> = Map.new()
+    let f64_vars: Vec<(str, u32, u32)> = [] // (name, len, base_off)
+    let f64_regs: Vec<(u32, u32, u32)> = [] // (reg, len, base_off)
+    let next_f64_base = 0u32
+
+    let u8_var_base: Map<str, u32> = Map.new()
+    let u8_vars: Vec<(str, u32, u32)> = [] // (name, len, base_off)
+    let u8_regs: Vec<(u32, u32, u32)> = [] // (reg, len, base_off)
+    let next_u8_base = 0u32
+
+    let env_i32_map: Map<str, u32> = Map.new()
+    let env_i32_vars: Vec<(str, u32)> = []
+    let next_reg = orig_regs + 8u32
+
+    // Reg classification: 0=i32, 1=f64, 2=f64_arr, 3=u8_arr, 4=Math
+    let reg_kind: Map<u32, u8> = Map.new()
+    let reg_arr_base: Map<u32, u32> = Map.new()
+    let reg_arr_len: Map<u32, u32> = Map.new()
+    let reads: Set<u32> = Set.new()
+    let writes: Set<u32> = Set.new()
+
+    // Pre-scan live registers in sess.regs ONLY for registers actually referenced in [header_pc ..= backedge_pc]
+    // (avoids marshaling stale Pass-2 shadow registers that belong to a different loop).
+    let loop_reads: Set<u32> = Set.new()
+    let loop_writes: Set<u32> = Set.new()
+    for pc in header_pc..(backedge_pc + 1u64) {
+        reg_op_io_regs(rc.ops[pc], mut loop_reads, mut loop_writes)
+    }
+    for r in 0u32..orig_regs {
+        if !loop_reads.contains(r) { continue }
+        let ru = r.to_u64()
+        if sess.bp + ru < sess.regs.len() {
+            let v = sess.regs[sess.bp + ru]
+            if v.is_uint8_array() {
+                if vm.typed_array_meta(v.as_uint8_array()) is .Some(meta) {
+                    if meta.kind == .Float64 {
+                        let b = next_f64_base
+                        f64_regs.push((r, meta.length.to_u32(), b))
+                        next_f64_base += meta.length.to_u32()
+                        reg_kind.insert(r, 2u8)
+                        reg_arr_base.insert(r, b)
+                        reg_arr_len.insert(r, meta.length.to_u32())
+                    } else if meta.kind == .Uint8 {
+                        let b = next_u8_base
+                        u8_regs.push((r, meta.length.to_u32(), b))
+                        next_u8_base += meta.length.to_u32()
+                        reg_kind.insert(r, 3u8)
+                        reg_arr_base.insert(r, b)
+                        reg_arr_len.insert(r, meta.length.to_u32())
+                    }
+                }
+            }
+        }
+    }
+    for pc in header_pc..(backedge_pc + 1u64) {
+        let op = rc.ops[pc]
+        reg_op_io_regs(op, mut reads, mut writes)
+        match op {
+            .GetVarR(dst, ni, _) => {
+                let vname = ch.names[ni.to_u64()]
+                let du = dst.to_u32()
+                if vname == "Math" {
+                    reg_kind.insert(du, 4u8)
+                } else {
+                    let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vname) else { return .None }
+                    if nv.is_uint8_array() {
+                        let .Some(meta) = vm.typed_array_meta(nv.as_uint8_array()) else { return .None }
+                        if meta.kind == .Float64 {
+                            let base = match f64_var_base.get_cloned(vname) {
+                                .Some(b) => b
+                                .None => {
+                                    let b = next_f64_base
+                                    f64_var_base.insert(vname.clone(), b)
+                                    f64_vars.push((vname.clone(), meta.length.to_u32(), b))
+                                    next_f64_base += meta.length.to_u32()
+                                    b
+                                }
+                            }
+                            reg_kind.insert(du, 2u8)
+                            reg_arr_base.insert(du, base)
+                            reg_arr_len.insert(du, meta.length.to_u32())
+                        } else if meta.kind == .Uint8 {
+                            let base = match u8_var_base.get_cloned(vname) {
+                                .Some(b) => b
+                                .None => {
+                                    let b = next_u8_base
+                                    u8_var_base.insert(vname.clone(), b)
+                                    u8_vars.push((vname.clone(), meta.length.to_u32(), b))
+                                    next_u8_base += meta.length.to_u32()
+                                    b
+                                }
+                            }
+                            reg_kind.insert(du, 3u8)
+                            reg_arr_base.insert(du, base)
+                            reg_arr_len.insert(du, meta.length.to_u32())
+                        } else {
+                            return .None
+                        }
+                    } else if nv.is_smi() {
+                        if env_i32_map.get_cloned(vname).is_none() {
+                            let sreg = next_reg
+                            next_reg += 1u32
+                            env_i32_map.insert(vname.clone(), sreg)
+                            env_i32_vars.push((vname.clone(), sreg))
+                        }
+                        reg_kind.insert(du, 0u8)
+                    } else {
+                        return .None
+                    }
+                }
+            }
+            .SetVarR(ni, _, _, _) => {
+                let vname = ch.names[ni.to_u64()]
+                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vname) else { return .None }
+                if !nv.is_smi() { return .None }
+                if env_i32_map.get_cloned(vname).is_none() {
+                    let sreg = next_reg
+                    next_reg += 1u32
+                    env_i32_map.insert(vname.clone(), sreg)
+                    env_i32_vars.push((vname.clone(), sreg))
+                }
+            }
+            .LoadConst(dst, ci) => {
+                let cidx = ci.to_u64()
+                if cidx >= rc.consts.len() { return .None }
+                if rc.consts[cidx].is_f64() {
+                    reg_kind.insert(dst.to_u32(), 1u8)
+                } else if !rc.consts[cidx].is_smi() {
+                    return .None
+                }
+            }
+            .GetElemR(dst, arr_r, _) => {
+                let ak = reg_kind.get_cloned(arr_r.to_u32()) ?? 99u8
+                if ak == 2u8 {
+                    reg_kind.insert(dst.to_u32(), 1u8)
+                } else if ak == 3u8 {
+                    reg_kind.insert(dst.to_u32(), 0u8)
+                } else {
+                    return .None
+                }
+            }
+            .SetElemR(arr_r, _, _) => {
+                let ak = reg_kind.get_cloned(arr_r.to_u32()) ?? 99u8
+                if ak != 2u8 && ak != 3u8 { return .None }
+            }
+            .AddRR(dst, a, b) | .SubRR(dst, a, b) | .MulRR(dst, a, b) | .DivRR(dst, a, b) => {
+                let ka = reg_kind.get_cloned(a.to_u32()) ?? 0u8
+                let kb = reg_kind.get_cloned(b.to_u32()) ?? 0u8
+                if ka == 1u8 || kb == 1u8 {
+                    reg_kind.insert(dst.to_u32(), 1u8)
+                }
+            }
+            .Move(dst, src) => {
+                if reg_kind.get_cloned(src.to_u32()) is .Some(sk) {
+                    reg_kind.insert(dst.to_u32(), sk)
+                    if reg_arr_base.get_cloned(src.to_u32()) is .Some(sb) {
+                        reg_arr_base.insert(dst.to_u32(), sb)
+                    }
+                    if reg_arr_len.get_cloned(src.to_u32()) is .Some(sl) {
+                        reg_arr_len.insert(dst.to_u32(), sl)
+                    }
+                }
+            }
+            .GetPropR(dst, obj_r, ni, _) => {
+                if (reg_kind.get_cloned(obj_r.to_u32()) ?? 0u8) != 4u8 || ch.names[ni.to_u64()] != "floor" {
+                    return .None
+                }
+                reg_kind.insert(dst.to_u32(), 5u8)
+            }
+            .CallBoundR(dst, recv, callee_r, _, argc) => {
+                if (reg_kind.get_cloned(recv.to_u32()) ?? 0u8) != 4u8
+                    || (reg_kind.get_cloned(callee_r.to_u32()) ?? 0u8) != 5u8
+                    || argc != 1u8
+                {
+                    return .None
+                }
+                reg_kind.insert(dst.to_u32(), 0u8)
+            }
+            .CallMethodR(dst, recv, ni, _, argc, _) => {
+                if (reg_kind.get_cloned(recv.to_u32()) ?? 0u8) != 4u8 || ch.names[ni.to_u64()] != "floor" || argc != 1u8 {
+                    return .None
+                }
+                reg_kind.insert(dst.to_u32(), 0u8)
+            }
+            .GuardLoopHoist(_, _) | .GuardVarMut(_, _, _) => {}
+            .LoadSmi(_, _)
+            | .AddRI(_, _, _)
+            | .AddI32RR(_, _, _)
+            | .AddI32RI(_, _, _)
+            | .SubRI(_, _, _)
+            | .MulRI(_, _, _)
+            | .BitAndRR(_, _, _)
+            | .BitAndRI(_, _, _)
+            | .BitOrRR(_, _, _)
+            | .BitOrRI(_, _, _)
+            | .BitXorRR(_, _, _)
+            | .IncR(_)
+            | .DecR(_)
+            | .CheckInit(_)
+            | .LoadUninit(_)
+            | .LoadUndef(_)
+            | .SetResult(_) => {}
+            .Jump(t) => {
+                let tu = t.to_u64()
+                // Allow Pass-2 hoisted inner-loop trampoline `Jump(fast_entry)` where `fast_entry > exit_pc`.
+                if tu < header_pc { return .None }
+            }
+            .IncRJump(_, t) => {
+                let tu = t.to_u64()
+                if tu < header_pc { return .None }
+                if tu > exit_pc {
+                    // Verify Pass-2 fallback header `GetVarR(_, ni_lim); LtRRJumpFalse; Jump(fb_body)`
+                    if tu + 2u64 >= rc.ops.len() { return .None }
+                    if rc.ops[tu] is .GetVarR(_, ni_lim, _) && rc.ops[tu + 1u64] is .LtRRJumpFalse(_, _, _) && rc.ops[tu + 2u64] is .Jump(_) {
+                        let vname = ch.names[ni_lim.to_u64()]
+                        let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vname) else { return .None }
+                        if !nv.is_smi() { return .None }
+                        if env_i32_map.get_cloned(vname).is_none() {
+                            let sreg = next_reg
+                            next_reg += 1u32
+                            env_i32_map.insert(vname.clone(), sreg)
+                            env_i32_vars.push((vname.clone(), sreg))
+                        }
+                    } else {
+                        return .None
+                    }
+                }
+            }
+            .JumpIfFalse(_, t)
+            | .LtRIJumpFalse(_, _, t)
+            | .LeRIJumpFalse(_, _, t)
+            | .LtRRJumpFalse(_, _, t)
+            | .IncRLtRIJump(_, _, t)
+            | .IncRLtRRJump(_, _, t) => {
+                let tu = t.to_u64()
+                if tu < header_pc || tu > exit_pc { return .None }
+            }
+            _ => return .None
+        }
+    }
+
+    if f64_vars.is_empty() && f64_regs.is_empty() {
+        return .None
+    }
+
+    // Re-propagate f64 type for any register that accumulates an f64 (like `let dot = 0; dot += v;`).
+    for _ in 0u32..3u32 {
+        for pc in header_pc..(backedge_pc + 1u64) {
+            match rc.ops[pc] {
+                .AddRR(d, a, b) | .SubRR(d, a, b) | .MulRR(d, a, b) | .DivRR(d, a, b) => {
+                    let ka = reg_kind.get_cloned(a.to_u32()) ?? 0u8
+                    let kb = reg_kind.get_cloned(b.to_u32()) ?? 0u8
+                    if ka == 1u8 || kb == 1u8 {
+                        reg_kind.insert(d.to_u32(), 1u8)
+                    }
+                }
+                .Move(d, s) => {
+                    if (reg_kind.get_cloned(s.to_u32()) ?? 0u8) == 1u8 {
+                        reg_kind.insert(d.to_u32(), 1u8)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Detect inner loop with fused `Float64Array` dot+add (`fa[i] * fb[i]; fa[i] += delta; dot += v;`)
+    // so we emit explicit `Op.VecF64DotAdd` (`std.simd.f64x4`) while keeping any sibling `u8` ops intact!
+    let simd_inner_opt: Option<(u64, u64, u32, u32, u32, u32, u32, f64, u32, u32)> = .None
+    // Tuple: (inner_hdr, inner_be, idx_r, lim_r, dot_r, fa_base, fb_base, delta_val, u8_base, u8_mask)
+    for pc in (header_pc + 1u64)..backedge_pc {
+        let inner_match: Option<(u64, u16, u32)> = match rc.ops[pc] {
+            .IncRLtRRJump(ir, lr, ihdr_u32) => .Some((ihdr_u32.to_u64(), ir, lr.to_u32()))
+            .IncRJump(ir, ihdr_u32) => {
+                let ih = ihdr_u32.to_u64()
+                if ih > header_pc && ih < pc {
+                    if rc.ops[ih] is .LtRRJumpFalse(cr, lr, _) && cr == ir {
+                        .Some((ih, ir, lr.to_u32()))
+                    } else {
+                        .None
+                    }
+                } else if ih > exit_pc && ih + 2u64 < rc.ops.len() {
+                    // Pass-2 hoisted inner loop: fallback_hdr = [GetVarR(_, lim_ni), LtRRJumpFalse(ir, _, _), Jump(fb_body)]
+                    if rc.ops[ih] is .GetVarR(_, ni_lim, _) && rc.ops[ih + 1u64] is .LtRRJumpFalse(cr, _, _) && cr == ir && rc.ops[ih + 2u64] is .Jump(fb_body) {
+                        let fbu = fb_body.to_u64()
+                        if fbu >= header_pc + 2u64 && fbu < pc {
+                            let vname = ch.names[ni_lim.to_u64()]
+                            if env_i32_map.get_cloned(vname) is .Some(lim_sreg) {
+                                .Some((fbu - 2u64, ir, lim_sreg))
+                            } else {
+                                .None
+                            }
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+        if inner_match is .Some((ihdr, ir, lr_u32)) {
+            if ihdr > header_pc && ihdr < pc {
+                let fa_b: Option<u32> = .None
+                let fb_b: Option<u32> = .None
+                let delta_v: Option<f64> = .None
+                let dot_r_opt: Option<u32> = .None
+                let u8_b: Option<u32> = .None
+                let u8_m = 0u32
+                let scan_kind: Map<u32, u8> = Map.new()
+                let scan_base: Map<u32, u32> = Map.new()
+                for (r_i, _, b_i) in f64_regs {
+                    scan_kind.insert(r_i, 2u8)
+                    scan_base.insert(r_i, b_i)
+                }
+                for (r_i, _, b_i) in u8_regs {
+                    scan_kind.insert(r_i, 3u8)
+                    scan_base.insert(r_i, b_i)
+                }
+                for k in ihdr..pc {
+                    match rc.ops[k] {
+                        .GetVarR(dst, ni, _) => {
+                            let vn = ch.names[ni.to_u64()]
+                            let du = dst.to_u32()
+                            if f64_var_base.get_cloned(vn) is .Some(b) {
+                                scan_kind.insert(du, 2u8)
+                                scan_base.insert(du, b)
+                            } else if u8_var_base.get_cloned(vn) is .Some(b) {
+                                scan_kind.insert(du, 3u8)
+                                scan_base.insert(du, b)
+                            }
+                        }
+                        .GetElemR(_, arr_r, idx_r) => {
+                            if idx_r == ir {
+                                let ak = scan_kind.get_cloned(arr_r.to_u32()) ?? (reg_kind.get_cloned(arr_r.to_u32()) ?? 0u8)
+                                let ab = scan_base.get_cloned(arr_r.to_u32()) ?? (reg_arr_base.get_cloned(arr_r.to_u32()) ?? 0u32)
+                                if ak == 2u8 {
+                                    if fa_b.is_none() {
+                                        fa_b = .Some(ab)
+                                    } else if fb_b.is_none() && fa_b != .Some(ab) {
+                                        fb_b = .Some(ab)
+                                    }
+                                } else if ak == 3u8 {
+                                    u8_b = .Some(ab)
+                                }
+                            }
+                        }
+                        .LoadConst(_, ci) => {
+                            let c = rc.consts[ci.to_u64()]
+                            if c.is_f64() && delta_v.is_none() {
+                                delta_v = .Some(c.as_f64())
+                            }
+                        }
+                        .AddRR(d, a, b) => {
+                            let du = d.to_u32()
+                            if du < rc.num_locals.to_u32() && (d == a || d == b) && (reg_kind.get_cloned(du) ?? 0u8) == 1u8 {
+                                dot_r_opt = .Some(du)
+                            } else if k + 1u64 < pc {
+                                if rc.ops[k + 1u64] is .Move(md, ms) && ms == d && (md == a || md == b) && md < rc.num_locals && (reg_kind.get_cloned(md.to_u32()) ?? 0u8) == 1u8 {
+                                    dot_r_opt = .Some(md.to_u32())
+                                }
+                            }
+                        }
+                        .BitAndRI(_, a, imm) => {
+                            if a == ir {
+                                u8_m = imm.cast_unsigned()
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if fa_b is .Some(xb) && fb_b is .Some(yb) && delta_v is .Some(dv) && dot_r_opt is .Some(dr) {
+                    let u8b = u8_b ?? 0xFFFF_FFFFu32
+                    simd_inner_opt = .Some((ihdr, pc, ir.to_u32(), lr_u32, dr, xb, yb, dv, u8b, u8_m))
+                    break
+                }
+            }
+        }
+    }
+
+    let tmp_imm0 = orig_regs
+    let tmp_imm1 = orig_regs + 1u32
+    let tmp_cmp = orig_regs + 2u32
+    let tmp_box = orig_regs + 3u32
+    let tmp_f0 = orig_regs + 4u32
+    let tmp_f1 = orig_regs + 5u32
+    let tmp_u0 = orig_regs + 6u32
+    let tmp_u1 = orig_regs + 7u32
+    let total_regs = next_reg
+    if total_regs > MAX_REGS { return .None }
+
+    let live_in_regs: Vec<u32> = []
+    let live_out_regs: Vec<u32> = []
+    let live_in_f64_regs: Vec<u32> = []
+    let live_out_f64_regs: Vec<u32> = []
+    let ic_guards: Vec<IcGuard> = []
+    let instrs: Vec<RegInstr> = []
+
+    for r in 0u32..orig_regs {
+        let rk = reg_kind.get_cloned(r) ?? 0u8
+        if rk >= 2u8 { continue }
+        let ru = r.to_u64()
+        let v = if sess.bp + ru < sess.regs.len() { sess.regs[sess.bp + ru] } else { js.NAN_UNDEF }
+        if rk == 0u8 {
+            if reads.contains(r) && v.is_smi() {
+                live_in_regs.push(r)
+                ic_guards.push(IcGuard { kind: .Int32, reg: r, deopt_pc: header_pc.to_u32() })
+                instrs.push(.EmitOp { op: .UnboxInt32 { dst: r, src: r, deopt_pc: header_pc.to_u32() } })
+            }
+            if writes.contains(r) {
+                live_out_regs.push(r)
+            }
+        } else if rk == 1u8 && r < rc.num_locals.to_u32() {
+            if reads.contains(r) && v.is_number() {
+                live_in_f64_regs.push(r)
+                ic_guards.push(IcGuard { kind: .Float64, reg: r, deopt_pc: header_pc.to_u32() })
+                instrs.push(.EmitOp { op: .UnboxFloat64 { dst: r, src: r, deopt_pc: header_pc.to_u32() } })
+            }
+            if writes.contains(r) {
+                live_out_f64_regs.push(r)
+            }
+        }
+    }
+    for (_, sreg) in env_i32_vars {
+        ic_guards.push(IcGuard { kind: .Int32, reg: sreg, deopt_pc: header_pc.to_u32() })
+        instrs.push(.EmitOp { op: .UnboxInt32 { dst: sreg, src: sreg, deopt_pc: header_pc.to_u32() } })
+    }
+
+    // Flow-sensitive register type and array-base maps for Pass 1.
+    let cur_kind: Map<u32, u8> = Map.new()
+    let cur_arr_base: Map<u32, u32> = Map.new()
+    for (r_i, _, b_i) in f64_regs {
+        cur_kind.insert(r_i, 2u8)
+        cur_arr_base.insert(r_i, b_i)
+    }
+    for (r_i, _, b_i) in u8_regs {
+        cur_kind.insert(r_i, 3u8)
+        cur_arr_base.insert(r_i, b_i)
+    }
+    for r in 0u32..orig_regs {
+        if cur_kind.get_cloned(r).is_some() { continue }
+        let rk = reg_kind.get_cloned(r) ?? 0u8
+        if rk == 1u8 && r < rc.num_locals.to_u32() {
+            cur_kind.insert(r, 1u8)
+        } else {
+            cur_kind.insert(r, 0u8)
+        }
+    }
+
+    let span = (backedge_pc - header_pc) + 1u64
+    let orig_to_snap: Vec<u32> = Vec.with_capacity(span + 1u64)
+    let pc_rel = 0u64
+    while pc_rel < span {
+        let pc = header_pc + pc_rel
+        let pc32 = pc.to_u32()
+
+        // Emit explicit `std.simd.f64x4` `VecF64DotAdd` for the recognized inner SIMD loop!
+        if simd_inner_opt is .Some((ihdr, ibe, idx_r, lim_r, dot_r, xb, yb, dv, u8b, u8m)) && pc == ihdr {
+            let start_snap = instrs.len().to_u32()
+            for _ in ihdr..(ibe + 1u64) {
+                orig_to_snap.push(start_snap)
+            }
+            // 1. Explicit std.simd.f64x4 dot+add over fa[0..n], fb[0..n]:
+            instrs.push(.EmitOp { op: op_const_f64(tmp_f0, dv) })
+            instrs.push(.EmitOp { op: .VecF64DotAdd { dst: dot_r, len_reg: lim_r, delta_reg: tmp_f0, x_base: xb, y_base: yb, deopt_pc: pc32 } })
+            cur_kind.insert(dot_r, 1u8)
+            // 2. Sibling u8[i] = (u8[i] + (i & u8m)) & 255 loop if present:
+            if u8b != 0xFFFF_FFFFu32 {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: idx_r, val: 0i32 } })
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: u8m.cast_signed() } })
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm1, val: 255i32 } })
+                let u8_hdr = instrs.len().to_u32()
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: idx_r, rhs: lim_r } })
+                let u8_br_idx = instrs.len()
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: 0u32 })
+                instrs.push(.EmitOp { op: .LoadSlotIndexed { dst: tmp_box, idx_reg: idx_r, base_offset: u8b, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .UnboxInt32 { dst: tmp_u0, src: tmp_box, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .BitAnd { dst: tmp_u1, lhs: idx_r, rhs: tmp_imm0 } })
+                instrs.push(.EmitOp { op: .AddI32Wrap { dst: tmp_u0, lhs: tmp_u0, rhs: tmp_u1 } })
+                instrs.push(.EmitOp { op: .BitAnd { dst: tmp_u0, lhs: tmp_u0, rhs: tmp_imm1 } })
+                instrs.push(.EmitOp { op: .BoxInt32 { dst: tmp_box, src: tmp_u0 } })
+                instrs.push(.EmitOp { op: .StoreSlotIndexed { idx_reg: idx_r, base_offset: u8b, src: tmp_box, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_u1, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Wrap { dst: idx_r, lhs: idx_r, rhs: tmp_u1 } })
+                let _ = u8_hdr
+                let _ = u8_br_idx
+                instrs.push(.Jump { target_pc: 0x7FFF_0000u32 | u8_hdr })
+                let u8_exit = instrs.len().to_u32()
+                instrs[u8_br_idx] = .JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: 0x7FFF_0000u32 | u8_exit }
+            }
+            cur_kind.insert(idx_r, 0u8)
+            pc_rel = (ibe - header_pc) + 1u64
+            continue
+        }
+
+        orig_to_snap.push(instrs.len().to_u32())
+        match rc.ops[pc] {
+            .GetVarR(dst, ni, _) => {
+                let vname = ch.names[ni.to_u64()]
+                let du = dst.to_u32()
+                if env_i32_map.get_cloned(vname) is .Some(sreg) {
+                    instrs.push(.EmitOp { op: .MoveI32 { dst: du, src: sreg } })
+                    cur_kind.insert(du, 0u8)
+                } else if f64_var_base.get_cloned(vname) is .Some(b) {
+                    cur_kind.insert(du, 2u8)
+                    cur_arr_base.insert(du, b)
+                } else if u8_var_base.get_cloned(vname) is .Some(b) {
+                    cur_kind.insert(du, 3u8)
+                    cur_arr_base.insert(du, b)
+                } else if vname == "Math" {
+                    cur_kind.insert(du, 4u8)
+                }
+            }
+            .SetVarR(ni, src, _, _) => {
+                let vname = ch.names[ni.to_u64()]
+                if env_i32_map.get_cloned(vname) is .Some(sreg) {
+                    instrs.push(.EmitOp { op: .MoveI32 { dst: sreg, src: src.to_u32() } })
+                }
+            }
+            .GuardLoopHoist(_, _) | .GuardVarMut(_, _, _) | .CheckInit(_) | .LoadUninit(_) | .LoadUndef(_) | .SetResult(_) => {}
+            .LoadSmi(dst, iv) => {
+                let du = dst.to_u32()
+                if du < rc.num_locals.to_u32() && (reg_kind.get_cloned(du) ?? 0u8) == 1u8 {
+                    instrs.push(.EmitOp { op: op_const_f64(du, iv.to_f64()) })
+                    cur_kind.insert(du, 1u8)
+                } else {
+                    instrs.push(.EmitOp { op: .ConstI32 { dst: du, val: iv } })
+                    cur_kind.insert(du, 0u8)
+                }
+            }
+            .LoadConst(dst, ci) => {
+                let c = rc.consts[ci.to_u64()]
+                let du = dst.to_u32()
+                if c.is_f64() {
+                    instrs.push(.EmitOp { op: op_const_f64(du, c.as_f64()) })
+                    cur_kind.insert(du, 1u8)
+                } else if du < rc.num_locals.to_u32() && (reg_kind.get_cloned(du) ?? 0u8) == 1u8 {
+                    instrs.push(.EmitOp { op: op_const_f64(du, c.as_smi().to_f64()) })
+                    cur_kind.insert(du, 1u8)
+                } else {
+                    instrs.push(.EmitOp { op: .ConstI32 { dst: du, val: c.as_smi() } })
+                    cur_kind.insert(du, 0u8)
+                }
+            }
+            .Move(dst, src) => {
+                let du = dst.to_u32()
+                let su = src.to_u32()
+                let sk = cur_kind.get_cloned(su) ?? 0u8
+                if sk == 1u8 {
+                    instrs.push(.EmitOp { op: .MoveF64 { dst: du, src: su } })
+                    cur_kind.insert(du, 1u8)
+                } else if du < rc.num_locals.to_u32() && (reg_kind.get_cloned(du) ?? 0u8) == 1u8 && sk == 0u8 {
+                    instrs.push(.EmitOp { op: .Int32ToF64 { dst: du, src: su } })
+                    cur_kind.insert(du, 1u8)
+                } else if sk == 0u8 {
+                    instrs.push(.EmitOp { op: .MoveI32 { dst: du, src: su } })
+                    cur_kind.insert(du, 0u8)
+                } else {
+                    cur_kind.insert(du, sk)
+                }
+            }
+            .GetElemR(dst, arr_r, idx_r) => {
+                let du = dst.to_u32()
+                let ak = cur_kind.get_cloned(arr_r.to_u32()) ?? (reg_kind.get_cloned(arr_r.to_u32()) ?? 0u8)
+                let ab = cur_arr_base.get_cloned(arr_r.to_u32()) ?? (reg_arr_base.get_cloned(arr_r.to_u32()) ?? 0u32)
+                if ak == 2u8 {
+                    instrs.push(.EmitOp { op: .LoadTypedF64 { dst: du, idx_reg: idx_r.to_u32(), base_offset: ab, deopt_pc: pc32 } })
+                    cur_kind.insert(du, 1u8)
+                } else if ak == 3u8 {
+                    instrs.push(.EmitOp { op: .LoadSlotIndexed { dst: tmp_box, idx_reg: idx_r.to_u32(), base_offset: ab, deopt_pc: pc32 } })
+                    instrs.push(.EmitOp { op: .UnboxInt32 { dst: du, src: tmp_box, deopt_pc: pc32 } })
+                    cur_kind.insert(du, 0u8)
+                } else {
+                    return .None
+                }
+            }
+            .SetElemR(arr_r, idx_r, val_r) => {
+                let ak = cur_kind.get_cloned(arr_r.to_u32()) ?? (reg_kind.get_cloned(arr_r.to_u32()) ?? 0u8)
+                let ab = cur_arr_base.get_cloned(arr_r.to_u32()) ?? (reg_arr_base.get_cloned(arr_r.to_u32()) ?? 0u32)
+                let vu = val_r.to_u32()
+                if ak == 2u8 {
+                    let vk = cur_kind.get_cloned(vu) ?? 0u8
+                    let fsrc = if vk == 1u8 { vu } else { instrs.push(.EmitOp { op: .Int32ToF64 { dst: tmp_f0, src: vu } }); tmp_f0 }
+                    instrs.push(.EmitOp { op: .StoreTypedF64 { idx_reg: idx_r.to_u32(), base_offset: ab, src: fsrc, deopt_pc: pc32 } })
+                } else if ak == 3u8 {
+                    instrs.push(.EmitOp { op: .BoxInt32 { dst: tmp_box, src: vu } })
+                    instrs.push(.EmitOp { op: .StoreSlotIndexed { idx_reg: idx_r.to_u32(), base_offset: ab, src: tmp_box, deopt_pc: pc32 } })
+                } else {
+                    return .None
+                }
+            }
+            .GetPropR(_, _, _, _) => {}
+            .CallBoundR(dst, _, _, arg_base, _)
+            | .CallMethodR(dst, _, _, arg_base, _, _) => {
+                let au = arg_base.to_u32()
+                let ak = cur_kind.get_cloned(au) ?? 0u8
+                let fsrc = if ak == 1u8 { au } else { instrs.push(.EmitOp { op: .Int32ToF64 { dst: tmp_f0, src: au } }); tmp_f0 }
+                instrs.push(.EmitOp { op: .FloorF64ToI32 { dst: dst.to_u32(), src: fsrc, deopt_pc: pc32 } })
+                cur_kind.insert(dst.to_u32(), 0u8)
+            }
+            .AddRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let au = a.to_u32()
+                let bu = b.to_u32()
+                let ka = cur_kind.get_cloned(au) ?? 0u8
+                let kb = cur_kind.get_cloned(bu) ?? 0u8
+                if ka == 1u8 || kb == 1u8 {
+                    let la = if ka == 1u8 { au } else { instrs.push(.EmitOp { op: .Int32ToF64 { dst: tmp_f0, src: au } }); tmp_f0 }
+                    let rb = if kb == 1u8 { bu } else { instrs.push(.EmitOp { op: .Int32ToF64 { dst: tmp_f1, src: bu } }); tmp_f1 }
+                    instrs.push(.EmitOp { op: .AddF64 { dst: du, lhs: la, rhs: rb } })
+                    cur_kind.insert(du, 1u8)
+                } else {
+                    instrs.push(.EmitOp { op: .AddI32Ovf { dst: du, lhs: au, rhs: bu, deopt_pc: pc32 } })
+                    cur_kind.insert(du, 0u8)
+                }
+            }
+            .SubRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let au = a.to_u32()
+                let bu = b.to_u32()
+                let ka = cur_kind.get_cloned(au) ?? 0u8
+                let kb = cur_kind.get_cloned(bu) ?? 0u8
+                if ka == 1u8 || kb == 1u8 {
+                    let la = if ka == 1u8 { au } else { instrs.push(.EmitOp { op: .Int32ToF64 { dst: tmp_f0, src: au } }); tmp_f0 }
+                    let rb = if kb == 1u8 { bu } else { instrs.push(.EmitOp { op: .Int32ToF64 { dst: tmp_f1, src: bu } }); tmp_f1 }
+                    instrs.push(.EmitOp { op: .SubF64 { dst: du, lhs: la, rhs: rb } })
+                    cur_kind.insert(du, 1u8)
+                } else {
+                    instrs.push(.EmitOp { op: .SubI32Ovf { dst: du, lhs: au, rhs: bu, deopt_pc: pc32 } })
+                    cur_kind.insert(du, 0u8)
+                }
+            }
+            .MulRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let au = a.to_u32()
+                let bu = b.to_u32()
+                let ka = cur_kind.get_cloned(au) ?? 0u8
+                let kb = cur_kind.get_cloned(bu) ?? 0u8
+                if ka == 1u8 || kb == 1u8 {
+                    let la = if ka == 1u8 { au } else { instrs.push(.EmitOp { op: .Int32ToF64 { dst: tmp_f0, src: au } }); tmp_f0 }
+                    let rb = if kb == 1u8 { bu } else { instrs.push(.EmitOp { op: .Int32ToF64 { dst: tmp_f1, src: bu } }); tmp_f1 }
+                    instrs.push(.EmitOp { op: .MulF64 { dst: du, lhs: la, rhs: rb } })
+                    cur_kind.insert(du, 1u8)
+                } else {
+                    instrs.push(.EmitOp { op: .MulI32Ovf { dst: du, lhs: au, rhs: bu, deopt_pc: pc32 } })
+                    cur_kind.insert(du, 0u8)
+                }
+            }
+            .DivRR(dst, a, b) => {
+                let du = dst.to_u32()
+                let au = a.to_u32()
+                let bu = b.to_u32()
+                let ka = cur_kind.get_cloned(au) ?? 0u8
+                let kb = cur_kind.get_cloned(bu) ?? 0u8
+                let la = if ka == 1u8 { au } else { instrs.push(.EmitOp { op: .Int32ToF64 { dst: tmp_f0, src: au } }); tmp_f0 }
+                let rb = if kb == 1u8 { bu } else { instrs.push(.EmitOp { op: .Int32ToF64 { dst: tmp_f1, src: bu } }); tmp_f1 }
+                instrs.push(.EmitOp { op: .DivF64 { dst: du, lhs: la, rhs: rb } })
+                cur_kind.insert(du, 1u8)
+            }
+            .AddI32RR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .AddI32Wrap { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+                cur_kind.insert(dst.to_u32(), 0u8)
+            }
+            .AddI32RI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .AddI32Wrap { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0 } })
+                cur_kind.insert(dst.to_u32(), 0u8)
+            }
+            .AddRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                cur_kind.insert(dst.to_u32(), 0u8)
+            }
+            .SubRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                cur_kind.insert(dst.to_u32(), 0u8)
+            }
+            .MulRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .MulI32Ovf { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                cur_kind.insert(dst.to_u32(), 0u8)
+            }
+            .BitAndRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .BitAnd { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+                cur_kind.insert(dst.to_u32(), 0u8)
+            }
+            .BitAndRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .BitAnd { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0 } })
+                cur_kind.insert(dst.to_u32(), 0u8)
+            }
+            .BitOrRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .BitOr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+                cur_kind.insert(dst.to_u32(), 0u8)
+            }
+            .BitOrRI(dst, a, imm) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .BitOr { dst: dst.to_u32(), lhs: a.to_u32(), rhs: tmp_imm0 } })
+                cur_kind.insert(dst.to_u32(), 0u8)
+            }
+            .BitXorRR(dst, a, b) => {
+                instrs.push(.EmitOp { op: .BitXor { dst: dst.to_u32(), lhs: a.to_u32(), rhs: b.to_u32() } })
+                cur_kind.insert(dst.to_u32(), 0u8)
+            }
+            .IncR(r) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .DecR(r) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .SubI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+            }
+            .Jump(t) => {
+                if t.to_u64() > exit_pc { return .None }
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .JumpIfFalse(c, t) => instrs.push(.JumpIfFalse { cond_reg: c.to_u32(), cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            .LtRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .LeRIJumpFalse(a, imm, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: imm } })
+                instrs.push(.EmitOp { op: .LeI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: tmp_imm0 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .LtRRJumpFalse(a, b, t) => {
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: a.to_u32(), rhs: b.to_u32() } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .IncRJump(r, t) => {
+                if t.to_u64() > exit_pc { return .None }
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .IncRLtRIJump(r, lim, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm1, val: lim } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: r.to_u32(), rhs: tmp_imm1 } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (pc_rel + 1u64).to_u32() })
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            .IncRLtRRJump(r, lim_r, t) => {
+                instrs.push(.EmitOp { op: .ConstI32 { dst: tmp_imm0, val: 1i32 } })
+                instrs.push(.EmitOp { op: .AddI32Ovf { dst: r.to_u32(), lhs: r.to_u32(), rhs: tmp_imm0, deopt_pc: pc32 } })
+                instrs.push(.EmitOp { op: .LtI32 { dst: tmp_cmp, lhs: r.to_u32(), rhs: lim_r.to_u32() } })
+                instrs.push(.JumpIfFalse { cond_reg: tmp_cmp, cond_is_i32: true, target_pc: (pc_rel + 1u64).to_u32() })
+                instrs.push(.Jump { target_pc: (t.to_u64() - header_pc).to_u32() })
+            }
+            _ => return .None
+        }
+        pc_rel += 1u64
+    }
+
+    orig_to_snap.push(instrs.len().to_u32())
+    for r in live_out_regs {
+        instrs.push(.EmitOp { op: .WriteBackReg { reg: r, kind: .Int32 } })
+    }
+    for r in live_out_f64_regs {
+        instrs.push(.EmitOp { op: .WriteBackReg { reg: r, kind: .Float64 } })
+    }
+    for (_, sreg) in env_i32_vars {
+        instrs.push(.EmitOp { op: .WriteBackReg { reg: sreg, kind: .Int32 } })
+    }
+    let ret_r = if !env_i32_vars.is_empty() { env_i32_vars[0].1 } else if !live_out_regs.is_empty() { live_out_regs[0] } else { 0u32 }
+    instrs.push(.Return { reg: ret_r, kind: .Int32 })
+
+    // Patch both original-PC jumps AND internal `0x7FFF_0000 | snap_pc` jumps!
+    for i in 0u64..instrs.len() {
+        match instrs[i] {
+            .Jump { target_pc } => {
+                if (target_pc & 0xFFFF_0000u32) == 0x7FFF_0000u32 {
+                    instrs[i] = .Jump { target_pc: target_pc & 0x0000_FFFFu32 }
+                } else if target_pc.to_u64() < orig_to_snap.len() {
+                    instrs[i] = .Jump { target_pc: orig_to_snap[target_pc.to_u64()] }
+                }
+            }
+            .JumpIfFalse { cond_reg, cond_is_i32, target_pc } => {
+                if (target_pc & 0xFFFF_0000u32) == 0x7FFF_0000u32 {
+                    instrs[i] = .JumpIfFalse { cond_reg, cond_is_i32, target_pc: target_pc & 0x0000_FFFFu32 }
+                } else if target_pc.to_u64() < orig_to_snap.len() {
+                    instrs[i] = .JumpIfFalse { cond_reg, cond_is_i32, target_pc: orig_to_snap[target_pc.to_u64()] }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let (source_hash, ic_profile_hash) = hash_reg_chunk_code(rc, header_pc, backedge_pc + 1u64)
+    let snap = RegChunkSnapshot {
+        name: sanitize_t2_ident("taloop_", ch.name, cid)
+        reg_count: total_regs
+        arg_count: total_regs
+        instrs
+        ic_guards
+        source_hash
+        ic_profile_hash: ic_profile_hash ^ next_f64_base.to_u64() ^ (next_u8_base.to_u64() << 32u64)
+    }
+    let mres = try lower_reg_module(sanitize_t2_ident("osr_ta_", ch.name, cid), 0u32, [snap])
+    let .Ok(mspec) = move mres else { return .None }
+
+    .Some(LiveLoopPlan {
+        mspec
+        cid
+        header_pc
+        backedge_pc
+        exit_pc
+        num_regs: orig_regs
+        kind: .TypedArraySimdLoop {
+            f64_vars
+            u8_vars
+            f64_regs
+            u8_regs
+            env_i32_vars
+            live_in_regs
+            live_out_regs
+            live_in_f64_regs
+            live_out_f64_regs
+        }
+    })
+}

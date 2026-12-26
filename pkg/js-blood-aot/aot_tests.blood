@@ -1983,3 +1983,401 @@ bench("f64-saxpy-100k", () => {
         log_line("[H2H Peak Speed] f64-saxpy-100k: Tier-2=${ns_to_us_str(t2_saxpy)} | Node=${ns_to_us_str(ns)} (${format_speedup_str(ns, t2_saxpy)}) | Bun=${ns_to_us_str(bs)} (${format_speedup_str(bs, t2_saxpy)}) | n=100000")
     }
 }
+
+// ============================================================================
+// Wave 3B: Live Tier-0 RegVM <-> Tier-2 Parity, Mid-Loop Deopt & Real-JS Bench
+// ============================================================================
+
+priv fn real_js_corpus_5() -> Vec<(str, str)> {
+    [
+        (
+            "fib-rec",
+            """
+            function fib(n) {
+                if (n < 2) return n;
+                return fib(n - 1) + fib(n - 2);
+            }
+            const out = fib(24);
+            out;
+            """,
+        ),
+        (
+            "loop-arith",
+            """
+            let a = 1;
+            let b = 3;
+            let acc = 0;
+            for (let i = 0; i < 100000; i++) {
+                a = (a * 1664525 + 1013904223) | 0;
+                b = (b ^ (a >>> 7)) + (i & 31);
+                acc = (acc + (a ^ b)) | 0;
+            }
+            acc;
+            """,
+        ),
+        (
+            "prop-ic-mono",
+            """
+            function makePt(i) {
+                return { a: i, b: i + 1, c: i + 2, d: i + 3 };
+            }
+            function step(o, k) {
+                o.a = o.a + o.b - k;
+                o.c = o.c + o.d + k;
+                return o.a + o.c;
+            }
+            const objs = [];
+            for (let i = 0; i < 64; i++) objs.push(makePt(i));
+            let sum = 0;
+            for (let r = 0; r < 500; r++) {
+                for (let i = 0; i < 64; i++) {
+                    sum = (sum + step(objs[i], r & 7)) | 0;
+                }
+            }
+            sum;
+            """,
+        ),
+        (
+            "prop-ic-poly",
+            """
+            function evalShape(o) {
+                return o.x * 3 + o.y * 5 + o.w;
+            }
+            const items = [];
+            for (let i = 0; i < 64; i++) {
+                const m = i & 3;
+                if (m === 0) items.push({ x: i, y: i + 1, w: 7 });
+                else if (m === 1) items.push({ y: i + 1, x: i, w: 11 });
+                else if (m === 2) items.push({ z: 9, x: i, y: i + 1, w: 13 });
+                else items.push({ a: 1, b: 2, x: i, y: i + 1, w: 17 });
+            }
+            let sum = 0;
+            for (let r = 0; r < 500; r++) {
+                for (let i = 0; i < 64; i++) {
+                    sum = (sum + evalShape(items[i])) | 0;
+                }
+            }
+            sum;
+            """,
+        ),
+        (
+            "typedarray-math",
+            """
+            const n = 512;
+            const fa = new Float64Array(n);
+            const fb = new Float64Array(n);
+            const u8 = new Uint8Array(n);
+            for (let i = 0; i < n; i++) {
+                fa[i] = (i + 1) * 0.25;
+                fb[i] = (n - i) * 0.5;
+                u8[i] = (i * 7) & 255;
+            }
+            let acc = 0;
+            for (let r = 0; r < 50; r++) {
+                let dot = 0;
+                for (let i = 0; i < n; i++) {
+                    const v = fa[i] * fb[i];
+                    fa[i] = fa[i] + 0.0625;
+                    dot += v;
+                    u8[i] = (u8[i] + (i & 15)) & 255;
+                }
+                acc = (acc + Math.floor(dot) + u8[r & 511]) | 0;
+            }
+            acc;
+            """,
+        ),
+    ]
+}
+
+test "Wave 3B: End-to-End Real-JS Lockstep Parity (Tier-0 vs Live Tier-0+Tier-2 on 5 corpus workloads)" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
+        let cache_dir = make_temp_cache_dir("w3b-parity")
+        defer cleanup_cache_dir(cache_dir)
+
+        let eng = Tier2Engine.new(cache_dir, .Peak)
+        defer Tier2Engine.close(move eng)
+
+        let _ = eng.prewarm() catch { e => { fail_msg("prewarm failed: $e"); return } }
+
+        for (name, src) in real_js_corpus_5() {
+            // 1. Pure Tier-0 reference run
+            let vm0 = js.Vm.new()
+            let r0 = try vm0.eval_standalone(src)
+            let .Ok(v0) = move r0 else {
+                fail_msg("Tier-0 eval failed for $name")
+                return
+            }
+            let s0 = vm0.display(v0)
+
+            // 2. Live Tier-0 + Tier-2 run (real JS -> RegChunk -> live IC -> Blood+LLVM cdylib!)
+            let hits_before = eng.tier2_hits
+            let vm2 = js.Vm.new()
+            let r2 = try eng.eval_js(mut vm2, src)
+            let v2 = match move r2 {
+                .Ok(v) => v
+                .Err(e) => {
+                    fail_msg("Tier-2 eval_js failed for $name: $e")
+                    return
+                }
+            }
+            let s2 = vm2.display(v2)
+            let hits_delta = eng.tier2_hits - hits_before
+
+            log_line("[W3B PARITY] $name: Tier-0=$s0 | Tier-0+Tier-2=$s2 | tier2_hits=+$hits_delta | compiles=${eng.tier2_compiles} | deopts=${eng.deopt_count}")
+            assert s0 == s2
+            assert hits_delta > 0u64
+        }
+    }
+}
+
+test "Wave 3B: Mid-Loop Live Deopt (Shape A->B miss + SMI->f64 overflow) via resume_reg_frame_at_pc" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
+        let cache_dir = make_temp_cache_dir("w3b-deopt")
+        defer cleanup_cache_dir(cache_dir)
+
+        let eng = Tier2Engine.with_thresholds(cache_dir, .Peak, 10u32, 20u32)
+        defer Tier2Engine.close(move eng)
+
+        let _ = eng.prewarm() catch { e => { fail_msg("prewarm failed: $e"); return } }
+
+        // Case 1: Shape-mismatch live deopt mid-loop (warm on Shape A, mutate/switch to Shape B!)
+        let shape_src = """
+            function readPair(o) {
+                return o.a * 3 + o.b * 5;
+            }
+            const shapeA = { a: 10, b: 20 };
+            const shapeB = { extra: 99, a: 10, b: 20 };
+            let total = 0;
+            for (let i = 0; i < 40; i++) {
+                const target = i < 25 ? shapeA : shapeB;
+                total = total + readPair(target);
+            }
+            total;
+            """
+        let vm0_a = js.Vm.new()
+        let .Ok(v0_a) = try vm0_a.eval_standalone(shape_src) else {
+            fail_msg("Tier-0 shape deopt case failed")
+            return
+        }
+        let s0_a = vm0_a.display(v0_a)
+
+        let hits_a0 = eng.tier2_hits
+        let deopts_a0 = eng.deopt_count
+        let vm2_a = js.Vm.new()
+        let .Ok(v2_a) = try eng.eval_js(mut vm2_a, shape_src) else {
+            fail_msg("Tier-2 shape deopt case failed")
+            return
+        }
+        let s2_a = vm2_a.display(v2_a)
+        let hits_a = eng.tier2_hits - hits_a0
+        let deopts_a = eng.deopt_count - deopts_a0
+        log_line("[W3B DEOPT Shape A->B] Tier-0=$s0_a | Tier-0+Tier-2=$s2_a | tier2_hits=+$hits_a | deopts=+$deopts_a")
+        assert s0_a == s2_a
+        assert hits_a > 0u64
+        assert deopts_a > 0u64
+
+        // Case 2: Mid-loop SMI i32 overflow -> IEEE-754 f64 promotion via resume_reg_frame_at_pc!
+        let ovf_src = """
+            let acc = 2147483600;
+            for (let i = 0; i < 200; i++) {
+                acc = acc + 1;
+            }
+            acc;
+            """
+        let vm0_b = js.Vm.new()
+        let .Ok(v0_b) = try vm0_b.eval_standalone(ovf_src) else {
+            fail_msg("Tier-0 overflow deopt case failed")
+            return
+        }
+        let s0_b = vm0_b.display(v0_b)
+
+        let deopts_b0 = eng.deopt_count
+        let vm2_b = js.Vm.new()
+        let .Ok(v2_b) = try eng.eval_js(mut vm2_b, ovf_src) else {
+            fail_msg("Tier-2 overflow deopt case failed")
+            return
+        }
+        let s2_b = vm2_b.display(v2_b)
+        let deopts_b = eng.deopt_count - deopts_b0
+        log_line("[W3B DEOPT SMI->f64]   Tier-0=$s0_b | Tier-0+Tier-2=$s2_b | deopts=+$deopts_b")
+        assert s0_b == "2147483800"
+        assert s0_b == s2_b
+        assert deopts_b > 0u64
+    }
+}
+
+test "Wave 3B: End-to-End Real-JS Benchmark Table (Tier-0 vs Live Tier-0+Tier-2 vs Node & Bun)" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
+        let cache_dir = make_temp_cache_dir("w3b-bench")
+        defer cleanup_cache_dir(cache_dir)
+
+        let eng = Tier2Engine.new(cache_dir, .Peak)
+        defer Tier2Engine.close(move eng)
+
+        let _ = eng.prewarm() catch { e => { fail_msg("prewarm failed: $e"); return } }
+
+        // Measure Node & Bun on the exact same 5 real-JS workloads (in-process warmed).
+        let node_js = """
+const nowNs = () => process.hrtime.bigint();
+function bench(name, fn, warm, iters) {
+  let last = 0;
+  for (let i = 0; i < warm; i++) last = fn();
+  const s = [];
+  for (let i = 0; i < iters; i++) {
+    const t0 = nowNs();
+    last = fn();
+    const t1 = nowNs();
+    s.push(Number(t1 - t0));
+  }
+  s.sort((a, b) => a - b);
+  console.log(name + "|" + Math.trunc(last) + "|" + s[s.length >> 1]);
+}
+function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }
+bench("fib-rec", () => fib(24), 5, 15);
+bench("loop-arith", () => {
+  let a = 1, b = 3, acc = 0;
+  for (let i = 0; i < 100000; i++) {
+    a = (a * 1664525 + 1013904223) | 0;
+    b = (b ^ (a >>> 7)) + (i & 31);
+    acc = (acc + (a ^ b)) | 0;
+  }
+  return acc;
+}, 5, 15);
+function makePt(i) { return { a: i, b: i + 1, c: i + 2, d: i + 3 }; }
+function step(o, k) { o.a = o.a + o.b - k; o.c = o.c + o.d + k; return o.a + o.c; }
+bench("prop-ic-mono", () => {
+  const objs = [];
+  for (let i = 0; i < 64; i++) objs.push(makePt(i));
+  let sum = 0;
+  for (let r = 0; r < 500; r++) {
+    for (let i = 0; i < 64; i++) sum = (sum + step(objs[i], r & 7)) | 0;
+  }
+  return sum;
+}, 5, 15);
+function evalShape(o) { return o.x * 3 + o.y * 5 + o.w; }
+bench("prop-ic-poly", () => {
+  const items = [];
+  for (let i = 0; i < 64; i++) {
+    const m = i & 3;
+    if (m === 0) items.push({ x: i, y: i + 1, w: 7 });
+    else if (m === 1) items.push({ y: i + 1, x: i, w: 11 });
+    else if (m === 2) items.push({ z: 9, x: i, y: i + 1, w: 13 });
+    else items.push({ a: 1, b: 2, x: i, y: i + 1, w: 17 });
+  }
+  let sum = 0;
+  for (let r = 0; r < 500; r++) {
+    for (let i = 0; i < 64; i++) sum = (sum + evalShape(items[i])) | 0;
+  }
+  return sum;
+}, 5, 15);
+bench("typedarray-math", () => {
+  const n = 512;
+  const fa = new Float64Array(n);
+  const fb = new Float64Array(n);
+  const u8 = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    fa[i] = (i + 1) * 0.25;
+    fb[i] = (n - i) * 0.5;
+    u8[i] = (i * 7) & 255;
+  }
+  let acc = 0;
+  for (let r = 0; r < 50; r++) {
+    let dot = 0;
+    for (let i = 0; i < n; i++) {
+      const v = fa[i] * fb[i];
+      fa[i] = fa[i] + 0.0625;
+      dot += v;
+      u8[i] = (u8[i] + (i & 15)) & 255;
+    }
+    acc = (acc + Math.floor(dot) + u8[r & 511]) | 0;
+  }
+  return acc;
+}, 5, 15);
+"""
+        let node_vals: Map<str, i64> = Map.new()
+        let node_times: Map<str, u64> = Map.new()
+        if find_js_engine_bin("node") is .Some(nbin) {
+            let nr = run_external_js_bench(nbin, node_js)
+            node_vals = nr.0
+            node_times = nr.1
+        }
+        let bun_vals: Map<str, i64> = Map.new()
+        let bun_times: Map<str, u64> = Map.new()
+        if find_js_engine_bin("bun") is .Some(bbin) {
+            let br = run_external_js_bench(bbin, node_js)
+            bun_vals = br.0
+            bun_times = br.1
+        }
+
+        log_line("[W3B REAL-JS BENCH] Workload        | Tier-0 (RegVM) | Tier-0+Tier-2  | Speedup | Node           | Bun            | Checksum")
+        log_line("[W3B REAL-JS BENCH] ----------------+----------------+----------------+---------+----------------+----------------+------------")
+
+        for (name, src) in real_js_corpus_5() {
+            // Warmup & measure pure Tier-0 (pre-compiled chunk, 5 runs median)
+            let vm0 = js.Vm.new()
+            let .Ok(v0_warm) = try vm0.eval_standalone(src) else {
+                fail_msg("Tier-0 warmup failed for $name")
+                return
+            }
+            let expected_str = vm0.display(v0_warm)
+
+            let t0_samples: Vec<u64> = []
+            for _ in 0u32..5u32 {
+                let vm_run = js.Vm.new()
+                let .Ok(cid0) = try vm_run.compile_script_for_tier2(src) else { fail_msg("compile0 $name"); return }
+                let s0 = std.perf.now_ns()
+                let .Some(sess0) = vm_run.start_reg_session(cid0, [], vm_run.global_lex_env_id(), vm_run.global_env_id(), 0u32, 0u32) else {
+                    fail_msg("start_reg_session0 $name")
+                    return
+                }
+                let ev0 = vm_run.step_reg_session(mut sess0) catch { e => { fail_msg("step0 $name: $e"); return } }
+                vm_run.finish_reg_session(move sess0)
+                let s1 = std.perf.now_ns()
+                if ev0 is .Done(dv) {
+                    assert vm_run.display(dv) == expected_str
+                } else {
+                    assert false
+                }
+                t0_samples.push(if s1 >= s0 { s1 - s0 } else { 0u64 })
+            }
+            let t0_med = median_u64(mut t0_samples)
+
+            // Cold compile + warm Tier-0+Tier-2 cache
+            let vm_warm = js.Vm.new()
+            let .Ok(v2_warm) = try eng.eval_js(mut vm_warm, src) else {
+                fail_msg("Tier-2 warmup failed for $name")
+                return
+            }
+            assert vm_warm.display(v2_warm) == expected_str
+
+            // Measure warmed Tier-0+Tier-2 (5 runs median, warm BLAKE3 in-memory/disk cache)
+            let t2_samples: Vec<u64> = []
+            let hits_before = eng.tier2_hits
+            for _ in 0u32..5u32 {
+                let vm_run2 = js.Vm.new()
+                let .Ok(cid2) = try vm_run2.compile_script_for_tier2(src) else { fail_msg("compile2 $name"); return }
+                let a0 = std.perf.now_ns()
+                let .Ok(v2) = try eng.eval_chunk(mut vm_run2, cid2) else {
+                    fail_msg("eval_chunk $name")
+                    return
+                }
+                let a1 = std.perf.now_ns()
+                assert vm_run2.display(v2) == expected_str
+                t2_samples.push(if a1 >= a0 { a1 - a0 } else { 0u64 })
+            }
+            assert eng.tier2_hits > hits_before
+            let t2_med = median_u64(mut t2_samples)
+
+            // Verify exact parity vs Node & Bun when present
+            if node_vals.get_cloned(name) is .Some(nv) {
+                assert "$nv" == expected_str
+            }
+            if bun_vals.get_cloned(name) is .Some(bv) {
+                assert "$bv" == expected_str
+            }
+            let nt = node_times.get_cloned(name) ?? 0u64
+            let bt = bun_times.get_cloned(name) ?? 0u64
+            log_line("[W3B REAL-JS BENCH] $name | ${ns_to_ms_str(t0_med)} | ${ns_to_ms_str(t2_med)} | ${format_speedup_str(t0_med, t2_med)} | ${ns_to_ms_str(nt)} | ${ns_to_ms_str(bt)} | $expected_str")
+        }
+    }
+}

@@ -1,0 +1,685 @@
+namespace js_blood_aot
+
+// ============================================================================
+// Live Tier-0 Register VM <-> Tier-2 Blood+LLVM AOT Engine (`Tier2Engine`)
+// ============================================================================
+
+priv const UNTOUCHED_REG_SENTINEL: u64 = 0xFFFF_0000_0000_0001u64
+
+priv struct CompiledFnEntry {
+    plan: LiveFnPlan
+    mod_idx: u64
+    cache_key: str
+}
+
+priv struct CompiledLoopEntry {
+    plan: LiveLoopPlan
+    mod_idx: u64
+    cache_key: str
+}
+
+/// Live Tier-2 engine attached to a pure `caps: []` `js.Vm`.
+/// Automatically profiles hot `js.RegChunk` functions and OSR loops, lowers them
+/// with live `IcEntry` feedback, compiles/reuses BLAKE3-256 disk-cached LLVM `-O3`
+/// `cdylib`s via pre-warmed `BLOOD_DB` + `BLOOD_DAEMON=1`, executes them directly
+/// on `vm`'s live heap/objects/TypedArrays, and seamlessly resumes Tier-0 via
+/// `vm.resume_reg_frame_at_pc` on any guard miss or overflow.
+pub linear struct Tier2Engine {
+    pub config: CacheConfig
+    pub call_threshold: u32
+    pub loop_threshold: u32
+    pub tier2_hits: u64
+    pub tier2_compiles: u64
+    pub disk_cache_hits: u64
+    pub mem_cache_hits: u64
+    pub deopt_count: u64
+    priv modules: Vec<LoadedModule>
+    priv key_to_mod: Map<str, u64>
+    priv fn_entries: Vec<CompiledFnEntry>
+    priv loop_entries: Map<u64, CompiledLoopEntry>
+    priv ineligible_loops: Set<u64>
+    priv prewarmed: bool
+}
+
+pub fn Tier2Engine.new(cache_dir: str, opt_tier: OptTier) -> Tier2Engine {
+    Tier2Engine {
+        config: CacheConfig {
+            cache_dir: cache_dir.clone()
+            opt_tier
+            verify_check_and_lint: false
+            use_persistent_db: true
+            use_daemon: true
+            blood_bin: "blood"
+        }
+        call_threshold: 16u32
+        loop_threshold: 32u32
+        tier2_hits: 0u64
+        tier2_compiles: 0u64
+        disk_cache_hits: 0u64
+        mem_cache_hits: 0u64
+        deopt_count: 0u64
+        modules: []
+        key_to_mod: Map.new()
+        fn_entries: []
+        loop_entries: Map.new()
+        ineligible_loops: Set.new()
+        prewarmed: false
+    }
+}
+
+pub fn Tier2Engine.with_thresholds(
+    cache_dir: str,
+    opt_tier: OptTier,
+    call_threshold: u32,
+    loop_threshold: u32,
+) -> Tier2Engine {
+    let eng = Tier2Engine.new(cache_dir, opt_tier)
+    eng.call_threshold = call_threshold
+    eng.loop_threshold = loop_threshold
+    eng
+}
+
+pub fn Tier2Engine.prewarm(
+    mut eng: Tier2Engine,
+) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { CompileError } {
+    if eng.prewarmed {
+        return 0u64
+    }
+    let ns = prewarm_tier2_cache(eng.config)?
+    eng.prewarmed = true
+    ns
+}
+
+pub fn Tier2Engine.close(move eng: Tier2Engine) needs { Tier2Loader } {
+    let Tier2Engine { modules, .. } = move eng
+    for m in move modules {
+        close_module(move m)
+    }
+}
+
+priv fn Tier2Engine.load_or_compile_fn(
+    mut eng: Tier2Engine,
+    spec: FnSpec,
+) -> Option<(u64, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Env, Tier2Loader } {
+    let key = content_key_hex(spec, eng.config.opt_tier)
+    if eng.key_to_mod.get_cloned(key) is .Some(midx) {
+        eng.mem_cache_hits += 1u64
+        return .Some((midx, key))
+    }
+    if !eng.prewarmed && eng.config.use_persistent_db {
+        if (try prewarm_tier2_cache(eng.config)).is_ok() {
+            eng.prewarmed = true
+        }
+    }
+    let art_res = try compile_or_load_cached(spec, eng.config)
+    let .Ok(art) = move art_res else { return .None }
+    if art.cache_hit {
+        eng.disk_cache_hits += 1u64
+    } else {
+        eng.tier2_compiles += 1u64
+    }
+    let mod_res = try load_module(art.so_path)
+    let .Ok(loaded) = move mod_res else { return .None }
+    let midx = eng.modules.len()
+    eng.modules.push(move loaded)
+    eng.key_to_mod.insert(key.clone(), midx)
+    .Some((midx, key))
+}
+
+priv fn Tier2Engine.load_or_compile_module(
+    mut eng: Tier2Engine,
+    mspec: ModuleSpec,
+) -> Option<(u64, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Env, Tier2Loader } {
+    let key = module_content_key_hex(mspec, eng.config.opt_tier)
+    if eng.key_to_mod.get_cloned(key) is .Some(midx) {
+        eng.mem_cache_hits += 1u64
+        return .Some((midx, key))
+    }
+    if !eng.prewarmed && eng.config.use_persistent_db {
+        if (try prewarm_tier2_cache(eng.config)).is_ok() {
+            eng.prewarmed = true
+        }
+    }
+    let art_res = try compile_or_load_module_cached(mspec, eng.config)
+    let .Ok(art) = move art_res else { return .None }
+    if art.cache_hit {
+        eng.disk_cache_hits += 1u64
+    } else {
+        eng.tier2_compiles += 1u64
+    }
+    let mod_res = try load_module(art.so_path)
+    let .Ok(loaded) = move mod_res else { return .None }
+    let midx = eng.modules.len()
+    eng.modules.push(move loaded)
+    eng.key_to_mod.insert(key.clone(), midx)
+    .Some((midx, key))
+}
+
+priv fn marshal_obj_into_slots(
+    vm: js.Vm,
+    oid: js.ObjId,
+    mut slots: Vec<u64>,
+    mut obj_to_base: Map<u32, u64>,
+    mut base_to_obj: Map<u64, js.ObjId>,
+    mut marshaled_objs: Vec<(js.ObjId, u64, u64)>,
+) -> Option<u64> {
+    if obj_to_base.get_cloned(oid.raw) is .Some(existing) {
+        return .Some(box_object(existing))
+    }
+    if !vm.object_is_plain_dense(oid) {
+        return .None
+    }
+    let base = slots.len()
+    let shape = vm.object_shape_raw(oid).to_u64()
+    let n_slots = vm.object_slot_count(oid)
+    slots.push(shape)
+    for si in 0u64..n_slots {
+        let raw = vm.object_slot_raw(oid, si)
+        let nv = js.NanVal.from_raw(raw)
+        let t2v = nan_to_t2(nv) ?? UNTOUCHED_REG_SENTINEL
+        slots.push(t2v)
+    }
+    obj_to_base.insert(oid.raw, base)
+    base_to_obj.insert(base, oid)
+    marshaled_objs.push((oid, base, n_slots))
+    .Some(box_object(base))
+}
+
+priv fn writeback_marshaled_objs(
+    mut vm: js.Vm,
+    slots: [u64],
+    marshaled_objs: [(js.ObjId, u64, u64)],
+    base_to_obj: Map<u64, js.ObjId>,
+) {
+    for (oid, base, n_slots) in marshaled_objs {
+        for si in 0u64..n_slots {
+            let bits = slots[base + 1u64 + si]
+            if bits == UNTOUCHED_REG_SENTINEL { continue }
+            if t2_to_nan_with_objs(bits, base_to_obj) is .Some(nv) {
+                vm.object_set_slot_raw(oid, si, nv.raw)
+            }
+        }
+    }
+}
+
+priv fn Tier2Engine.exec_compiled_fn_call(
+    mut eng: Tier2Engine,
+    mut vm: js.Vm,
+    mut sess: js.RegSession,
+    entry_idx: u64,
+    callee_cid: u64,
+    dst_reg: u16,
+    arg_base: u16,
+    argc: u8,
+    recv_nan: Option<js.NanVal>,
+    inline_arg0: Option<js.NanVal>,
+    callee_env: js.EnvId,
+) needs { Tier2Loader } {
+    let reg_count = eng.fn_entries[entry_idx].plan.spec.reg_count.to_u64()
+    let orig_regs = eng.fn_entries[entry_idx].plan.num_regs.to_u64()
+    let num_params = eng.fn_entries[entry_idx].plan.num_params.to_u64()
+    let mutates_objs = eng.fn_entries[entry_idx].plan.mutates_objects
+    let mod_idx = eng.fn_entries[entry_idx].mod_idx
+
+    let t2_regs: Vec<u64> = Vec.with_capacity(reg_count)
+    for _ in 0u64..reg_count {
+        t2_regs.push(UNTOUCHED_REG_SENTINEL)
+    }
+    let orig_arg_nans: Vec<js.NanVal> = Vec.with_capacity(orig_regs)
+    for _ in 0u64..orig_regs {
+        orig_arg_nans.push(js.NAN_UNDEF)
+    }
+
+    let slots: Vec<u64> = []
+    let f64_buf: Vec<f64> = []
+    let obj_to_base: Map<u32, u64> = Map.new()
+    let base_to_obj: Map<u64, js.ObjId> = Map.new()
+    let marshaled_objs: Vec<(js.ObjId, u64, u64)> = []
+
+    // Populate arguments into t2_regs[0..num_params]
+    let marshal_ok = for p in 0u64..num_params {
+        let av = if p == 0u64 && inline_arg0 is .Some(ia0) {
+            ia0
+        } else if p < argc.to_u64() {
+            sess.regs[sess.bp + arg_base.to_u64() + p]
+        } else {
+            js.NAN_UNDEF
+        }
+        orig_arg_nans[p] = av
+        if av.is_obj() {
+            if marshal_obj_into_slots(vm, av.as_obj(), mut slots, mut obj_to_base, mut base_to_obj, mut marshaled_objs) is .Some(bv) {
+                t2_regs[p] = bv
+            } else {
+                break false
+            }
+        } else if nan_to_t2(av) is .Some(bv) {
+            t2_regs[p] = bv
+        } else {
+            break false
+        }
+    } else {
+        true
+    }
+
+    if !marshal_ok {
+        vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
+        return
+    }
+
+    let out = call_module(eng.modules[mod_idx], mut t2_regs, mut slots, mut f64_buf)
+    if mutates_objs && !marshaled_objs.is_empty() {
+        writeback_marshaled_objs(mut vm, slots, marshaled_objs, base_to_obj)
+    }
+
+    match out {
+        .Returned { value } => {
+            if t2_to_nan_with_objs(value, base_to_obj) is .Some(ret_nan) {
+                eng.tier2_hits += 1u64
+                sess.complete_tier2_call(dst_reg, ret_nan)
+            } else {
+                eng.deopt_count += 1u64
+                vm.set_chunk_tier2_id(callee_cid, js.TIER2_INELIGIBLE)
+                vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
+            }
+        }
+        .Deopt { pc } => {
+            eng.deopt_count += 1u64
+            let live_raws: Vec<u64> = Vec.with_capacity(orig_regs)
+            for r in 0u64..orig_regs {
+                let bits = t2_regs[r]
+                if bits == UNTOUCHED_REG_SENTINEL {
+                    live_raws.push(orig_arg_nans[r].raw)
+                } else if t2_to_nan_with_objs(bits, base_to_obj) is .Some(nv) {
+                    live_raws.push(nv.raw)
+                } else {
+                    live_raws.push(orig_arg_nans[r].raw)
+                }
+            }
+            vm.set_chunk_tier2_id(callee_cid, js.TIER2_INELIGIBLE)
+            vm.resume_reg_frame_at_pc(mut sess, callee_cid, pc.to_u64(), live_raws, callee_env, .Some(dst_reg), .None)
+        }
+        .Trapped { .. } => {
+            eng.deopt_count += 1u64
+            vm.set_chunk_tier2_id(callee_cid, js.TIER2_INELIGIBLE)
+            vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
+        }
+    }
+}
+
+priv fn Tier2Engine.exec_compiled_loop(
+    mut eng: Tier2Engine,
+    mut vm: js.Vm,
+    mut sess: js.RegSession,
+    cid: u64,
+    loop_cache_key: u64,
+    sess_osr_key: u64,
+) -> bool needs { Tier2Loader } {
+    let .Some(entry_view) = eng.loop_entries.get_view(loop_cache_key) else {
+        return false
+    }
+    let header_pc = entry_view.plan.header_pc
+    let exit_pc = entry_view.plan.exit_pc
+    let orig_regs = entry_view.plan.num_regs.to_u64()
+    let reg_count = entry_view.plan.mspec.fns[0].reg_count.to_u64()
+    let mod_idx = entry_view.mod_idx
+
+    let t2_regs: Vec<u64> = Vec.with_capacity(reg_count)
+    for _ in 0u64..reg_count {
+        t2_regs.push(UNTOUCHED_REG_SENTINEL)
+    }
+    for r in 0u64..orig_regs {
+        if sess.bp + r < sess.regs.len() {
+            if nan_to_t2(sess.regs[sess.bp + r]) is .Some(bv) {
+                t2_regs[r] = bv
+            }
+        }
+    }
+
+    let slots: Vec<u64> = []
+    let f64_buf: Vec<f64> = []
+    let obj_to_base: Map<u32, u64> = Map.new()
+    let base_to_obj: Map<u64, js.ObjId> = Map.new()
+    let marshaled_objs: Vec<(js.ObjId, u64, u64)> = []
+    let env_writebacks: Vec<(str, u32)> = []
+    let f64_writebacks: Vec<(js.Uint8ArrayId, u32)> = []
+    let u8_writebacks: Vec<(js.Uint8ArrayId, u32)> = []
+    let writeback_objs = false
+
+    match entry_view.plan.kind {
+        .PureRegLoop { .. } => {}
+        .ObjArrayCallLoop { arr_var_name, arr_reg, callee_mutates_objects, env_i32_vars, .. } => {
+            writeback_objs = callee_mutates_objects
+            for (vn, sreg) in env_i32_vars {
+                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
+                let .Some(bv) = nan_to_t2(nv) else { return false }
+                t2_regs[sreg.to_u64()] = bv
+                env_writebacks.push((vn.clone(), sreg))
+            }
+            let arr_nv_opt: Option<js.NanVal> = if arr_reg is .Some(ar) {
+                let aru = ar.to_u64()
+                if sess.bp + aru < sess.regs.len() { .Some(sess.regs[sess.bp + aru]) } else { .None }
+            } else {
+                vm.read_env_var_nan(sess.cur_env, arr_var_name)
+            }
+            let .Some(arr_nv) = arr_nv_opt else { return false }
+            if !arr_nv.is_arr() { return false }
+            let aid = arr_nv.as_arr()
+            if !vm.array_is_dense_packed(aid) { return false }
+            let arr_len = vm.array_dense_len(aid)
+            // Reserve slots[0..arr_len] for the dense object handle array.
+            for _ in 0u64..arr_len {
+                slots.push(0u64)
+            }
+            for i in 0u64..arr_len {
+                let ev = js.NanVal.from_raw(vm.array_dense_elem_raw(aid, i))
+                if !ev.is_obj() { return false }
+                let .Some(obv) = marshal_obj_into_slots(vm, ev.as_obj(), mut slots, mut obj_to_base, mut base_to_obj, mut marshaled_objs) else {
+                    return false
+                }
+                slots[i] = obv
+            }
+        }
+        .TypedArraySimdLoop { f64_vars, u8_vars, f64_regs, u8_regs, env_i32_vars, live_in_f64_regs, .. } => {
+            for fr in live_in_f64_regs {
+                let fru = fr.to_u64()
+                if sess.bp + fru < sess.regs.len() {
+                    let nv = sess.regs[sess.bp + fru]
+                    if nv.is_number() {
+                        t2_regs[fru] = box_float64(nv.as_num_f64())
+                    }
+                }
+            }
+            for (vn, sreg) in env_i32_vars {
+                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
+                let .Some(bv) = nan_to_t2(nv) else { return false }
+                t2_regs[sreg.to_u64()] = bv
+                env_writebacks.push((vn.clone(), sreg))
+            }
+            for (reg_i, expected_len, base_off) in f64_regs {
+                let ru = reg_i.to_u64()
+                if sess.bp + ru >= sess.regs.len() { return false }
+                let nv = sess.regs[sess.bp + ru]
+                if !nv.is_uint8_array() { return false }
+                let uid = nv.as_uint8_array()
+                let .Some(meta) = vm.typed_array_meta(uid) else { return false }
+                if meta.kind != .Float64 || meta.length != expected_len.to_u64() { return false }
+                if f64_buf.len() != base_off.to_u64() { return false }
+                if !vm.read_f64_typed_array_into(uid, mut f64_buf) { return false }
+                f64_writebacks.push((uid, base_off))
+            }
+            for (vn, expected_len, base_off) in f64_vars {
+                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
+                if !nv.is_uint8_array() { return false }
+                let uid = nv.as_uint8_array()
+                let .Some(meta) = vm.typed_array_meta(uid) else { return false }
+                if meta.kind != .Float64 || meta.length != expected_len.to_u64() { return false }
+                if f64_buf.len() != base_off.to_u64() { return false }
+                if !vm.read_f64_typed_array_into(uid, mut f64_buf) { return false }
+                f64_writebacks.push((uid, base_off))
+            }
+            for (reg_i, expected_len, base_off) in u8_regs {
+                let ru = reg_i.to_u64()
+                if sess.bp + ru >= sess.regs.len() { return false }
+                let nv = sess.regs[sess.bp + ru]
+                if !nv.is_uint8_array() { return false }
+                let uid = nv.as_uint8_array()
+                let .Some(meta) = vm.typed_array_meta(uid) else { return false }
+                if meta.kind != .Uint8 || meta.length != expected_len.to_u64() { return false }
+                if slots.len() != base_off.to_u64() { return false }
+                let raw_bytes: Vec<u64> = []
+                if !vm.read_u8_typed_array_into(uid, mut raw_bytes) { return false }
+                for rb in raw_bytes {
+                    slots.push(box_int32(rb.to_i32()))
+                }
+                u8_writebacks.push((uid, base_off))
+            }
+            for (vn, expected_len, base_off) in u8_vars {
+                let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else { return false }
+                if !nv.is_uint8_array() { return false }
+                let uid = nv.as_uint8_array()
+                let .Some(meta) = vm.typed_array_meta(uid) else { return false }
+                if meta.kind != .Uint8 || meta.length != expected_len.to_u64() { return false }
+                if slots.len() != base_off.to_u64() { return false }
+                let raw_bytes: Vec<u64> = []
+                if !vm.read_u8_typed_array_into(uid, mut raw_bytes) { return false }
+                for rb in raw_bytes {
+                    slots.push(box_int32(rb.to_i32()))
+                }
+                u8_writebacks.push((uid, base_off))
+            }
+        }
+    }
+
+    let out = call_module(eng.modules[mod_idx], mut t2_regs, mut slots, mut f64_buf)
+
+    // Sync back any mutated heap objects, TypedArrays, and promoted env variables!
+    if writeback_objs && !marshaled_objs.is_empty() {
+        writeback_marshaled_objs(mut vm, slots, marshaled_objs, base_to_obj)
+    }
+    for (uid, base_off) in f64_writebacks {
+        let _ = vm.write_f64_typed_array_from(uid, f64_buf, base_off.to_u64())
+    }
+    if !u8_writebacks.is_empty() {
+        let u8_unboxed: Vec<u64> = Vec.with_capacity(slots.len())
+        for sb in slots {
+            u8_unboxed.push(if is_int32(sb) { (unbox_int32(sb) & 255i32).to_u64() } else { 0u64 })
+        }
+        for (uid, base_off) in u8_writebacks {
+            let _ = vm.write_u8_typed_array_from(uid, u8_unboxed, base_off.to_u64())
+        }
+    }
+    for (vn, sreg) in env_writebacks {
+        let bits = t2_regs[sreg.to_u64()]
+        if bits != UNTOUCHED_REG_SENTINEL {
+            if t2_to_nan(bits) is .Some(nv) {
+                let _ = vm.write_env_var_nan(sess.cur_env, vn, nv)
+            }
+        }
+    }
+
+    // Reconstruct active frame register window, preserving untouched non-numeric regs!
+    let live_raws: Vec<u64> = Vec.with_capacity(orig_regs)
+    for r in 0u64..orig_regs {
+        let orig_raw = if sess.bp + r < sess.regs.len() { sess.regs[sess.bp + r].raw } else { js.NAN_UNDEF.raw }
+        let bits = t2_regs[r]
+        if bits == UNTOUCHED_REG_SENTINEL {
+            live_raws.push(orig_raw)
+        } else if t2_to_nan_with_objs(bits, base_to_obj) is .Some(nv) {
+            live_raws.push(nv.raw)
+        } else {
+            live_raws.push(orig_raw)
+        }
+    }
+
+    match out {
+        .Returned { .. } => {
+            eng.tier2_hits += 1u64
+            sess.complete_tier2_loop(exit_pc, live_raws)
+            true
+        }
+        .Deopt { pc } => {
+            eng.deopt_count += 1u64
+            let cur_env = sess.cur_env
+            vm.resume_reg_frame_at_pc(mut sess, cid, pc.to_u64(), live_raws, cur_env, .None, .Some(header_pc))
+            true
+        }
+        .Trapped { .. } => {
+            eng.deopt_count += 1u64
+            sess.skip_osr_key = sess_osr_key
+            false
+        }
+    }
+}
+
+priv fn Tier2Engine.run_session(
+    mut eng: Tier2Engine,
+    mut vm: js.Vm,
+    move sess_in: js.RegSession,
+) -> js.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env, Tier2Loader } fails { js.Error } {
+    let sess = move sess_in
+    loop {
+        let step_res = try vm.step_reg_session(mut sess)
+        let ev = match move step_res {
+            .Ok(e) => e
+            .Err(err) => {
+                vm.finish_reg_session(move sess)
+                fail err
+            }
+        }
+        match ev {
+            .Done(val) => {
+                vm.finish_reg_session(move sess)
+                return val
+            }
+            .NeedTier2Call { callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env, .. } => {
+                let t2_id = vm.chunk_tier2_id(callee_cid)
+                if t2_id == js.TIER2_NONE {
+                    let samples: Vec<js.NanVal> = []
+                    if inline_arg0 is .Some(a0) {
+                        samples.push(a0)
+                    } else {
+                        for k in 0u64..argc.to_u64() {
+                            samples.push(sess.regs[sess.bp + arg_base.to_u64() + k])
+                        }
+                    }
+                    if lower_live_reg_fn(vm, callee_cid, callee_env, samples) is .Some(plan) {
+                        if eng.load_or_compile_fn(plan.spec) is .Some((mod_idx, cache_key)) {
+                            let idx = eng.fn_entries.len()
+                            eng.fn_entries.push(CompiledFnEntry { plan, mod_idx, cache_key })
+                            vm.set_chunk_tier2_id(callee_cid, idx.to_i32())
+                            t2_id = idx.to_i32()
+                        } else {
+                            vm.set_chunk_tier2_id(callee_cid, js.TIER2_INELIGIBLE)
+                            t2_id = js.TIER2_INELIGIBLE
+                        }
+                    } else {
+                        vm.set_chunk_tier2_id(callee_cid, js.TIER2_INELIGIBLE)
+                        t2_id = js.TIER2_INELIGIBLE
+                    }
+                }
+                if t2_id >= 0i32 && t2_id.to_u64() < eng.fn_entries.len() {
+                    eng.exec_compiled_fn_call(
+                        mut vm,
+                        mut sess,
+                        t2_id.to_u64(),
+                        callee_cid,
+                        dst_reg,
+                        arg_base,
+                        argc,
+                        recv_nan,
+                        inline_arg0,
+                        callee_env,
+                    )
+                } else {
+                    vm.fallback_tier2_call(mut sess, callee_cid, dst_reg, arg_base, argc, recv_nan, inline_arg0, callee_env)
+                }
+            }
+            .NeedTier2Loop { cid, header_pc, backedge_pc, exit_pc, .. } => {
+                let sess_osr_key = (cid << 32u64) | header_pc
+                let (lsh, lih) = hash_reg_chunk_code(vm.reg_chunks[cid], header_pc, backedge_pc + 1u64)
+                let loop_cache_key = (lsh ^ lih.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)) ^ (header_pc << 1u64) ^ backedge_pc
+                if eng.ineligible_loops.contains(loop_cache_key) {
+                    sess.skip_osr_key = sess_osr_key
+                    sess.loop_backedge_hits = 0u32
+                    continue
+                }
+                if !eng.loop_entries.contains(loop_cache_key) {
+                    // If this inner loop sits inside an enclosing outer loop that is eligible
+                    // (e.g. prop-ic-mono, prop-ic-poly, typedarray-math), defer promotion to
+                    // the outer loop's very next back-edge so ONE Tier-2 call runs the full nest!
+                    let defer_to_outer = false
+                    if find_enclosing_loop(vm.reg_chunks[cid], header_pc, backedge_pc) is .Some((ohdr, obe, oexit)) {
+                        let (osh, oih) = hash_reg_chunk_code(vm.reg_chunks[cid], ohdr, obe + 1u64)
+                        let outer_cache_key = (osh ^ oih.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)) ^ (ohdr << 1u64) ^ obe
+                        if !eng.ineligible_loops.contains(outer_cache_key) {
+                            if eng.loop_entries.contains(outer_cache_key) || lower_live_reg_loop(vm, sess, cid, ohdr, obe, oexit).is_some() {
+                                defer_to_outer = true
+                            }
+                        }
+                    }
+                    if defer_to_outer {
+                        sess.skip_osr_key = sess_osr_key
+                        sess.loop_backedge_hits = eng.loop_threshold
+                        continue
+                    }
+
+                    if lower_live_reg_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(plan) {
+                        if eng.load_or_compile_module(plan.mspec) is .Some((mod_idx, cache_key)) {
+                            eng.loop_entries.insert(loop_cache_key, CompiledLoopEntry { plan, mod_idx, cache_key })
+                            vm.set_chunk_tier2_id(cid, 0i32)
+                        } else {
+                            eng.ineligible_loops.insert(loop_cache_key)
+                            sess.skip_osr_key = sess_osr_key
+                            sess.loop_backedge_hits = 0u32
+                            continue
+                        }
+                    } else {
+                        eng.ineligible_loops.insert(loop_cache_key)
+                        sess.skip_osr_key = sess_osr_key
+                        sess.loop_backedge_hits = 0u32
+                        continue
+                    }
+                }
+                let ok = eng.exec_compiled_loop(mut vm, mut sess, cid, loop_cache_key, sess_osr_key)
+                if !ok {
+                    sess.skip_osr_key = sess_osr_key
+                }
+            }
+        }
+    }
+}
+
+/// Evaluate real JavaScript source on `vm` with live automatic Tier-0 -> Tier-2 promotion,
+/// BLAKE3-256 disk/memory caching, and spec-exact `DEOPT_AT(pc)` resumption.
+pub fn Tier2Engine.eval_js(
+    mut eng: Tier2Engine,
+    mut vm: js.Vm,
+    source: str,
+) -> js.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env, Tier2Loader } fails { js.Error } {
+    let chunk_id = vm.compile_script_for_tier2(source)?
+    eng.eval_chunk(mut vm, chunk_id)?
+}
+
+/// Execute an already-compiled `chunk_id` on `vm` with live Tier-0 <-> Tier-2 promotion.
+pub fn Tier2Engine.eval_chunk(
+    mut eng: Tier2Engine,
+    mut vm: js.Vm,
+    chunk_id: u32,
+) -> js.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env, Tier2Loader } fails { js.Error } {
+    let sess_opt = vm.start_reg_session(
+        chunk_id,
+        [],
+        vm.global_lex_env_id(),
+        vm.global_env_id(),
+        eng.call_threshold,
+        eng.loop_threshold,
+    )
+    let .Some(sess) = move sess_opt else {
+        fail js.Error.Runtime("chunk is not eligible for RegVM session")
+    }
+    eng.run_session(mut vm, move sess)?
+}
+
+/// Invoke a JS function value `fn_val` with `args` through live Tier-0 <-> Tier-2 promotion.
+pub fn Tier2Engine.call_hot(
+    mut eng: Tier2Engine,
+    mut vm: js.Vm,
+    fn_val: js.Value,
+    args: Vec<js.Value>,
+) -> js.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env, Tier2Loader } fails { js.Error } {
+    let .Some((chunk_id, fn_env)) = vm.resolve_fn_chunk(fn_val) else {
+        fail js.Error.Runtime("value is not a RegVM-eligible JS function")
+    }
+    let sess_opt = vm.start_reg_session(
+        chunk_id,
+        args,
+        fn_env,
+        fn_env,
+        eng.call_threshold,
+        eng.loop_threshold,
+    )
+    let .Some(sess) = move sess_opt else {
+        fail js.Error.Runtime("function chunk is not eligible for RegVM session")
+    }
+    eng.run_session(mut vm, move sess)?
+}
