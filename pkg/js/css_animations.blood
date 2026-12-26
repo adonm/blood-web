@@ -375,6 +375,7 @@ priv fn css_interpolate_values(
     p: f64,
     ctx: CssMathCtx,
     allow_discrete: bool,
+    symbolic_cc: bool = false,
 ) -> Option<str> {
     let v0 = v0_raw.trim()
     let v1 = v1_raw.trim()
@@ -640,6 +641,49 @@ priv fn css_interpolate_values(
     // Color interpolation
     if css_is_color_prop(prop) || prop == "flood-color" || prop == "lighting-color" || prop == "stop-color" || syn.contains("<color>") {
         let cc_eff = if ctx.current_color.is_empty() { "rgb(0, 0, 0)" } else { ctx.current_color.clone() }
+        // CSS Transitions starting from/to `currentcolor` (or interrupting one) produce symbolic
+        // `color-mix(in srgb, ...)` computed values so Typed OM preserves nested mixes and `inherit`
+        // resolves `currentcolor` per element. Strictly gated on `symbolic_cc` (`\0tr_sym_cc` on the
+        // transition record — NEVER triggered for author-written `color-mix()` transitions).
+        if symbolic_cc && css_is_color_prop(prop) && prop != "color" && !is_custom {
+            let has_cc = v0_lw == "currentcolor" || v1_lw == "currentcolor" || v0_lw.contains("currentcolor") || v1_lw.contains("currentcolor")
+            let has_non_srgb_cs = v0_lw.contains("oklab") || v1_lw.contains("oklab")
+                || v0_lw.contains("oklch") || v1_lw.contains("oklch")
+                || v0_lw.contains("lab(") || v1_lw.contains("lab(")
+                || v0_lw.contains("lch(") || v1_lw.contains("lch(")
+                || v0_lw.contains("srgb-linear") || v1_lw.contains("srgb-linear")
+                || v0_lw.contains("display-p3") || v1_lw.contains("display-p3")
+                || v0_lw.contains("a98-rgb") || v1_lw.contains("a98-rgb")
+                || v0_lw.contains("prophoto-rgb") || v1_lw.contains("prophoto-rgb")
+                || v0_lw.contains("rec2020") || v1_lw.contains("rec2020")
+                || v0_lw.contains("xyz") || v1_lw.contains("xyz")
+                || v0_lw.contains("hsl") || v1_lw.contains("hsl")
+                || v0_lw.contains("hwb") || v1_lw.contains("hwb")
+            if has_cc && !has_non_srgb_cs {
+                if std.f64.abs(p) < 1e-9 { return .Some(v0) }
+                if std.f64.abs(p - 1.0) < 1e-9 { return .Some(v1) }
+                let c0_s = if v0_lw == "currentcolor" {
+                    "currentcolor"
+                } else if v0_lw.starts_with("color-mix(") || v0_lw.starts_with("color(") {
+                    v0.trim()
+                } else {
+                    css_parse_and_validate_color_inner(v0, true, cc_eff, 0, ctx, true) ?? v0.trim()
+                }
+                let c1_s = if v1_lw == "currentcolor" {
+                    "currentcolor"
+                } else if v1_lw.starts_with("color-mix(") || v1_lw.starts_with("color(") {
+                    v1.trim()
+                } else {
+                    css_parse_and_validate_color_inner(v1, true, cc_eff, 0, ctx, true) ?? v1.trim()
+                }
+                if std.f64.abs(p - 0.5) < 1e-9 {
+                    return .Some("color-mix(in srgb, $c0_s, $c1_s)")
+                }
+                let w0 = (1.0 - p) * 100.0
+                let w1 = p * 100.0
+                return .Some("color-mix(in srgb, $c0_s ${css_format_f64(w0)}%, $c1_s ${css_format_f64(w1)}%)")
+            }
+        }
         if css_parse_color_to_struct(v0, cc_eff, 0, ctx) is .Some(c0)
             && css_parse_color_to_struct(v1, cc_eff, 0, ctx) is .Some(c1)
         {
@@ -1429,7 +1473,8 @@ priv fn css_eval_active_transition(
         }
         let p = css_eval_easing(easing, raw_t)
         let tainted = from_t || to_t
-        if css_interpolate_values(prop, syntax_opt, from_v, to_v, p, ctx, allow_d) is .Some(iv) {
+        let is_sym_cc = vm.heap.get_own_prop(rec, "\0tr_sym_cc") == .Some(.Bool(true))
+        if css_interpolate_values(prop, syntax_opt, from_v, to_v, p, ctx, allow_d, is_sym_cc) is .Some(iv) {
             return .Some((iv, tainted))
         }
         return .None
@@ -1536,13 +1581,31 @@ priv fn css_eval_active_transition(
             let from_v = (vm.heap.get_own_prop(rec, "from") ?? .Undefined).to_display(vm.heap)
             let to_v = (vm.heap.get_own_prop(rec, "to") ?? .Undefined).to_display(vm.heap)
             let p = css_eval_easing(easing, raw_t)
-            if css_interpolate_values(prop, syntax_opt, from_v, to_v, p, ctx, allow_d) is .Some(iv) {
+            let is_sym_cc = vm.heap.get_own_prop(rec, "\0tr_sym_cc") == .Some(.Bool(true))
+            if css_interpolate_values(prop, syntax_opt, from_v, to_v, p, ctx, allow_d, is_sym_cc) is .Some(iv) {
                 cur_base = iv.clone()
                 res = .Some((iv, from_t || to_t))
             }
         }
     }
     res
+}
+
+priv fn s20_has_sym_cc_transition(vm: Vm, nid: html.NodeId, prop: str, pseudo_opt: Option<str> = .None) -> bool {
+    let key = match pseudo_opt {
+        .Some(pe) if !pe.is_empty() => "\0tr_active_${nid.raw}_$pe"
+        _ => "\0tr_active_${nid.raw}"
+    }
+    if vm.heap.get_own_prop(vm.global_obj, key) is .Some(.Object(tr_map)) {
+        if vm.heap.get_own_prop(tr_map, prop) is .Some(.Object(rec)) {
+            if vm.heap.get_own_prop(rec, "done") != .Some(.Bool(true))
+                && vm.heap.get_own_prop(rec, "\0tr_sym_cc") == .Some(.Bool(true))
+            {
+                return true
+            }
+        }
+    }
+    false
 }
 
 priv struct CssWaBaseVals {
@@ -2015,7 +2078,7 @@ priv fn css_sync_transitions_for_el(mut vm: Vm, dom: html.Arena, nid: html.NodeI
     let start_rules: Vec<CssRawRule> = if vm.css_rules_cache_fp.contains("@starting-style") {
         css_collect_starting_style_rules(vm, dom, root)
     } else { [] }
-    css_sync_transitions_for_el_cached(mut vm, dom, nid, root, rules, reg_props, keyframes, root_fs_tr, start_rules)
+    css_sync_transitions_for_el_cached(mut vm, dom, nid, root, rules, reg_props, keyframes, root_fs_tr, start_rules, [])
 }
 
 priv fn s16_has_active_wa_anim_on_prop(vm: Vm, nid: html.NodeId, prop: str) -> bool {
@@ -2063,6 +2126,7 @@ priv fn css_sync_transitions_for_el_cached(
     keyframes: Map<str, Vec<CssKeyframeStop>>,
     root_fs_tr: f64,
     start_rules: Vec<CssRawRule>,
+    pre_snap_props: Vec<str>,
 ) {
     if nid.index() >= dom.nodes.len() || !dom.is_connected(nid) { return }
     if !(dom.nodes[nid.index()].kind is .Element(_)) { return }
@@ -2070,7 +2134,30 @@ priv fn css_sync_transitions_for_el_cached(
     let has_tr = cmap.lookup("transition").is_some() || cmap.lookup("transition-property").is_some() || cmap.lookup("transition-duration").is_some()
     let has_snap = vm.heap.get_own_prop(vm.global_obj, "\0tr_snap_${nid.raw}").is_some()
     let has_active = vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}").is_some()
-    if !has_tr && !has_snap && !has_active { return }
+    if !has_tr && !has_snap && !has_active {
+        if pre_snap_props.is_empty() { return }
+        let disp_pre = compute_element_css_prop_inner(vm, dom, nid, .None, "display", rules, 0)
+        if disp_pre == "none" { return }
+        let fs_pre = css_compute_font_size_px(vm, dom, nid, .None, rules, 0)
+        let (vw_pre, vh_pre) = css_effective_viewport(vm, dom, nid)
+        let pre_ctx = CssMathCtx { font_size: fs_pre, root_font_size: root_fs_tr, vw: vw_pre, vh: vh_pre, doc_seed: root.raw }
+        let empty_rv = CssResolvedVars { values: Map.new(), attr_tainted: Map.new(), anim_tainted: Map.new() }
+        let snap_o = vm.heap.alloc_object_with_proto(.None)
+        vm.heap.set_prop(snap_o, "\0snapped", .Bool(true))
+        vm.heap.set_prop(vm.global_obj, "\0s16_suppress_transitions", .Bool(true))
+        for pp in pre_snap_props {
+            for sp in s13_expand_shorthand_for_transition(pp) {
+                let (pv, pt) = s14_transition_prop_canonical_val(vm, dom, nid, sp, cmap, rules, empty_rv, empty_rv, reg_props, pre_ctx)
+                let eo = vm.heap.alloc_object_with_proto(.None)
+                vm.heap.set_prop(eo, "v", .Str(vm.heap.alloc_str(pv)))
+                vm.heap.set_prop(eo, "t", .Bool(pt))
+                vm.heap.set_prop(snap_o, sp, .Object(eo))
+            }
+        }
+        vm.heap.set_prop(vm.global_obj, "\0s16_suppress_transitions", .Bool(false))
+        vm.heap.set_prop(vm.global_obj, "\0tr_snap_${nid.raw}", .Object(snap_o))
+        return
+    }
     // If element or any ancestor is display: none, cancel all active transitions UNLESS display itself is transitioning (allow-discrete)!
     let disp_v = compute_element_css_prop_inner(vm, dom, nid, .None, "display", rules, 0)
     let need_cp_tr = !reg_props.is_empty() || vm.css_rules_cache_fp.contains("--") || s14_ancestors_have_inline_custom_prop(dom, nid)
@@ -2184,6 +2271,7 @@ priv fn css_sync_transitions_for_el_cached(
         _ => {
             let o = vm.heap.alloc_object_with_proto(.None)
             vm.heap.set_prop(vm.global_obj, "\0tr_active_${nid.raw}", .Object(o))
+            vm.heap.set_prop(vm.global_obj, "\0has_any_tr_state", .Bool(true))
             o
         }
     }
@@ -2191,7 +2279,7 @@ priv fn css_sync_transitions_for_el_cached(
     let check_order: Vec<str> = []
     let active_spec_props: Set<str> = Set.new()
     let has_explicit_tp = cmap.lookup("transition").is_some() || cmap.lookup("transition-property").is_some()
-    let all_covers_active = false
+    let all_covers_active = !has_explicit_tp
     for ts in tr_specs {
         if ts.prop == "all" {
             if has_explicit_tp || ts.dur_ms + ts.delay_ms > 0.0 {
@@ -2237,17 +2325,34 @@ priv fn css_sync_transitions_for_el_cached(
         if !all_covers_active && !active_spec_props.contains(ak) {
             if vm.heap.get_own_prop(vm.global_obj, "\0css_tr_anim_${nid.raw}_$ak") is .Some(.Object(ta)) {
                 s13_cancel_anim_obj(mut vm, ta, nid, true)
-            } else if vm.heap.get_own_prop(tr_active, ak) is .Some(.Object(cur_tr)) {
+            }
+            if vm.heap.get_own_prop(tr_active, ak) is .Some(.Object(cur_tr)) {
                 vm.heap.set_prop(cur_tr, "done", .Bool(true))
             }
         }
     }
     // Refresh existing snapshot entries when no transition covers them (prevents stale before-change values!)
+    // Also cancel any running transition whose property's after-change value changed while combined duration <= 0.
     if check_props.is_empty() {
         vm.heap.set_prop(vm.global_obj, "\0s16_suppress_transitions", .Bool(true))
         for sk in vm.heap.object_keys(snap_oid) {
             if vm.heap.get_own_prop(snap_oid, sk) is .Some(.Object(prev)) {
+                let old_sv = (vm.heap.get_own_prop(prev, "v") ?? .Undefined).to_display(vm.heap)
                 let (nv, nt) = s14_transition_prop_canonical_val(vm, dom, nid, sk, cmap, rules, after_res, live_res, reg_props, tr_ctx)
+                if nv != old_sv {
+                    let cancel_tr = if vm.heap.get_own_prop(tr_active, sk) is .Some(.Object(cur_tr)) {
+                        let cur_to = (vm.heap.get_own_prop(cur_tr, "to") ?? .Undefined).to_display(vm.heap)
+                        nv != cur_to
+                    } else { true }
+                    if cancel_tr {
+                        if vm.heap.get_own_prop(vm.global_obj, "\0css_tr_anim_${nid.raw}_$sk") is .Some(.Object(ta)) {
+                            s13_cancel_anim_obj(mut vm, ta, nid, true)
+                        }
+                        if vm.heap.get_own_prop(tr_active, sk) is .Some(.Object(cur_tr)) {
+                            vm.heap.set_prop(cur_tr, "done", .Bool(true))
+                        }
+                    }
+                }
                 vm.heap.set_prop(prev, "v", .Str(vm.heap.alloc_str(nv)))
                 vm.heap.set_prop(prev, "t", .Bool(nt))
             }
@@ -2296,8 +2401,10 @@ priv fn css_sync_transitions_for_el_cached(
                     let eff_delay = ts.delay_ms
                     let orig_from_v = old_v.clone()
                     let rev_factor = 1.0
+                    let prev_sym_cc = false
                     if vm.heap.get_own_prop(tr_active, prop) is .Some(.Object(cur_tr)) {
                         if vm.heap.get_own_prop(cur_tr, "done") != .Some(.Bool(true)) {
+                            prev_sym_cc = vm.heap.get_own_prop(cur_tr, "\0tr_sym_cc") == .Some(.Bool(true))
                             let prev_orig_from = (vm.heap.get_own_prop(cur_tr, "\0tr_orig_from") ?? vm.heap.get_own_prop(cur_tr, "from") ?? .Undefined).to_display(vm.heap)
                             let prev_rev_factor = (vm.heap.get_own_prop(cur_tr, "\0tr_rev_factor") ?? .Number(1.0)).to_number(vm.heap)
                             let prev_dur = (vm.heap.get_own_prop(cur_tr, "dur") ?? .Number(0.0)).to_number(vm.heap)
@@ -2356,6 +2463,14 @@ priv fn css_sync_transitions_for_el_cached(
                     vm.heap.set_prop(rec, "\0tr_gen", .Number(gen_val))
                     vm.heap.set_prop(rec, "\0tr_orig_from", .Str(vm.heap.alloc_str(orig_from_v)))
                     vm.heap.set_prop(rec, "\0tr_rev_factor", .Number(rev_factor))
+                    let is_sym_cc = css_is_color_prop(prop) && prop != "color" && (
+                        prev_sym_cc
+                        || std.text.ascii_lower_str(from_v.trim()) == "currentcolor"
+                        || std.text.ascii_lower_str(new_v.trim()) == "currentcolor"
+                    )
+                    if is_sym_cc {
+                        vm.heap.set_prop(rec, "\0tr_sym_cc", .Bool(true))
+                    }
                     vm.heap.set_prop(tr_active, prop, .Object(rec))
                     let ta = s12_make_css_transition_anim(mut vm, nid, prop, rec)
                     s13_schedule_anim_lifecycle(mut vm, ta, 0)
@@ -2420,7 +2535,9 @@ priv fn css_sync_transitions_all(mut vm: Vm, dom: html.Arena) {
         } else { false }
     } else { false }
     let any_sheet_or_adopted_tr = any_sheet_tr || any_adopted_tr
-    let any_tr = any_sheet_or_adopted_tr || for ni in 0..dom.nodes.len() {
+    let any_tr = any_sheet_or_adopted_tr
+        || vm.heap.get_own_prop(vm.global_obj, "\0has_any_tr_state") == .Some(.Bool(true))
+        || for ni in 0..dom.nodes.len() {
         if dom.nodes[ni].kind is .Element(el) {
             if el.attr("style") is .Some(st) && std.text.ascii_lower_str(st).contains("transition") {
                 break true
@@ -2453,13 +2570,40 @@ priv fn css_sync_transitions_all(mut vm: Vm, dom: html.Arena) {
     } else { [] }
     let has_pseudo_tr = any_sheet_or_adopted_tr && (vm.css_rules_cache_fp.contains("::") || vm.css_rules_cache_fp.contains(":before") || vm.css_rules_cache_fp.contains(":after"))
     // Pre-filter selectors declaring transition / transition-property / transition-duration for O(1) element skipping!
+    // Also collect explicit transition property names so elements matching the tag/id of a rule like `#outer.collapsed`
+    // get a before-change snapshot even before `.collapsed` is added.
     let tr_rule_sels: Vec<str> = []
+    let tr_pre_snap_props: Vec<str> = []
     if any_sheet_or_adopted_tr {
         for r in rules {
             let has_td = for (dk, _, _) in r.decls {
                 if dk == "transition" || dk == "transition-property" || dk == "transition-duration" { break true }
             } else { false }
-            if has_td { tr_rule_sels.push(r.selector.clone()) }
+            if has_td {
+                tr_rule_sels.push(r.selector.clone())
+                for (dk, dv, _) in r.decls {
+                    if dk == "transition" || dk == "transition-property" {
+                        for item in css_split_top_level(dv, ',') {
+                            for tk in css_split_ws_top_level(item.trim()) {
+                                let tlw = std.text.ascii_lower_str(tk)
+                                if tlw == "all" || tlw == "none" || tlw == "normal" || tlw == "allow-discrete"
+                                    || tlw == "linear" || tlw == "ease" || tlw == "ease-in" || tlw == "ease-out" || tlw == "ease-in-out"
+                                    || tlw == "step-start" || tlw == "step-end" || tlw.starts_with("steps(") || tlw.starts_with("cubic-bezier(")
+                                    || tlw.starts_with("linear(") || tlw.starts_with("calc(") || tlw.starts_with("var(")
+                                {
+                                    continue
+                                }
+                                if css_parse_number_and_unit(tk) is .Some((_, u)) && (u == "s" || u == "ms") {
+                                    continue
+                                }
+                                if !tr_pre_snap_props.contains(tlw) {
+                                    tr_pre_snap_props.push(tlw)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     for nid in conn_els {
@@ -2468,19 +2612,28 @@ priv fn css_sync_transitions_all(mut vm: Vm, dom: html.Arena) {
         let has_inline_tr = if !has_existing_el && nid.index() < dom.nodes.len() && dom.nodes[nid.index()].kind is .Element(el) {
             if el.attr("style") is .Some(st) { std.text.ascii_lower_str(st).contains("transition") } else { false }
         } else { false }
+        let own_id = dom.get_element_attr(nid, "id") ?? ""
+        let matched_leading_id = false
         let may_match_el_tr = if has_existing_el || has_inline_tr {
             true
         } else if !tr_rule_sels.is_empty() {
             let anc_ids_t = s14_collect_ancestor_ids(dom, nid)
             for tr_sel in tr_rule_sels {
                 if tr_sel.contains("::") || tr_sel.contains(":before") || tr_sel.contains(":after") { continue }
-                if s14_selector_leading_id(tr_sel) is .Some(rid) && !anc_ids_t.contains(rid) { continue }
+                if s14_selector_leading_id(tr_sel) is .Some(rid) {
+                    if !anc_ids_t.contains(rid) { continue }
+                    if !own_id.is_empty() && own_id == rid {
+                        matched_leading_id = true
+                        break true
+                    }
+                }
                 if !tr_sel.contains(":") && s14_selector_fast_reject(dom, nid, tr_sel) { continue }
                 break true
             } else { false }
         } else { false }
         if may_match_el_tr {
-            css_sync_transitions_for_el_cached(mut vm, dom, nid, html.ROOT_NODE, rules, reg_props, keyframes, root_fs_tr, start_rules)
+            let pre_props: Vec<str> = if matched_leading_id { tr_pre_snap_props.clone() } else { [] }
+            css_sync_transitions_for_el_cached(mut vm, dom, nid, html.ROOT_NODE, rules, reg_props, keyframes, root_fs_tr, start_rules, pre_props)
         }
         if has_pseudo_tr {
             s14_sync_pseudo_transitions_for_el_cached(mut vm, dom, nid, html.ROOT_NODE, rules, reg_props, keyframes, root_fs_tr, start_rules)
@@ -3257,6 +3410,49 @@ priv fn call_s12_wave4_native(
                 caret_ry = cy
                 caret_rh = ch
             } else {
+                // Descend into element children (e.g. pointer-events: none flex/grid items) whose box
+                // contains (x, y) or is closest to (x, y), before picking a direct text node.
+                let desc_guard: u32 = 0
+                while desc_guard < 16 {
+                    desc_guard += 1
+                    let dkids = dom.children_ids(cur_hit)
+                    let has_el_kid = false
+                    let best_el: Option<html.NodeId> = .None
+                    let best_dist: f64 = 1.0e18
+                    for dk in dkids {
+                        if dk.index() >= dom.nodes.len() || !(dom.nodes[dk.index()].kind is .Element(_)) { continue }
+                        has_el_kid = true
+                        let (ex, ey, ew, eh) = s12_element_client_rect(mut vm, dom, dk)
+                        if ew <= 0.0 && eh <= 0.0 { continue }
+                        if x >= ex && x <= ex + ew && y >= ey && y <= ey + eh {
+                            best_el = .Some(dk)
+                            best_dist = 0.0
+                            break
+                        }
+                        let dx = if x < ex { ex - x } else if x > ex + ew { x - (ex + ew) } else { 0.0 }
+                        let dy = if y < ey { ey - y } else if y > ey + eh { y - (ey + eh) } else { 0.0 }
+                        let dist = dx * dx + dy * dy
+                        if dist < best_dist {
+                            best_dist = dist
+                            best_el = .Some(dk)
+                        }
+                    }
+                    if !has_el_kid { break }
+                    if best_el is .Some(b_nid) {
+                        cur_hit = b_nid
+                        target_nid = b_nid
+                        let (bx, by, bw, bh) = s12_element_client_rect(mut vm, dom, b_nid)
+                        rx0 = bx
+                        ry0 = by
+                        rw0 = bw
+                        rh0 = bh
+                        caret_rx = bx
+                        caret_ry = by
+                        caret_rh = bh
+                    } else {
+                        break
+                    }
+                }
                 let kids = dom.children_ids(cur_hit)
                 let svg_text_handled = false
                 if cur_hit.index() < dom.nodes.len() && dom.nodes[cur_hit.index()].kind is .Element(sel_svg)
@@ -4243,13 +4439,15 @@ priv fn call_s12_wave4_native(
                 }
                 if prev_phase == "active" {
                     let tprop = (vm.heap.get_own_prop(aoid, "\0tr_prop") ?? .Undefined).to_display(vm.heap)
+                    let ev_prop = if tprop == "vertical-align" { "baseline-shift" } else { tprop }
                     let dur = (vm.heap.get_own_prop(aoid, "\0anim_dur") ?? .Number(0.0)).to_number(vm.heap)
                     let delay = (vm.heap.get_own_prop(aoid, "\0anim_delay") ?? .Number(0.0)).to_number(vm.heap)
                     let ct = (vm.heap.get_own_prop(aoid, "\0anim_curtime") ?? .Number(0.0)).to_number(vm.heap)
-                    s12_schedule_anim_event(mut vm, nid, "transitionend", tprop, css_clamp_finite(ct - delay, 0.0, dur) / 1000.0)
+                    s12_schedule_anim_event(mut vm, nid, "transitionend", ev_prop, css_clamp_finite(ct - delay, 0.0, dur) / 1000.0)
                 } else if prev_phase == "before" {
                     let tprop = (vm.heap.get_own_prop(aoid, "\0tr_prop") ?? .Undefined).to_display(vm.heap)
-                    s12_schedule_anim_event(mut vm, nid, "transitioncancel", tprop, 0.0)
+                    let ev_prop = if tprop == "vertical-align" { "baseline-shift" } else { tprop }
+                    s12_schedule_anim_event(mut vm, nid, "transitioncancel", ev_prop, 0.0)
                 }
             }
             if vm.heap.get_own_prop(aoid, "\0anim_finished") is .Some(.Promise(fp)) {
@@ -6257,38 +6455,39 @@ priv fn s13_advance_transition_phase(
         .Some(.Object(eo)) => (vm.heap.get_own_prop(eo, "\0kfe_end_delay") ?? .Number(0.0)).to_number(vm.heap)
         _ => 0.0
     }
+    let ev_prop = if tprop == "vertical-align" { "baseline-shift" } else { tprop.clone() }
     let start_el = if delay < 0.0 { css_clamp_finite(-delay, 0.0, dur) / 1000.0 } else { 0.0 }
     let end_el = css_clamp_finite(dur + end_delay, 0.0, dur) / 1000.0
     if prev == "idle" {
         if target_phase == "before" {
-            s12_schedule_anim_event(mut vm, nid, "transitionrun", tprop, start_el, pe_ev)
+            s12_schedule_anim_event(mut vm, nid, "transitionrun", ev_prop, start_el, pe_ev)
         } else if target_phase == "active" {
-            s12_schedule_anim_event(mut vm, nid, "transitionrun", tprop, start_el, pe_ev)
-            s12_schedule_anim_event(mut vm, nid, "transitionstart", tprop, start_el, pe_ev)
+            s12_schedule_anim_event(mut vm, nid, "transitionrun", ev_prop, start_el, pe_ev)
+            s12_schedule_anim_event(mut vm, nid, "transitionstart", ev_prop, start_el, pe_ev)
         } else if target_phase == "after" {
-            s12_schedule_anim_event(mut vm, nid, "transitionrun", tprop, start_el, pe_ev)
-            s12_schedule_anim_event(mut vm, nid, "transitionstart", tprop, start_el, pe_ev)
-            s12_schedule_anim_event(mut vm, nid, "transitionend", tprop, end_el, pe_ev)
+            s12_schedule_anim_event(mut vm, nid, "transitionrun", ev_prop, start_el, pe_ev)
+            s12_schedule_anim_event(mut vm, nid, "transitionstart", ev_prop, start_el, pe_ev)
+            s12_schedule_anim_event(mut vm, nid, "transitionend", ev_prop, end_el, pe_ev)
         }
     } else if prev == "before" {
         if target_phase == "active" {
-            s12_schedule_anim_event(mut vm, nid, "transitionstart", tprop, 0.0, pe_ev)
+            s12_schedule_anim_event(mut vm, nid, "transitionstart", ev_prop, 0.0, pe_ev)
         } else if target_phase == "after" {
-            s12_schedule_anim_event(mut vm, nid, "transitionstart", tprop, 0.0, pe_ev)
-            s12_schedule_anim_event(mut vm, nid, "transitionend", tprop, end_el, pe_ev)
+            s12_schedule_anim_event(mut vm, nid, "transitionstart", ev_prop, 0.0, pe_ev)
+            s12_schedule_anim_event(mut vm, nid, "transitionend", ev_prop, end_el, pe_ev)
         }
     } else if prev == "active" {
         if target_phase == "after" {
-            s12_schedule_anim_event(mut vm, nid, "transitionend", tprop, end_el, pe_ev)
+            s12_schedule_anim_event(mut vm, nid, "transitionend", ev_prop, end_el, pe_ev)
         } else if target_phase == "before" {
-            s12_schedule_anim_event(mut vm, nid, "transitionend", tprop, start_el, pe_ev)
+            s12_schedule_anim_event(mut vm, nid, "transitionend", ev_prop, start_el, pe_ev)
         }
     } else if prev == "after" {
         if target_phase == "active" {
-            s12_schedule_anim_event(mut vm, nid, "transitionstart", tprop, end_el, pe_ev)
+            s12_schedule_anim_event(mut vm, nid, "transitionstart", ev_prop, end_el, pe_ev)
         } else if target_phase == "before" {
-            s12_schedule_anim_event(mut vm, nid, "transitionstart", tprop, end_el, pe_ev)
-            s12_schedule_anim_event(mut vm, nid, "transitionend", tprop, 0.0, pe_ev)
+            s12_schedule_anim_event(mut vm, nid, "transitionstart", ev_prop, end_el, pe_ev)
+            s12_schedule_anim_event(mut vm, nid, "transitionend", ev_prop, 0.0, pe_ev)
         }
     }
     vm.heap.set_prop(aoid, "\0anim_phase", .Str(vm.heap.alloc_str(target_phase)))
@@ -7550,7 +7749,14 @@ priv fn s14_transition_prop_canonical_val(
     let s2 = css_subst_attr(s1, dom, nid, tr_ctx, 0) ?? s1
     let s2_t = css_tag_random_keys(s2, prop, nid.raw, false)
     let s3 = if css_is_color_prop(prop) {
-        css_parse_and_validate_color_inner(s2_t, true, "rgb(0, 0, 0)", 0, tr_ctx, true) ?? s2_t
+        let slw_c = std.text.ascii_lower_str(s2_t.trim())
+        if slw_c == "currentcolor" {
+            "currentcolor"
+        } else if slw_c.contains("currentcolor") || slw_c.starts_with("color-mix(") || slw_c.starts_with("color(") {
+            s2_t.trim()
+        } else {
+            css_parse_and_validate_color_inner(s2_t, true, "rgb(0, 0, 0)", 0, tr_ctx, true) ?? s2_t
+        }
     } else if prop == "transform" && s2_t.contains("%") {
         s16_resolve_transform_pcts(vm, dom, nid, pseudo_opt, s2_t, rules, tr_ctx)
     } else if css_eval_math_sum(s2_t, tr_ctx, 0) is .Some(mv) {

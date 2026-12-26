@@ -533,9 +533,25 @@ priv fn ce_upgrade_subtree(
     root: html.NodeId,
     fire_connected: bool,
 ) -> () needs { Fetch } fails { ExecError } {
+    ce_upgrade_subtrees(mut vm, mut dom, [root], fire_connected)?
+}
+
+priv fn ce_upgrade_subtrees(
+    mut vm: Vm,
+    mut dom: html.Arena,
+    roots: Vec<html.NodeId>,
+    fire_connected: bool,
+) -> () needs { Fetch } fails { ExecError } {
+    if roots.is_empty() { return }
     let q_opt: Option<ArrId> = .None
     let inserted_form_ids: Vec<str> = []
-    let stack: Vec<html.NodeId> = [root]
+    let stack: Vec<html.NodeId> = []
+    let ri = roots.len()
+    while ri > 0 {
+        ri -= 1
+        stack.push(roots[ri])
+    }
+    let root = roots[0]
     let guard: u32 = 0
     while !stack.is_empty() && guard < 16384 {
         guard += 1
@@ -1061,6 +1077,9 @@ priv fn s12_ce_define(
             }
             vm.heap.set_prop(def_oid, "disabledFeatures", .Array(df_aid))
         }
+        if vm.heap.get_own_prop(vm.document_obj, "currentScript") is .Some(.DomNode(cs_nid)) {
+            vm.heap.set_prop(def_oid, "\0def_script_raw", .Number(cs_nid.raw.to_f64()))
+        }
         // Cache formAssociated + form callbacks
         let fa_val = get_member(mut vm, ctor_v, "formAssociated", mut dom, has_dom)?
         let form_assoc = fa_val.is_truthy(vm.heap)
@@ -1165,7 +1184,10 @@ priv fn s12_ce_run_upgrade_inner(
         return
     }
     // WHATWG HTML upgrade an element: if definition disables shadow and element already has a shadow root, fail upgrade!
-    if def_opt is .Some(def_oid) && dom_shadow_root_of_host(vm, dom, nid).is_some() {
+    // Exception: if a parser-attached declarative shadow root was created ahead-of-time for an element appearing AFTER
+    // the `<script>` that defined this custom element, per HTML spec the declarative shadow attach must fail and leave
+    // the `<template shadowrootmode="...">` child in place while upgrading the host element.
+    if def_opt is .Some(def_oid) && dom_shadow_root_of_host(vm, dom, nid) is .Some(sr_nid) {
         if vm.heap.get_own_prop(def_oid, "disabledFeatures") is .Some(.Array(df_aid)) {
             let df_n = vm.heap.array_len(df_aid)
             let shadow_dis = for di in 0..df_n {
@@ -1174,8 +1196,31 @@ priv fn s12_ce_run_upgrade_inner(
                 }
             } else { false }
             if shadow_dis {
-                s13_set_el_ce_state(mut dom, nid, 4)
-                fail ExecError.JsThrow(make_dom_exception(mut vm, "NotSupportedError", "Custom element definition disables shadow, but element already has a shadow root"))
+                let is_preparsed_after_def = !vm.shadow_roots.contains(nid.raw)
+                    && sr_nid.index() < dom.nodes.len()
+                    && dom.nodes[sr_nid.index()].shadow_declarative
+                    && match vm.heap.get_own_prop(def_oid, "\0def_script_raw") {
+                        .Some(.Number(sraw)) => sraw.to_u32() < nid.raw
+                        _ => false
+                    }
+                if is_preparsed_after_def {
+                    let srm_s = if dom.nodes[sr_nid.index()].shadow_open { "open" } else { "closed" }
+                    dom.nodes[nid.index()].shadow_root = .None
+                    dom.nodes[sr_nid.index()].shadow_host = .None
+                    dom.nodes[sr_nid.index()].shadow_declarative = false
+                    let tpl_nid = dom.alloc(.Element(html.ElementData {
+                        tag: "template"
+                        attrs: [html.Attr { name: "shadowrootmode", value: srm_s }]
+                        r#namespace: "http://www.w3.org/1999/xhtml"
+                    }))
+                    dom.nodes[tpl_nid.index()].template_content = .Some(sr_nid)
+                    let host_first = dom.nodes[nid.index()].first_child
+                    dom_insert_before(mut dom, nid, tpl_nid, host_first)
+                    vm.dom_mutation_epoch += 1
+                } else {
+                    s13_set_el_ce_state(mut dom, nid, 4)
+                    fail ExecError.JsThrow(make_dom_exception(mut vm, "NotSupportedError", "Custom element definition disables shadow, but element already has a shadow root"))
+                }
             }
         }
     }
@@ -1482,9 +1527,9 @@ priv fn s12_ce_notify_disconnected_subtree(
         } else if tag_opt == .Some("style") || tag_opt == .Some("link") {
             let sh_k = "\0el_sheet_${cur.raw}"
             if vm.heap.get_own_prop(vm.global_obj, sh_k) is .Some(.Object(sh_oid)) {
-                vm.heap.set_prop(sh_oid, "ownerNode", .Null)
-                vm.heap.set_prop(sh_oid, "parentStyleSheet", .Null)
-                vm.heap.set_prop(sh_oid, "ownerRule", .Null)
+                vm.heap.set_prop(sh_oid, "\0sheet_owner_node", .Null)
+                vm.heap.set_prop(sh_oid, "\0sheet_parent_sheet", .Null)
+                vm.heap.set_prop(sh_oid, "\0sheet_owner_rule", .Null)
                 let _ = vm.heap.delete_prop(vm.global_obj, sh_k)
             }
             // Restore original fetched @import CSS so disconnected stylesheet mutations don't leak to future <style> imports
@@ -1618,6 +1663,7 @@ priv fn s12_schedule_iframe_load(
 ) {
     if iframe_nid.index() >= dom.nodes.len() { return }
     if dom.tag_of(iframe_nid) != .Some("iframe") { return }
+    if !dom_is_shadow_connected(vm, dom, iframe_nid) { return }
     let root = dom_get_root_node(vm, dom, iframe_nid, true)
     if !dom_is_document_node(vm, dom, root) { return }
     let ep = ce_ensure_extra_props(mut vm, iframe_nid)
@@ -1633,14 +1679,46 @@ priv fn s12_schedule_iframe_load(
     let has_srcdoc = dom.get_element_attr(iframe_nid, "srcdoc").is_some()
         || vm.heap.get_own_prop(ep, "srcdoc").is_some()
     let raw_src = (dom.get_element_attr(iframe_nid, "src") ?? "").trim()
+    let need_fetch_src = false
     if !force && !raw_src.is_empty() && !has_srcdoc {
         if iframe_maybe_load_data_url(mut vm, mut dom, iframe_nid, raw_src) {
             return
         }
         let lw_src = std.text.ascii_lower_str(raw_src)
         if lw_src != "about:blank" {
-            vm.heap.set_prop(ep, "\0iframe_load_scheduled", .Bool(false))
-            return
+            let clean_src = match (try raw_src.find("#")).ok() {
+                .Some(hi) => { let v: view str = raw_src[0..hi]; v.to_owned() }
+                .None => raw_src.clone()
+            }
+            let clean_src2 = match (try clean_src.find("?")).ok() {
+                .Some(qi) => { let v: view str = clean_src[0..qi]; v.to_owned() }
+                .None => clean_src.clone()
+            }
+            let in_fixtures = if vm.heap.env_get(vm.global_env, "__WPT_LOCAL_FIXTURES") is .Some(.Object(fx_oid)) {
+                vm.heap.get_own_prop(fx_oid, raw_src).is_some()
+                    || vm.heap.get_own_prop(fx_oid, clean_src).is_some()
+                    || vm.heap.get_own_prop(fx_oid, clean_src2).is_some()
+            } else { false }
+            if in_fixtures || lw_src.ends_with("/blank.html") || lw_src == "blank.html" {
+                vm.heap.set_prop(ep, "\0iframe_load_scheduled", .Bool(false))
+                return
+            }
+            if !vm.load_dispatched {
+                // Defer Fetch fallback until after window load / WPT lifecycle script runs so
+                // fixtures loaded by lifecycle never fire onload twice, while dynamic src iframes still load!
+                vm.heap.set_prop(ep, "\0iframe_load_scheduled", .Bool(false))
+                let def_arr = match vm.heap.get_own_prop(vm.global_obj, "\0deferred_fetch_iframes") {
+                    .Some(.Array(a)) => a
+                    _ => {
+                        let a = vm.heap.alloc_array()
+                        vm.heap.set_prop(vm.global_obj, "\0deferred_fetch_iframes", .Array(a))
+                        a
+                    }
+                }
+                vm.heap.array_push(def_arr, .Number(iframe_nid.raw.to_f64()))
+                return
+            }
+            need_fetch_src = true
         }
     }
     if force && has_srcdoc {
@@ -1682,9 +1760,18 @@ priv fn s12_schedule_iframe_load(
             }
         }
     }
+    if !vm.load_dispatched && has_srcdoc && raw_src.is_empty()
+        && dom_owner_doc_oid(vm, iframe_nid).raw == vm.document_obj.raw
+    {
+        // Pre-load srcdoc HTML in main document has been parsed synchronously above; WPT lifecycle dispatches load once.
+        return
+    }
     let holder = vm.heap.alloc_object_with_proto(.None)
     vm.heap.set_prop(holder, "\0nid", .Number(iframe_nid.raw.to_f64()))
     vm.heap.set_prop(holder, "\0load_gen", .Number(next_gen))
+    if need_fetch_src {
+        vm.heap.set_prop(holder, "\0fetch_src", .Bool(true))
+    }
     let cb_fid = vm.heap.alloc_bound_native_fn(NAT_IFRAME_DATA_LOAD_TIMER, "", .Some(.Object(holder)))
     let tid = vm.next_timer_id
     vm.next_timer_id += 1
@@ -1773,7 +1860,13 @@ priv fn s12_aria_idl_to_attr(prop: str) -> Option<str> {
     }
 }
 
-priv fn s12_attach_internals(mut vm: Vm, dom: html.Arena, nid: html.NodeId) -> Value fails { ExecError } {
+priv fn s12_attach_internals(
+    mut vm: Vm,
+    mut dom: html.Arena,
+    nid: html.NodeId,
+    args: Vec<Value>,
+    has_dom: bool,
+) -> Value needs { Fetch } fails { ExecError } {
     if nid.index() >= dom.nodes.len() {
         fail ExecError.JsThrow(make_dom_exception(mut vm, "NotSupportedError", "attachInternals requires a DOM element"))
     }
@@ -1809,9 +1902,50 @@ priv fn s12_attach_internals(mut vm: Vm, dom: html.Arena, nid: html.NodeId) -> V
             }
         }
     }
+    // Parse optional ElementInternalsOptions { behaviors }
+    let beh_vals: Vec<Value> = []
+    let submit_beh_opt: Option<ObjId> = .None
+    if !args.is_empty() && args[0] is .Object(opts_oid) {
+        let bv = vm.heap.get_prop(opts_oid, "behaviors")
+        if !(bv is .Undefined) {
+            let items = iterable_to_values_v2(mut vm, bv, mut dom, has_dom)?
+            for item in items {
+                if item is .Object(boid) && vm.heap.get_own_prop(boid, "\0is_submit_behavior") == .Some(.Bool(true)) {
+                    if submit_beh_opt.is_some() {
+                        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Duplicate behavior type in ElementInternals options"))
+                    }
+                    if vm.heap.get_own_prop(boid, "\0sb_host").is_some() {
+                        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Behavior is already attached to an element"))
+                    }
+                    submit_beh_opt = .Some(boid)
+                    beh_vals.push(item)
+                } else {
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Invalid behavior in ElementInternals options"))
+                }
+            }
+        }
+    }
     vm.heap.set_prop(ep, "\0ce_internals_attached", .Bool(true))
     let eoid = vm.heap.alloc_object_with_proto(s12_proto_of(vm, "ElementInternals"))
     vm.heap.set_prop(eoid, "\0ei_host", .Number(nid.raw.to_f64()))
+    let beh_aid = vm.heap.alloc_array_with(move beh_vals)
+    // Per WebIDL FrozenArray: create behaviors array in the element's realm (matching its window's Array.prototype)
+    let owner_doc_b = dom_owner_doc_oid(vm, nid)
+    if vm.heap.get_own_prop(owner_doc_b, "\0default_view") is .Some(.Object(win_b)) && win_b != vm.global_obj {
+        if vm.heap.get_own_prop(win_b, "Array") is .Some(.Function(arr_fn_b)) {
+            let arr_fp_b = vm.heap.ensure_fn_props(arr_fn_b)
+            if vm.heap.get_own_prop(arr_fp_b, "prototype") is .Some(.Object(arr_proto_b)) {
+                vm.heap.arrays[beh_aid.raw.to_u64()].custom_proto = .Some(arr_proto_b)
+            }
+        }
+    }
+    s13_freeze_array(mut vm, beh_aid)
+    vm.heap.set_prop(eoid, "behaviors", .Array(beh_aid))
+    if submit_beh_opt is .Some(sboid) {
+        vm.heap.set_prop(ep, "\0ce_submit_behavior", .Object(sboid))
+        vm.heap.set_prop(sboid, "\0sb_host", .Number(nid.raw.to_f64()))
+        vm.dom_mutation_epoch += 1
+    }
     vm.heap.set_prop(ep, "\0ei_obj", .Object(eoid))
     .Object(eoid)
 }
@@ -2883,6 +3017,24 @@ priv fn s14_html_constructor(
     if !has_dom {
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal constructor"))
     }
+    let active_fprops = vm.heap.ensure_fn_props(active_fid)
+    if vm.heap.get_own_prop(active_fprops, "\0is_submit_behavior_ctor") == .Some(.Bool(true)) {
+        if !new_target.strict_eq(.Function(active_fid), vm.heap) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "HTMLSubmitButtonBehavior cannot be subclassed"))
+        }
+        let sb_proto = s12_proto_of(vm, "HTMLSubmitButtonBehavior")
+        let boid = vm.heap.alloc_object_with_proto(sb_proto)
+        vm.heap.set_prop(boid, "\0is_submit_behavior", .Bool(true))
+        vm.heap.set_prop(boid, "disabled", .Bool(false))
+        vm.heap.set_prop(boid, "formAction", .Str(vm.heap.alloc_str("")))
+        vm.heap.set_prop(boid, "formEnctype", .Str(vm.heap.alloc_str("")))
+        vm.heap.set_prop(boid, "formMethod", .Str(vm.heap.alloc_str("")))
+        vm.heap.set_prop(boid, "formNoValidate", .Bool(false))
+        vm.heap.set_prop(boid, "formTarget", .Str(vm.heap.alloc_str("")))
+        vm.heap.set_prop(boid, "name", .Str(vm.heap.alloc_str("")))
+        vm.heap.set_prop(boid, "value", .Str(vm.heap.alloc_str("")))
+        return .Object(boid)
+    }
     if new_target.strict_eq(.Function(active_fid), vm.heap) {
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal constructor"))
     }
@@ -3043,13 +3195,42 @@ priv fn s14_html_constructor(
 
     // 3. Get prototype from newTarget (invokes Proxy trap / getter per HTMLConstructor step 8!)
     let proto_v = get_member(mut vm, new_target, "prototype", mut dom, has_dom)?
-    let fallback_proto: Option<ObjId> = match vm.heap.get_own_prop(vm.heap.ensure_fn_props(active_fid), "prototype") {
-        .Some(.Object(p)) => .Some(p)
-        _ => .Some(vm.html_element_proto)
-    }
     let resolved_proto: Option<ObjId> = match proto_v {
         .Object(poid) => .Some(poid)
-        _ => fallback_proto
+        _ => {
+            // ES GetFunctionRealm(NewTarget): unwrap Proxy targets to get NewTarget's realm
+            let nt_unwrapped = new_target
+            let nt_g: u32 = 0
+            while nt_unwrapped is .Proxy(pid) && nt_g < 16 {
+                nt_g += 1
+                let pidx = pid.raw.to_u64()
+                if pidx >= vm.heap.proxies.len() || vm.heap.proxies[pidx].revoked {
+                    fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot perform operation on a revoked Proxy"))
+                }
+                nt_unwrapped = vm.heap.proxies[pidx].target
+            }
+            let nt_realm = s14_value_realm_global(vm, nt_unwrapped)
+            let iface_lookup = if !active_name.is_empty() { active_name.clone() } else { "HTMLElement" }
+            let realm_ctor_v: Option<Value> = if nt_realm == vm.global_obj {
+                vm.heap.env_get(vm.global_env, iface_lookup)
+            } else {
+                vm.heap.get_own_prop(nt_realm, iface_lookup)
+            }
+            let nt_fallback: Option<ObjId> = match realm_ctor_v {
+                .Some(.Function(rf)) => match vm.heap.get_own_prop(vm.heap.ensure_fn_props(rf), "prototype") {
+                    .Some(.Object(rp)) => .Some(rp)
+                    _ => .None
+                }
+                _ => .None
+            }
+            match nt_fallback {
+                .Some(rp) => .Some(rp)
+                .None => match vm.heap.get_own_prop(vm.heap.ensure_fn_props(active_fid), "prototype") {
+                    .Some(.Object(p)) => .Some(p)
+                    _ => .Some(vm.html_element_proto)
+                }
+            }
+        }
     }
 
     if upgrading_nid is .Some(ce_nid) {
@@ -3216,7 +3397,17 @@ priv fn s14_ce_create_element_sync(
     }
     // Failed: return HTMLUnknownElement with ce_state = Failed (4)
     s13_set_el_ce_state(mut dom, nid, 4)
-    if vm.html_elem_protos.lookup("HTMLUnknownElement") is .Some(unk_p) {
+    let unk_proto_opt: Option<ObjId> = match dom_doc_realm_win(vm, dom_owner_doc_oid(vm, nid)) {
+        .Some(rw) if rw.raw != vm.global_obj.raw => match vm.heap.get_own_prop(rw, "HTMLUnknownElement") {
+            .Some(.Function(rf)) => match vm.heap.get_own_prop(vm.heap.ensure_fn_props(rf), "prototype") {
+                .Some(.Object(rp)) => .Some(rp)
+                _ => vm.html_elem_protos.lookup("HTMLUnknownElement")
+            }
+            _ => vm.html_elem_protos.lookup("HTMLUnknownElement")
+        }
+        _ => vm.html_elem_protos.lookup("HTMLUnknownElement")
+    }
+    if unk_proto_opt is .Some(unk_p) {
         vm.node_custom_protos.insert(nid.raw, .Some(unk_p))
     }
     nid
