@@ -4,7 +4,7 @@
 
 Our twin north stars:
 1. **Standards Conformance:** 90%+ WPT Round 2, 99%+ WPT Expanded, 99.9%+ TC39 Test262, 100% `html5lib` & WHATWG URL.
-2. **Engine Speed & Maintainability:** Become the **fastest pure-safe JS engine on earth** (beating QuickJS, QuickJS-NG, Boa, Nova, Hermes, and V8 `--jitless` in pure `caps: []` Blood), then rival **V8 / JavaScriptCore / Zipp** via an **isolated, opt-in native JIT tier** (`pkg/js-jit`), backed by SIMD parsers, unified parallel CSS, incremental Fragment-Tree layout, and WebIDL-generated bindings.
+2. **Engine Speed & Maintainability:** Become the **fastest pure-safe JS engine on earth** (matching or beating QuickJS, QuickJS-NG, Boa, Nova, Hermes, and V8 `--jitless` at `1.00×` in pure `caps: []` Blood), then rival **V8 / JavaScriptCore / Bun** via **Tier 0 + Tier 2** (`pkg/js` Register VM + `pkg/js-blood-aot` JS → Pure Safe Blood `caps: []` → LLVM `-O3`), backed by SIMD parsers, unified parallel CSS, incremental Fragment-Tree layout, and WebIDL-generated bindings.
 
 ---
 
@@ -46,12 +46,12 @@ Applying lessons from **Zipp**, **Ladybird LibJS**, **QuickJS**, **Nova**, **Jav
   - **Wave-1 cross-track fixes** (interleaved safepoint GC rooting, iterative `getHTML`, `flex: 0 → 0%`, `css-variables`/`random`).
 
 ### Wave 3B (Queued Immediately After `17C` Merges — Tier-0 Turbo + Tier-2 Live Wiring)
-- [ ] **17D — Tier-0 Turbo (`blood-browser` / Zipp pure-Blood patterns):**
-  - **Compact 32-bit `u32` register bytecode** (`code: [u32]` with biased immediate operands `0..127` regs / `128..255` small int literals) for tight LLVM dispatch I-cache.
+- [ ] **17D — Tier-0 Turbo (`blood-browser` / `v8-blood` / Zipp pure-Blood patterns):**
+  - **Compact 32-bit `u32` register bytecode + exhaustive 256-arm `u8` threaded dispatch:** (`code: [u32]` with biased immediate operands `0..127` regs / `128..255` small int literals) + explicit `0..255` `match` arms with zero `_` wildcard (eliminates LLVM switch range checks) paired with LLVM tail-duplication flags (`-mllvm -tail-dup-pred-size=... -mllvm -tail-dup-succ-size=...`) for computed-goto performance in 100% pure safe Blood (`v8-blood` proved `1.08× → 1.00× node --jitless`).
+  - **Hot-loop `mut [u64]` slice parameters + `@inline(always)` discipline:** Pass `mut [u64]` / `mut [i32]` slices (not `mut Vec<T>`) into the register dispatch loop (~15% faster), mark tiny slot/IC helpers `@inline(always)`, and keep closures out of hot namespaces so they don't starve Blood's 40-fn/shard cross-shard inlining budget.
   - **Zero-frame fast entries:** `numeric_leaf` (straight-line `(a, b) => a - b` callbacks in `Array.sort`/`map`/`reduce` without frame push), `inline_expr` (ESM bundle export getters), and `NATIVE_NODE_GETTER` → `node_projection` (pure read-only DOM & `TypedArray.length` getters bypassing call-window setup).
-  - **Unified flat `Vec<u64>` word heap + inline object slots** (eliminating per-object `Vec<Value>` mallocs; in-place `copy_within` for dense array `shift`/`splice`).
-  - **Lazy per-function bytecode compilation** (parse to flat resolved AST, compile each function only on first call — huge win on large SPA bundles).
-  - **Watched prototype transition ICs (`cache_transition`) + shape-prefix `for..in` enumeration (`enumeration_shape`)** + **prebuilt VM startup heap snapshot** (`bind.Pack`).
+  - **Unified flat `Vec<u64>` word heap + sticky-mark-bit non-moving generational GC:** Inline object slots (eliminating per-object `Vec<Value>` mallocs), in-place `copy_within` for dense array `shift`/`splice`, and non-moving sticky-mark-bit minor GC (preserves old mark bits + traces remembered set with zero object movement).
+  - **Security & cold-start hardening:** Switch script-controlled key tables (`Object` dictionary mode, `Map`/`Set`, interned atoms) to `std.SecureMap` (prevents HashDoS on unseeded `std.Map`), add **lazy per-function bytecode compilation** (parse to flat resolved AST, compile on first call), **watched prototype transition ICs (`cache_transition`)**, **shape-prefix `for..in` enumeration**, and **prebuilt VM startup heap snapshot** (`bind.Pack`).
 
 ---
 
@@ -80,13 +80,15 @@ Primary architecture: **Tier 0** (world-class pure-Blood NaN-boxed Register VM +
 
 - [x] **19T2 (`s19-blood-aot`, `0ca5fde`):** Built `pkg/js-blood-aot` — typed RegIR + verifier + structured `while` emitter (100% emitted modules pass `caps: []`, zero `unsafe`, `blood check`, `0` lint), BLAKE3-256 disk cache (**42 µs** lookup + **157 µs** `dlopen` warm reload!), live LLVM `-O3` proofs (`Float64Array` 100k SAXPY **33.9 µs / 5.9 GFLOP/s**, 1M shape-guarded slot loop **3.13 ms / 3.13 ns/iter**, `sum(10M)` **23.15 ms / 10×**, exact `DEOPT_AT(pc)` with preserved registers).
 - [ ] **19T2-Fast (In Flight — `s19-tier2-fastcompile`):** Persistent pre-warmed Tier-2 `BLOOD_DB` + `BLOOD_DAEMON=1` (slashing cold compile time), multi-function `ModuleSpec` batching with cross-function inlining, explicit `std.simd` (`f64x4`/`i32x4`) emitter, JS/RegChunk lowerer, and head-to-head Tier-2 vs Node/Bun speed proofs.
-- [ ] **19B (Wave 3B):** Wire `pkg/js-blood-aot` onto Sprint 17C's 3-address Register VM IC feedback snapshots with off-thread background compilation, disk cache persistence, OSR loop entry, direct DOM `HostMember` fast-entries (Sprint 18B `HostMemberSpec`), and continuous lockstep **Tier-0 vs Tier-2 parity CI** across Test262 + WPT + `tools/js-bench`.
+- [ ] **19B (Wave 3B):** Wire `pkg/js-blood-aot` onto Sprint 17C's 3-address Register VM IC feedback snapshots with off-thread background compilation, disk cache persistence, OSR loop entry, direct DOM `HostMember` fast-entries (Sprint 18B `HostMemberSpec`), **compiled linear + backtracking RegExp (with hot RegExp → Pure Safe Blood → LLVM `-O3` Tier-2 lowering)**, and continuous **6-mode Tier-0/Tier-2/GC lockstep parity CI** + **differential random-JS & `deep_nesting`/`deep_regexp` stack-overflow fuzzers** across Test262 + WPT + `tools/js-bench`.
 
 ---
 
-## Sprint 20 — Unification, Pure-Blood Wasm, Linker Ordering & Headless Automation
+## Sprint 20 — Unification, Pure-Blood Wasm, Single-Module IR + Linker Ordering & Headless Automation
 
 - [ ] **20A — Unify CSS & Migrate DOM Bindings to `pkg/webidl`:** Deduplicate `pkg/js/css_*.blood` (`33.8k` LoC) onto `pkg/css/` as single source of truth; expand `.idl` specs and replace hand-written DOM/Web API glue with generated `pkg/webidl` modules; split `vm.blood` & `es_builtins.blood`.
 - [ ] **20B — Pure-Blood WebAssembly VM + Wasm SIMD (`pkg/js` / `pkg/wasm`):** Zero-`unsafe`, `caps: []` WebAssembly validator + interpreter + Wasm SIMD128 (and optional Tier-2 Wasm → Safe Blood → LLVM `-O3` lowering!).
-- [ ] **20C — Linker Hot-Function Ordering (`tools/dev`):** Pure-Blood symbol-ordering collector + `ld.lld --symbol-ordering-file` (`BLOOD_DIRECT_LD=0`) paired with `--pgo --lto thin` to pack hot functions contiguously and halve mapped code pages on cold start (`~12 MB → ~6 MB`).
-- [ ] **20D — Headless Automation & AI-Agent Surface (`pkg/browser` / `tools/`):** Built-in **CDP**, **WebDriver BiDi**, **MCP server**, structured **Markdown/JSON extraction**, and one-page-per-process worker pooling on top of `paint.Mode.HeadlessNoPaint` + `caps: []` engine isolation.
+- [ ] **20C — Single-Module LLVM IR + PGO + Linker Ordering + Real-World JS Corpus (`tools/dev` & `tools/js-bench`):**
+  - **Single-Module LLVM IR + Tail-Dup + PGO Build Mode (`tools/dev`):** `blood build --emit ir` → `llvm-link` → `clang -O3` + PGO + `-mllvm -tail-dup-*` + `ld.lld --symbol-ordering-file` (`BLOOD_DIRECT_LD=0`). Eliminates Blood's 256-shard / 40-fn cross-shard inlining cap (proven **1.78× free Tier-0 interpreter speedup** in `v8-blood`, matching `node --jitless` at `1.00×`!) while packing hot functions contiguously to halve mapped code pages (`~12 MB → ~6 MB`).
+  - **12-Library Real-World npm Benchmark & Differential Fuzzing Suite (`tools/js-bench`):** Track cold + warm throughput against Node/Bun on TypeScript, Acorn, Esprima, Prettier, Lodash, Marked, Immutable, Ramda, Handlebars, YAML, Underscore, and BigNumber, plus `deep_nesting`/`deep_regexp` SIGSEGV guard fuzzers.
+- [ ] **20D — Headless Automation & AI-Agent Surface (`pkg/browser` / `tools/`):** Built-in **CDP**, **WebDriver BiDi**, **MCP server**, structured **Markdown/JSON extraction**, pausable/serializable confined VM snapshots, and one-page-per-process worker pooling on top of `paint.Mode.HeadlessNoPaint` + `caps: []` engine isolation.
