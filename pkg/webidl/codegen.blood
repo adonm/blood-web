@@ -282,7 +282,11 @@ pub fn type_coercion_expr_full(
                     "coerce_usv_string(heap, $val_expr)"
                 }
             } else if name == "ByteString" {
-                "coerce_byte_string(heap, $val_expr)?"
+                if nullable {
+                    "coerce_nullable_byte_string(heap, $val_expr)?"
+                } else {
+                    "coerce_byte_string(heap, $val_expr)?"
+                }
             } else if name == "boolean" {
                 "coerce_boolean(heap, $val_expr)"
             } else if is_unsigned_int_prim(name) {
@@ -427,6 +431,10 @@ pub struct CodegenStats {
     pub namespace_count: u64 = 0
     pub host_member_count: u64 = 0
     pub jit_direct_eligible_count: u64 = 0
+    pub node_projection_eligible_count: u64 = 0
+    pub pure_readonly_getter_count: u64 = 0
+    pub put_forwards_count: u64 = 0
+    pub static_member_count: u64 = 0
     pub overload_group_count: u64 = 0
     pub ce_reactions_count: u64 = 0
     pub reflect_attr_count: u64 = 0
@@ -625,10 +633,74 @@ priv fn is_simple_jit_type(file: IdlFile, ty: IdlType) -> bool {
                 || p == "unrestricted double"
                 || p == "DOMString"
                 || p == "USVString"
+                || p == "ByteString"
         }
-        .Named(n) => file.has_interface(n)
+        .Named(n) => file.has_interface(n) || file.has_enum(n)
         _ => false
     }
+}
+
+priv fn is_pure_readonly_getter(file: IdlFile, a: IdlAttr) -> bool {
+    !a.is_static && !a.has_ext_attr("NewObject") && is_simple_jit_type(file, a.ty)
+}
+
+priv fn is_node_projection_getter(file: IdlFile, is_node_subclass: bool, a: IdlAttr) -> bool {
+    is_node_subclass && is_pure_readonly_getter(file, a)
+}
+
+priv fn exposed_targets(ext_attrs: Vec<IdlExtAttr>) -> Vec<str> {
+    let out: Vec<str> = []
+    for ea in ext_attrs {
+        if ea.name == "Exposed" {
+            if !ea.values.is_empty() {
+                for v in ea.values {
+                    if !out.contains(v) {
+                        out.push(v.clone())
+                    }
+                }
+            } else if ea.value is .Some(v) {
+                if !out.contains(v) {
+                    out.push(v.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn emit_u32_list(mut out: std.bytes.Bytes, items: Vec<u32>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_u64(items[i].to_u64())
+    }
+    out.push_byte(']')
+}
+
+priv fn emit_str_pair_list(mut out: std.bytes.Bytes, items: Vec<(str, str)>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str("(\"")
+        out.push_str(escape_blood_str(items[i].0))
+        out.push_str("\", \"")
+        out.push_str(escape_blood_str(items[i].1))
+        out.push_str("\")")
+    }
+    out.push_byte(']')
+}
+
+priv fn emit_str_u32_pair_list(mut out: std.bytes.Bytes, items: Vec<(str, u32)>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str("(\"")
+        out.push_str(escape_blood_str(items[i].0))
+        out.push_str("\", ")
+        out.push_u64(items[i].1.to_u64())
+        out.push_byte(')')
+    }
+    out.push_byte(']')
 }
 
 /// WebIDL §3.7.3 distinguishing type category for overload resolution.
@@ -795,8 +867,14 @@ priv fn synthesized_collection_methods(file: IdlFile, iface_name: str) -> Vec<(s
     out
 }
 
-priv fn allocate_all_native_ids(file: IdlFile, base: u32) -> Map<str, AllocatedNativeIds> {
+priv struct AllocatedAllIds {
+    priv interfaces: Map<str, AllocatedNativeIds> = Map.new()
+    priv namespaces: Map<str, AllocatedNativeIds> = Map.new()
+}
+
+priv fn allocate_all_native_ids(file: IdlFile, base: u32) -> AllocatedAllIds {
     let table: Map<str, AllocatedNativeIds> = Map.new()
+    let ns_table: Map<str, AllocatedNativeIds> = Map.new()
     let next_id: u32 = base
     for iface in file.interfaces {
         let alloc = AllocatedNativeIds {}
@@ -839,7 +917,25 @@ priv fn allocate_all_native_ids(file: IdlFile, base: u32) -> Map<str, AllocatedN
         }
         table.insert(iface.name.clone(), alloc)
     }
-    table
+    for ns in file.namespaces {
+        let alloc = AllocatedNativeIds {}
+        let seen_na: Vec<str> = []
+        for a in ns.attributes {
+            if seen_na.contains(a.name) { continue }
+            seen_na.push(a.name.clone())
+            alloc.attr_get_ids.insert(a.name.clone(), next_id)
+            next_id += 1
+        }
+        let seen_nm: Vec<str> = []
+        for m in ns.methods {
+            if seen_nm.contains(m.name) { continue }
+            seen_nm.push(m.name.clone())
+            alloc.method_ids.insert(m.name.clone(), next_id)
+            next_id += 1
+        }
+        ns_table.insert(ns.name.clone(), alloc)
+    }
+    AllocatedAllIds { interfaces: table, namespaces: ns_table }
 }
 
 /// Compute comprehensive binding generation statistics for `file`.
@@ -854,6 +950,7 @@ pub fn compute_codegen_stats(file: IdlFile) -> CodegenStats {
         namespace_count: file.namespaces.len()
     }
     for iface in file.interfaces {
+        let is_node_sub = file.is_subtype_of(iface.name, "Node")
         if iface.has_constructor() {
             stats.host_member_count += 1
             if iface.constructors.len() > 1 {
@@ -874,9 +971,17 @@ pub fn compute_codegen_stats(file: IdlFile) -> CodegenStats {
             let is_ce = a.has_ext_attr("CEReactions")
             if is_ce { stats.ce_reactions_count += 1 }
             if is_reflect_attr(a) { stats.reflect_attr_count += 1 }
+            if a.has_ext_attr("PutForwards") { stats.put_forwards_count += 1 }
+            if a.is_static { stats.static_member_count += 1 }
             stats.host_member_count += 1
             if is_simple_jit_type(file, a.ty) {
                 stats.jit_direct_eligible_count += 1
+            }
+            if is_pure_readonly_getter(file, a) {
+                stats.pure_readonly_getter_count += 1
+            }
+            if is_node_projection_getter(file, is_node_sub, a) {
+                stats.node_projection_eligible_count += 1
             }
             if !a.readonly || a.has_ext_attr("PutForwards") {
                 stats.host_member_count += 1
@@ -890,6 +995,7 @@ pub fn compute_codegen_stats(file: IdlFile) -> CodegenStats {
         for m in eff_methods {
             if seen_m.contains(m.name) { continue }
             seen_m.push(m.name.clone())
+            if m.is_static { stats.static_member_count += 1 }
             let ov_count = count_overloads(eff_methods, m.name)
             if ov_count > 1 {
                 stats.overload_group_count += 1
@@ -918,6 +1024,43 @@ pub fn compute_codegen_stats(file: IdlFile) -> CodegenStats {
         {
             stats.host_member_count += 1
             stats.jit_direct_eligible_count += 1
+            stats.pure_readonly_getter_count += 1
+            if is_node_sub {
+                stats.node_projection_eligible_count += 1
+            }
+        }
+    }
+    for ns in file.namespaces {
+        let seen_na: Vec<str> = []
+        for a in ns.attributes {
+            if seen_na.contains(a.name) { continue }
+            seen_na.push(a.name.clone())
+            stats.static_member_count += 1
+            stats.host_member_count += 1
+            if is_simple_jit_type(file, a.ty) {
+                stats.jit_direct_eligible_count += 1
+            }
+        }
+        let seen_nm: Vec<str> = []
+        for m in ns.methods {
+            if seen_nm.contains(m.name) { continue }
+            seen_nm.push(m.name.clone())
+            stats.static_member_count += 1
+            stats.host_member_count += 1
+            let ov_count = count_overloads(ns.methods, m.name)
+            if ov_count > 1 {
+                stats.overload_group_count += 1
+            }
+            let all_args_simple = for arg in m.args {
+                if arg.variadic || !is_simple_jit_type(file, arg.ty) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ov_count == 1 && all_args_simple && is_simple_jit_type(file, m.return_type) {
+                stats.jit_direct_eligible_count += 1
+            }
         }
     }
     stats
@@ -1039,12 +1182,101 @@ priv fn emit_header(mut out: std.bytes.Bytes, file: IdlFile, opts: CodegenOption
     out.push_str("    pub brand_min: u32\n")
     out.push_str("    pub brand_max: u32\n")
     out.push_str("    pub return_kind: HostReturnKind\n")
+    out.push_str("    pub is_static: bool = false\n")
     out.push_str("    pub ce_reactions: bool = false\n")
     out.push_str("    pub same_object: bool = false\n")
     out.push_str("    pub new_object: bool = false\n")
     out.push_str("    pub unscopable: bool = false\n")
+    out.push_str("    pub is_pure_readonly: bool = false\n")
     out.push_str("    pub jit_direct_eligible: bool = false\n")
+    out.push_str("    pub node_projection_eligible: bool = false\n")
     out.push_str("    pub reflect_attr: Option<str> = .None\n")
+    out.push_str("    pub put_forwards: Option<str> = .None\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// Compact arity-dispatch summary for an overloaded WebIDL operation or constructor.\n")
+    out.push_str("@derive(Eq, Show)\n")
+    out.push_str("pub struct OverloadArityDispatch {\n")
+    out.push_str("    pub method_name: str\n")
+    out.push_str("    pub min_args: u8\n")
+    out.push_str("    pub max_args: u8\n")
+    out.push_str("    pub overload_count: u8\n")
+    out.push_str("    pub has_variadic: bool = false\n")
+    out.push_str("    pub distinguishing_index: Option<u8> = .None\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// Sprint 20E `HostBridge` per-interface descriptor with inheritance chain, fast getters,\n")
+    out.push_str("/// Sprint 17D `node_projection` IDs, Sprint 19B Tier-2 direct IDs, `[Reflect]`, and `[CEReactions]`.\n")
+    out.push_str("@derive(Eq, Show)\n")
+    out.push_str("pub struct HostInterfaceDescriptor {\n")
+    out.push_str("    pub name: str\n")
+    out.push_str("    pub parent: Option<str> = .None\n")
+    out.push_str("    pub inheritance_chain: Vec<str> = []\n")
+    out.push_str("    pub class_id: u32 = 0\n")
+    out.push_str("    pub class_id_min: u32 = 0\n")
+    out.push_str("    pub class_id_max: u32 = 0\n")
+    out.push_str("    pub is_node_subclass: bool = false\n")
+    out.push_str("    pub is_callback_interface: bool = false\n")
+    out.push_str("    pub exposed: Vec<str> = []\n")
+    out.push_str("    pub legacy_namespace: Option<str> = .None\n")
+    out.push_str("    pub has_constructor: bool = false\n")
+    out.push_str("    pub ctor_native_id: Option<u32> = .None\n")
+    out.push_str("    pub static_attributes: Vec<str> = []\n")
+    out.push_str("    pub prototype_attributes: Vec<str> = []\n")
+    out.push_str("    pub static_methods: Vec<str> = []\n")
+    out.push_str("    pub prototype_methods: Vec<str> = []\n")
+    out.push_str("    pub fast_getter_ids: Vec<u32> = []\n")
+    out.push_str("    pub node_projection_getter_ids: Vec<u32> = []\n")
+    out.push_str("    pub tier2_direct_ids: Vec<u32> = []\n")
+    out.push_str("    pub reflect_attr_map: Vec<(str, str)> = []\n")
+    out.push_str("    pub ce_reactions_members: Vec<str> = []\n")
+    out.push_str("    pub put_forwards_map: Vec<(str, str)> = []\n")
+    out.push_str("    pub overload_arities: Vec<OverloadArityDispatch> = []\n")
+    out.push_str("    pub collection_kind: CollectionKind = .None\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// Sprint 20E `NativeRegistry` table row binding a deterministic `native_id` to host metadata.\n")
+    out.push_str("@derive(Eq, Show)\n")
+    out.push_str("pub struct NativeRegistryEntry {\n")
+    out.push_str("    pub native_id: u32\n")
+    out.push_str("    pub interface_name: str\n")
+    out.push_str("    pub member_name: str\n")
+    out.push_str("    pub kind: HostMemberKind\n")
+    out.push_str("    pub is_static: bool = false\n")
+    out.push_str("    pub min_args: u8 = 0\n")
+    out.push_str("    pub js_length: u8 = 0\n")
+    out.push_str("    pub return_kind: HostReturnKind = .Any\n")
+    out.push_str("    pub ce_reactions: bool = false\n")
+    out.push_str("    pub is_pure_readonly: bool = false\n")
+    out.push_str("    pub jit_direct_eligible: bool = false\n")
+    out.push_str("    pub node_projection_eligible: bool = false\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// WebIDL namespace descriptor (for example `namespace WebAssembly`).\n")
+    out.push_str("@derive(Eq, Show)\n")
+    out.push_str("pub struct NamespaceDescriptor {\n")
+    out.push_str("    pub name: str\n")
+    out.push_str("    pub exposed: Vec<str> = []\n")
+    out.push_str("    pub attributes: Vec<str> = []\n")
+    out.push_str("    pub methods: Vec<str> = []\n")
+    out.push_str("    pub method_native_ids: Vec<(str, u32)> = []\n")
+    out.push_str("    pub constants: Vec<ConstantEntry> = []\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// Complete Sprint 20E `HostBridge` & `NativeRegistry` table bundle.\n")
+    out.push_str("@derive(Eq, Show)\n")
+    out.push_str("pub struct HostBridgeRegistry {\n")
+    out.push_str("    pub native_id_base: u32 = ")
+    out.push_u64(opts.native_id_base.to_u64())
+    out.push_str("\n    pub interfaces: Vec<HostInterfaceDescriptor> = []\n")
+    out.push_str("    pub namespaces: Vec<NamespaceDescriptor> = []\n")
+    out.push_str("    pub members: Vec<HostMemberSpec> = []\n")
+    out.push_str("    pub native_registry: Vec<NativeRegistryEntry> = []\n")
+    out.push_str("    pub reflect_specs: Vec<ReflectSpec> = []\n")
+    out.push_str("    pub overloads: Vec<OverloadEntry> = []\n")
+    out.push_str("    pub jit_direct_count: u64 = 0\n")
+    out.push_str("    pub node_projection_count: u64 = 0\n")
+    out.push_str("    pub pure_readonly_getter_count: u64 = 0\n")
     out.push_str("}\n\n")
 
     out.push_str("/// HTML content-attribute reflection mode (`[Reflect]`, `[ReflectURL]`, `[ReflectOnly]`).\n")
@@ -1259,6 +1491,13 @@ priv fn emit_coercion_helpers(mut out: std.bytes.Bytes, js_namespace: str) {
     out.push_str("    s\n")
     out.push_str("}\n\n")
 
+    out.push_str("pub fn coerce_nullable_byte_string(heap: $js_namespace.Heap, val: $js_namespace.Value) -> Option<str> fails { BindingError } {\n")
+    out.push_str("    match val {\n")
+    out.push_str("        .Null | .Undefined => .None\n")
+    out.push_str("        _ => .Some(coerce_byte_string(heap, val)?)\n")
+    out.push_str("    }\n")
+    out.push_str("}\n\n")
+
     // Boolean & Numeric coercions
     out.push_str("pub fn coerce_boolean(heap: $js_namespace.Heap, val: $js_namespace.Value) -> bool {\n")
     out.push_str("    match val {\n")
@@ -1377,7 +1616,7 @@ priv fn emit_coercion_helpers(mut out: std.bytes.Bytes, js_namespace: str) {
     out.push_str("        let n = heap.arrays[idx].items.len()\n")
     out.push_str("        let out: Vec<$js_namespace.Value> = Vec.with_capacity(n)\n")
     out.push_str("        for i in 0..n {\n")
-    out.push_str("            out.push(heap.arrays[idx].items[i])\n")
+    out.push_str("            out.push(heap.arrays[idx].items[i].to_value())\n")
     out.push_str("        }\n")
     out.push_str("        return out\n")
     out.push_str("    }\n")
@@ -1437,7 +1676,7 @@ priv fn emit_coercion_helpers(mut out: std.bytes.Bytes, js_namespace: str) {
     out.push_str("                if !meta.enumerable { continue }\n")
     out.push_str("            }\n")
     out.push_str("        }\n")
-    out.push_str("        let v = if i < heap.objects[oidx].slots.len() { heap.objects[oidx].slots[i] } else { $js_namespace.Value.Undefined }\n")
+    out.push_str("        let v = if i < heap.objects[oidx].slots.len() { heap.objects[oidx].slots[i].to_value() } else { $js_namespace.Value.Undefined }\n")
     out.push_str("        out.push((k, v))\n")
     out.push_str("    }\n")
     out.push_str("    out\n")
@@ -1524,11 +1763,11 @@ priv fn emit_coercion_helpers(mut out: std.bytes.Bytes, js_namespace: str) {
 
     out.push_str("/// Zero-allocation extraction of an `ArrayBufferView` (TypedArray or DataView).\n")
     out.push_str("pub fn extract_array_buffer_view(heap: $js_namespace.Heap, val: $js_namespace.Value) -> BufferSourceView fails { BindingError } {\n")
-    out.push_str("    let view = extract_buffer_source_view(heap, val, false)?\n")
-    out.push_str("    if !view.is_view {\n")
+    out.push_str("    let buf_view = extract_buffer_source_view(heap, val, false)?\n")
+    out.push_str("    if !buf_view.is_view {\n")
     out.push_str("        fail .TypeError(\"Value is an ArrayBuffer, expected an ArrayBufferView\")\n")
     out.push_str("    }\n")
-    out.push_str("    view\n")
+    out.push_str("    buf_view\n")
     out.push_str("}\n\n")
 
     out.push_str("pub fn require_args(iface: str, member: str, args: Vec<$js_namespace.Value>, min_args: u64) fails { BindingError } {\n")
@@ -1682,6 +1921,20 @@ priv fn compute_dict_field_spec(
             }
             DictFieldSpec { field_ident, blood_ty: seq_ty, default_expr: "[]", is_option_wrap: false }
         }
+        .Record { value, .. } => {
+            let vbase = file.resolve_typedef(value).unwrap_nullable()
+            let rec_ty = match vbase {
+                .Primitive(vn) => {
+                    if is_string_prim(vn) {
+                        "Vec<(str, str)>"
+                    } else {
+                        "Vec<(str, $js_namespace.Value)>"
+                    }
+                }
+                _ => "Vec<(str, $js_namespace.Value)>"
+            }
+            DictFieldSpec { field_ident, blood_ty: rec_ty, default_expr: "[]", is_option_wrap: false }
+        }
         .Named(n) => {
             if file.has_enum(n) {
                 if !f.required && !has_def {
@@ -1731,6 +1984,28 @@ priv fn is_copy_blood_field_type(blood_ty: str, js_namespace: str) -> bool {
         || blood_ty == "$js_namespace.Value"
 }
 
+priv fn copy_field_size_bytes(blood_ty: str, js_namespace: str) -> u64 {
+    if blood_ty == "bool" {
+        1
+    } else if blood_ty == "Option<bool>" {
+        2
+    } else if blood_ty == "i64" || blood_ty == "u64" || blood_ty == "f64" {
+        8
+    } else if blood_ty == "Option<i64>"
+        || blood_ty == "Option<u64>"
+        || blood_ty == "Option<f64>"
+        || blood_ty == "$js_namespace.Value"
+    {
+        16
+    } else if blood_ty == "BufferSourceView" {
+        32
+    } else if blood_ty == "Option<BufferSourceView>" {
+        40
+    } else {
+        1024
+    }
+}
+
 priv fn emit_dictionaries(mut out: std.bytes.Bytes, file: IdlFile, js_namespace: str) {
     if file.dictionaries.is_empty() { return }
     out.push_str("// ============================================================================\n")
@@ -1740,16 +2015,18 @@ priv fn emit_dictionaries(mut out: std.bytes.Bytes, file: IdlFile, js_namespace:
     for dict in file.dictionaries {
         let fields = file.effective_dict_fields(dict.name)
         let dsnake = to_snake_case(dict.name)
+        let copy_bytes: u64 = 0
         let all_copy = for f in fields {
             let spec = compute_dict_field_spec(file, f, js_namespace)
             if !is_copy_blood_field_type(spec.blood_ty, js_namespace) {
                 break false
             }
+            copy_bytes += copy_field_size_bytes(spec.blood_ty, js_namespace)
         } else {
             true
         }
 
-        if all_copy {
+        if all_copy && copy_bytes <= 64 {
             out.push_str("@derive(Copy, Eq)\n")
         } else {
             out.push_str("@derive(Eq)\n")
@@ -2568,6 +2845,16 @@ priv fn emit_interface_binding(
     out.push_str("\n    }\n}\n\n")
 
     // Ladybird #19821 HostMemberSpec Fast-Entry Descriptors
+    let fast_getter_ids: Vec<u32> = []
+    let node_proj_getter_ids: Vec<u32> = []
+    let tier2_direct_ids: Vec<u32> = []
+    let static_attr_names: Vec<str> = []
+    let proto_attr_names: Vec<str> = []
+    let proto_method_names: Vec<str> = []
+    let reflect_pairs: Vec<(str, str)> = []
+    let ce_member_names: Vec<str> = []
+    let put_forwards_pairs: Vec<(str, str)> = []
+
     out.push_str("pub fn ")
     out.push_str(snake)
     out.push_str("_host_members() -> Vec<HostMemberSpec> {\n")
@@ -2593,6 +2880,11 @@ priv fn emit_interface_binding(
     for a in eff_attrs {
         if seen_ha.contains(a.name) { continue }
         seen_ha.push(a.name.clone())
+        if a.is_static {
+            static_attr_names.push(a.name.clone())
+        } else {
+            proto_attr_names.push(a.name.clone())
+        }
         let rkind = host_return_kind_name(file, a.ty)
         let is_ce = a.has_ext_attr("CEReactions")
         let is_same = a.has_ext_attr("SameObject")
@@ -2600,11 +2892,28 @@ priv fn emit_interface_binding(
         let is_unscop = a.has_ext_attr("Unscopable")
         let is_refl = is_reflect_attr(a)
         let jit_get = is_simple_jit_type(file, a.ty)
+        let pure_ro = is_pure_readonly_getter(file, a)
+        let node_proj = is_node_projection_getter(file, cr.is_node_subclass, a)
+        let get_nid = nat_ids.attr_get_ids.get_cloned(a.name) ?? 0
+        if is_ce { ce_member_names.push(a.name.clone()) }
+        if is_refl {
+            reflect_pairs.push((a.name.clone(), reflect_content_attr_name(a)))
+        }
+        let pf_target: Option<str> = if a.get_ext_attr("PutForwards") is .Some(pf) {
+            let tv = strip_quotes(pf.value ?? "")
+            put_forwards_pairs.push((a.name.clone(), tv.clone()))
+            .Some(tv)
+        } else {
+            .None
+        }
+        if pure_ro { fast_getter_ids.push(get_nid) }
+        if node_proj { node_proj_getter_ids.push(get_nid) }
+        if jit_get { tier2_direct_ids.push(get_nid) }
 
         if !hm_first { out.push_str(",\n") }
         hm_first = false
         out.push_str("        HostMemberSpec { native_id: ")
-        out.push_u64(map_u32(nat_ids.attr_get_ids, a.name))
+        out.push_u64(get_nid.to_u64())
         out.push_str(", interface_name: \"")
         out.push_str(iface.name)
         out.push_str("\", member_name: \"")
@@ -2615,6 +2924,7 @@ priv fn emit_interface_binding(
         out.push_u64(cr.max_id.to_u64())
         out.push_str(", return_kind: .")
         out.push_str(rkind)
+        if a.is_static { out.push_str(", is_static: true") }
         out.push_str(", same_object: ")
         out.push_str(if is_same { "true" } else { "false" })
         out.push_str(", new_object: ")
@@ -2623,17 +2933,25 @@ priv fn emit_interface_binding(
         out.push_str(if is_unscop { "true" } else { "false" })
         out.push_str(", jit_direct_eligible: ")
         out.push_str(if jit_get { "true" } else { "false" })
+        if pure_ro { out.push_str(", is_pure_readonly: true") }
+        if node_proj { out.push_str(", node_projection_eligible: true") }
         if is_refl {
             out.push_str(", reflect_attr: .Some(\"")
             out.push_str(escape_blood_str(reflect_content_attr_name(a)))
             out.push_str("\")")
         }
+        if pf_target is .Some(pt) {
+            out.push_str(", put_forwards: .Some(\"")
+            out.push_str(escape_blood_str(pt))
+            out.push_str("\")")
+        }
         out.push_str(" }")
 
-        if nat_ids.attr_set_ids.contains(a.name) {
+        if nat_ids.attr_set_ids.get_cloned(a.name) is .Some(set_nid) {
             let jit_set = !is_ce && is_simple_jit_type(file, a.ty)
+            if jit_set { tier2_direct_ids.push(set_nid) }
             out.push_str(",\n        HostMemberSpec { native_id: ")
-            out.push_u64(map_u32(nat_ids.attr_set_ids, a.name))
+            out.push_u64(set_nid.to_u64())
             out.push_str(", interface_name: \"")
             out.push_str(iface.name)
             out.push_str("\", member_name: \"")
@@ -2642,7 +2960,9 @@ priv fn emit_interface_binding(
             out.push_u64(cr.min_id.to_u64())
             out.push_str(", brand_max: ")
             out.push_u64(cr.max_id.to_u64())
-            out.push_str(", return_kind: .Undefined, ce_reactions: ")
+            out.push_str(", return_kind: .Undefined")
+            if a.is_static { out.push_str(", is_static: true") }
+            out.push_str(", ce_reactions: ")
             out.push_str(if is_ce { "true" } else { "false" })
             out.push_str(", unscopable: ")
             out.push_str(if is_unscop { "true" } else { "false" })
@@ -2653,26 +2973,41 @@ priv fn emit_interface_binding(
                 out.push_str(escape_blood_str(reflect_content_attr_name(a)))
                 out.push_str("\")")
             }
+            if pf_target is .Some(pt) {
+                out.push_str(", put_forwards: .Some(\"")
+                out.push_str(escape_blood_str(pt))
+                out.push_str("\")")
+            }
             out.push_str(" }")
         }
     }
     if (eff_maplike.is_some() || eff_setlike.is_some()) && !seen_ha.contains("size") {
+        let size_nid = nat_ids.attr_get_ids.get_cloned("size") ?? 0
+        proto_attr_names.push("size")
+        fast_getter_ids.push(size_nid)
+        tier2_direct_ids.push(size_nid)
+        if cr.is_node_subclass { node_proj_getter_ids.push(size_nid) }
         if !hm_first { out.push_str(",\n") }
         hm_first = false
         out.push_str("        HostMemberSpec { native_id: ")
-        out.push_u64(map_u32(nat_ids.attr_get_ids, "size"))
+        out.push_u64(size_nid.to_u64())
         out.push_str(", interface_name: \"")
         out.push_str(iface.name)
         out.push_str("\", member_name: \"size\", kind: .Getter, min_args: 0, js_length: 0, brand_min: ")
         out.push_u64(cr.min_id.to_u64())
         out.push_str(", brand_max: ")
         out.push_u64(cr.max_id.to_u64())
-        out.push_str(", return_kind: .Uint32, jit_direct_eligible: true }")
+        out.push_str(", return_kind: .Uint32, is_pure_readonly: true, jit_direct_eligible: true")
+        if cr.is_node_subclass { out.push_str(", node_projection_eligible: true") }
+        out.push_str(" }")
     }
     let seen_hm: Vec<str> = []
     for m in eff_methods {
         if seen_hm.contains(m.name) { continue }
         seen_hm.push(m.name.clone())
+        if !m.is_static {
+            proto_method_names.push(m.name.clone())
+        }
         let ov_count = count_overloads(eff_methods, m.name)
         let min_a = required_arg_count(m.args)
         if ov_count > 1 {
@@ -2684,6 +3019,7 @@ priv fn emit_interface_binding(
             }
         }
         let is_ce = m.has_ext_attr("CEReactions")
+        if is_ce { ce_member_names.push(m.name.clone()) }
         let is_new = m.has_ext_attr("NewObject")
         let is_unscop = m.has_ext_attr("Unscopable")
         let rkind = host_return_kind_name(file, m.return_type)
@@ -2695,11 +3031,13 @@ priv fn emit_interface_binding(
             true
         }
         let jit_ok = ov_count == 1 && !is_ce && all_args_simple && is_simple_jit_type(file, m.return_type)
+        let m_nid = nat_ids.method_ids.get_cloned(m.name) ?? 0
+        if jit_ok { tier2_direct_ids.push(m_nid) }
 
         if !hm_first { out.push_str(",\n") }
         hm_first = false
         out.push_str("        HostMemberSpec { native_id: ")
-        out.push_u64(map_u32(nat_ids.method_ids, m.name))
+        out.push_u64(m_nid.to_u64())
         out.push_str(", interface_name: \"")
         out.push_str(iface.name)
         out.push_str("\", member_name: \"")
@@ -2716,6 +3054,7 @@ priv fn emit_interface_binding(
         out.push_u64(cr.max_id.to_u64())
         out.push_str(", return_kind: .")
         out.push_str(rkind)
+        if m.is_static { out.push_str(", is_static: true") }
         out.push_str(", ce_reactions: ")
         out.push_str(if is_ce { "true" } else { "false" })
         out.push_str(", new_object: ")
@@ -2729,6 +3068,7 @@ priv fn emit_interface_binding(
     for pair in synthesized_collection_methods(file, iface.name) {
         if !seen_hm.contains(pair.0) {
             seen_hm.push(pair.0.clone())
+            proto_method_names.push(pair.0.clone())
             if !hm_first { out.push_str(",\n") }
             hm_first = false
             out.push_str("        HostMemberSpec { native_id: ")
@@ -2750,6 +3090,170 @@ priv fn emit_interface_binding(
     }
     if !hm_first { out.push_byte('\n') }
     out.push_str("    ]\n}\n\n")
+
+    // Sprint 20E HostInterfaceDescriptor
+    let chain = file.inheritance_chain(iface.name)
+    let exp_targets = exposed_targets(iface.ext_attrs)
+    let legacy_ns: Option<str> = if iface.get_ext_attr("LegacyNamespace") is .Some(lns) {
+        if lns.value is .Some(v) { .Some(strip_quotes(v)) } else { .None }
+    } else {
+        .None
+    }
+    out.push_str("pub fn ")
+    out.push_str(snake)
+    out.push_str("_host_interface_descriptor() -> HostInterfaceDescriptor {\n")
+    out.push_str("    HostInterfaceDescriptor {\n")
+    out.push_str("        name: \"")
+    out.push_str(iface.name)
+    out.push_str("\"\n")
+    if iface.parent is .Some(p) {
+        out.push_str("        parent: .Some(\"")
+        out.push_str(p)
+        out.push_str("\")\n")
+    } else {
+        out.push_str("        parent: .None\n")
+    }
+    out.push_str("        inheritance_chain: ")
+    emit_string_list(mut out, chain)
+    out.push_byte('\n')
+    out.push_str("        class_id: ")
+    out.push_u64(cr.class_id.to_u64())
+    out.push_byte('\n')
+    out.push_str("        class_id_min: ")
+    out.push_u64(cr.min_id.to_u64())
+    out.push_byte('\n')
+    out.push_str("        class_id_max: ")
+    out.push_u64(cr.max_id.to_u64())
+    out.push_byte('\n')
+    out.push_str("        is_node_subclass: ")
+    out.push_str(if cr.is_node_subclass { "true" } else { "false" })
+    out.push_byte('\n')
+    out.push_str("        is_callback_interface: ")
+    out.push_str(if iface.is_callback { "true" } else { "false" })
+    out.push_byte('\n')
+    out.push_str("        exposed: ")
+    emit_string_list(mut out, exp_targets)
+    out.push_byte('\n')
+    if legacy_ns is .Some(lns_name) {
+        out.push_str("        legacy_namespace: .Some(\"")
+        out.push_str(escape_blood_str(lns_name))
+        out.push_str("\")\n")
+    } else {
+        out.push_str("        legacy_namespace: .None\n")
+    }
+    out.push_str("        has_constructor: ")
+    out.push_str(if iface.has_constructor() { "true" } else { "false" })
+    out.push_byte('\n')
+    if nat_ids.ctor_id is .Some(cid) {
+        out.push_str("        ctor_native_id: .Some(")
+        out.push_u64(cid.to_u64())
+        out.push_str(")\n")
+    } else {
+        out.push_str("        ctor_native_id: .None\n")
+    }
+    out.push_str("        static_attributes: ")
+    emit_string_list(mut out, static_attr_names)
+    out.push_byte('\n')
+    out.push_str("        prototype_attributes: ")
+    emit_string_list(mut out, proto_attr_names)
+    out.push_byte('\n')
+    out.push_str("        static_methods: ")
+    emit_string_list(mut out, static_method_names)
+    out.push_byte('\n')
+    out.push_str("        prototype_methods: ")
+    emit_string_list(mut out, proto_method_names)
+    out.push_byte('\n')
+    out.push_str("        fast_getter_ids: ")
+    emit_u32_list(mut out, fast_getter_ids)
+    out.push_byte('\n')
+    out.push_str("        node_projection_getter_ids: ")
+    emit_u32_list(mut out, node_proj_getter_ids)
+    out.push_byte('\n')
+    out.push_str("        tier2_direct_ids: ")
+    emit_u32_list(mut out, tier2_direct_ids)
+    out.push_byte('\n')
+    out.push_str("        reflect_attr_map: ")
+    emit_str_pair_list(mut out, reflect_pairs)
+    out.push_byte('\n')
+    out.push_str("        ce_reactions_members: ")
+    emit_string_list(mut out, ce_member_names)
+    out.push_byte('\n')
+    out.push_str("        put_forwards_map: ")
+    emit_str_pair_list(mut out, put_forwards_pairs)
+    out.push_byte('\n')
+    out.push_str("        overload_arities: [\n")
+    let oa_first = true
+    if iface.constructors.len() > 1 {
+        let min_c = required_arg_count(iface.constructors[0].args)
+        let max_c = iface.constructors[0].args.len()
+        let any_v = has_variadic_arg(iface.constructors[0].args)
+        let all_ci: Vec<u64> = []
+        for ci in 0..iface.constructors.len() {
+            all_ci.push(ci)
+            let mn = required_arg_count(iface.constructors[ci].args)
+            if mn < min_c { min_c = mn }
+            if iface.constructors[ci].args.len() > max_c { max_c = iface.constructors[ci].args.len() }
+            if has_variadic_arg(iface.constructors[ci].args) { any_v = true }
+        }
+        let dist_c = find_distinguishing_arg_index(file, iface.constructors, all_ci, max_c)
+        oa_first = false
+        out.push_str("            OverloadArityDispatch { method_name: \"constructor\", min_args: ")
+        out.push_u64(min_c)
+        out.push_str(", max_args: ")
+        out.push_u64(max_c)
+        out.push_str(", overload_count: ")
+        out.push_u64(iface.constructors.len())
+        out.push_str(", has_variadic: ")
+        out.push_str(if any_v { "true" } else { "false" })
+        if dist_c is .Some(di) {
+            out.push_str(", distinguishing_index: .Some(")
+            out.push_u64(di)
+            out.push_byte(')')
+        }
+        out.push_str(" }")
+    }
+    let seen_oa: Vec<str> = []
+    for m in eff_methods {
+        if seen_oa.contains(m.name) { continue }
+        seen_oa.push(m.name.clone())
+        if count_overloads(eff_methods, m.name) <= 1 { continue }
+        let ovs = collect_overloads(eff_methods, m.name)
+        let min_m = required_arg_count(ovs[0].args)
+        let max_m = ovs[0].args.len()
+        let any_v = has_variadic_arg(ovs[0].args)
+        let all_mi: Vec<u64> = []
+        for oi in 0..ovs.len() {
+            all_mi.push(oi)
+            let mn = required_arg_count(ovs[oi].args)
+            if mn < min_m { min_m = mn }
+            if ovs[oi].args.len() > max_m { max_m = ovs[oi].args.len() }
+            if has_variadic_arg(ovs[oi].args) { any_v = true }
+        }
+        let dist_m = find_distinguishing_arg_index(file, ovs, all_mi, max_m)
+        if !oa_first { out.push_str(",\n") }
+        oa_first = false
+        out.push_str("            OverloadArityDispatch { method_name: \"")
+        out.push_str(m.name)
+        out.push_str("\", min_args: ")
+        out.push_u64(min_m)
+        out.push_str(", max_args: ")
+        out.push_u64(max_m)
+        out.push_str(", overload_count: ")
+        out.push_u64(ovs.len())
+        out.push_str(", has_variadic: ")
+        out.push_str(if any_v { "true" } else { "false" })
+        if dist_m is .Some(di) {
+            out.push_str(", distinguishing_index: .Some(")
+            out.push_u64(di)
+            out.push_byte(')')
+        }
+        out.push_str(" }")
+    }
+    if !oa_first { out.push_byte('\n') }
+    out.push_str("        ]\n")
+    out.push_str("        collection_kind: .")
+    out.push_str(coll_kind)
+    out.push_str("\n    }\n}\n\n")
 
     // Reflected HTML attribute specs & auto-generated reflect getter/setter helpers
     if !reflect_attrs.is_empty() {
@@ -3159,12 +3663,289 @@ priv fn emit_interface_binding(
 }
 
 // ============================================================================
+// Per-Namespace Binding Emitter
+// ============================================================================
+
+priv fn emit_namespace_binding(
+    mut out: std.bytes.Bytes
+    file: IdlFile
+    ns: IdlNamespace
+    nat_ids: AllocatedNativeIds
+) {
+    let snake = to_snake_case(ns.name)
+    let upper = to_screaming_snake(ns.name)
+    let exp_targets = exposed_targets(ns.ext_attrs)
+
+    out.push_str("// ----------------------------------------------------------------------------\n")
+    out.push_str("// Namespace: ")
+    out.push_str(ns.name)
+    out.push_str("\n// ----------------------------------------------------------------------------\n\n")
+
+    let attr_names: Vec<str> = []
+    let seen_a: Vec<str> = []
+    for a in ns.attributes {
+        if seen_a.contains(a.name) { continue }
+        seen_a.push(a.name.clone())
+        attr_names.push(a.name.clone())
+        if nat_ids.attr_get_ids.contains(a.name) {
+            out.push_str("pub const NAT_")
+            out.push_str(upper)
+            out.push_str("_GET_")
+            out.push_str(to_screaming_snake(a.name))
+            out.push_str(": u32 = ")
+            out.push_u64(map_u32(nat_ids.attr_get_ids, a.name))
+            out.push_byte('\n')
+        }
+    }
+
+    let method_names: Vec<str> = []
+    let method_pairs: Vec<(str, u32)> = []
+    let seen_m: Vec<str> = []
+    for m in ns.methods {
+        if seen_m.contains(m.name) { continue }
+        seen_m.push(m.name.clone())
+        method_names.push(m.name.clone())
+        let mid = nat_ids.method_ids.get_cloned(m.name) ?? 0
+        method_pairs.push((m.name.clone(), mid))
+        out.push_str("pub const NAT_")
+        out.push_str(upper)
+        out.push_str("_")
+        out.push_str(to_screaming_snake(m.name))
+        out.push_str(": u32 = ")
+        out.push_u64(mid.to_u64())
+        out.push_byte('\n')
+    }
+    out.push_byte('\n')
+
+    out.push_str("pub fn ")
+    out.push_str(snake)
+    out.push_str("_namespace_descriptor() -> NamespaceDescriptor {\n")
+    out.push_str("    NamespaceDescriptor {\n")
+    out.push_str("        name: \"")
+    out.push_str(ns.name)
+    out.push_str("\"\n")
+    out.push_str("        exposed: ")
+    emit_string_list(mut out, exp_targets)
+    out.push_byte('\n')
+    out.push_str("        attributes: ")
+    emit_string_list(mut out, attr_names)
+    out.push_byte('\n')
+    out.push_str("        methods: ")
+    emit_string_list(mut out, method_names)
+    out.push_byte('\n')
+    out.push_str("        method_native_ids: ")
+    emit_str_u32_pair_list(mut out, method_pairs)
+    out.push_byte('\n')
+    out.push_str("        constants: [\n")
+    for ci in 0..ns.constants.len() {
+        let c = ns.constants[ci].clone()
+        out.push_str("            ConstantEntry { name: \"")
+        out.push_str(c.name)
+        out.push_str("\", raw_value: \"")
+        out.push_str(escape_blood_str(c.value))
+        out.push_str("\", type_name: \"")
+        out.push_str(escape_blood_str(c.ty.to_string()))
+        out.push_str("\" }")
+        if ci + 1 < ns.constants.len() { out.push_byte(',') }
+        out.push_byte('\n')
+    }
+    out.push_str("        ]\n    }\n}\n\n")
+
+    out.push_str("pub fn ")
+    out.push_str(snake)
+    out.push_str("_host_members() -> Vec<HostMemberSpec> {\n")
+    out.push_str("    [\n")
+    let hm_first = true
+    let seen_ha: Vec<str> = []
+    for a in ns.attributes {
+        if seen_ha.contains(a.name) { continue }
+        seen_ha.push(a.name.clone())
+        let rkind = host_return_kind_name(file, a.ty)
+        let jit_get = is_simple_jit_type(file, a.ty)
+        if !hm_first { out.push_str(",\n") }
+        hm_first = false
+        out.push_str("        HostMemberSpec { native_id: ")
+        out.push_u64(map_u32(nat_ids.attr_get_ids, a.name))
+        out.push_str(", interface_name: \"")
+        out.push_str(ns.name)
+        out.push_str("\", member_name: \"")
+        out.push_str(a.name)
+        out.push_str("\", kind: .Getter, min_args: 0, js_length: 0, brand_min: 0, brand_max: 0, return_kind: .")
+        out.push_str(rkind)
+        out.push_str(", is_static: true, jit_direct_eligible: ")
+        out.push_str(if jit_get { "true" } else { "false" })
+        out.push_str(" }")
+    }
+    let seen_hm: Vec<str> = []
+    for m in ns.methods {
+        if seen_hm.contains(m.name) { continue }
+        seen_hm.push(m.name.clone())
+        let ov_count = count_overloads(ns.methods, m.name)
+        let min_a = required_arg_count(m.args)
+        if ov_count > 1 {
+            for om in ns.methods {
+                if om.name == m.name {
+                    let omin = required_arg_count(om.args)
+                    if omin < min_a { min_a = omin }
+                }
+            }
+        }
+        let rkind = host_return_kind_name(file, m.return_type)
+        let all_args_simple = for arg in m.args {
+            if arg.variadic || !is_simple_jit_type(file, arg.ty) {
+                break false
+            }
+        } else {
+            true
+        }
+        let jit_ok = ov_count == 1 && all_args_simple && is_simple_jit_type(file, m.return_type)
+        if !hm_first { out.push_str(",\n") }
+        hm_first = false
+        out.push_str("        HostMemberSpec { native_id: ")
+        out.push_u64(map_u32(nat_ids.method_ids, m.name))
+        out.push_str(", interface_name: \"")
+        out.push_str(ns.name)
+        out.push_str("\", member_name: \"")
+        out.push_str(m.name)
+        out.push_str("\", kind: .StaticMethod, min_args: ")
+        out.push_u64(min_a)
+        out.push_str(", js_length: ")
+        out.push_u64(min_a)
+        out.push_str(", brand_min: 0, brand_max: 0, return_kind: .")
+        out.push_str(rkind)
+        out.push_str(", is_static: true, jit_direct_eligible: ")
+        out.push_str(if jit_ok { "true" } else { "false" })
+        out.push_str(" }")
+    }
+    if !hm_first { out.push_byte('\n') }
+    out.push_str("    ]\n}\n\n")
+}
+
+// ============================================================================
 // Top-Level Aggregators & Public Entry Points
 // ============================================================================
 
-priv fn emit_global_tables(mut out: std.bytes.Bytes, file: IdlFile) {
+priv fn collect_fast_native_ids(
+    file: IdlFile
+    ranges: Map<str, ClassRangeInfo>
+    all_ids: AllocatedAllIds
+) -> (Vec<u32>, Vec<u32>) {
+    let jit_ids: Vec<u32> = []
+    let node_proj_ids: Vec<u32> = []
+    for iface in file.interfaces {
+        let cr = get_class_range(ranges, iface.name)
+        let nat_ids = all_ids.interfaces.get_cloned(iface.name) ?? AllocatedNativeIds {}
+        let eff_attrs = file.effective_attributes(iface.name)
+        let seen_a: Vec<str> = []
+        for a in eff_attrs {
+            if seen_a.contains(a.name) { continue }
+            seen_a.push(a.name.clone())
+            let is_ce = a.has_ext_attr("CEReactions")
+            let get_nid = nat_ids.attr_get_ids.get_cloned(a.name) ?? 0
+            if is_simple_jit_type(file, a.ty) {
+                jit_ids.push(get_nid)
+            }
+            if is_node_projection_getter(file, cr.is_node_subclass, a) {
+                node_proj_ids.push(get_nid)
+            }
+            if !is_ce && is_simple_jit_type(file, a.ty) {
+                if nat_ids.attr_set_ids.get_cloned(a.name) is .Some(set_nid) {
+                    jit_ids.push(set_nid)
+                }
+            }
+        }
+        if (file.effective_maplike(iface.name).is_some() || file.effective_setlike(iface.name).is_some())
+            && !seen_a.contains("size")
+        {
+            let size_nid = nat_ids.attr_get_ids.get_cloned("size") ?? 0
+            jit_ids.push(size_nid)
+            if cr.is_node_subclass {
+                node_proj_ids.push(size_nid)
+            }
+        }
+        let eff_methods = file.effective_methods(iface.name)
+        let seen_m: Vec<str> = []
+        for m in eff_methods {
+            if seen_m.contains(m.name) { continue }
+            seen_m.push(m.name.clone())
+            let ov_count = count_overloads(eff_methods, m.name)
+            let is_ce = m.has_ext_attr("CEReactions")
+            let all_args_simple = for arg in m.args {
+                if arg.variadic || !is_simple_jit_type(file, arg.ty) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ov_count == 1 && !is_ce && all_args_simple && is_simple_jit_type(file, m.return_type) {
+                jit_ids.push(nat_ids.method_ids.get_cloned(m.name) ?? 0)
+            }
+        }
+    }
+    for ns in file.namespaces {
+        let nat_ids = all_ids.namespaces.get_cloned(ns.name) ?? AllocatedNativeIds {}
+        let seen_na: Vec<str> = []
+        for a in ns.attributes {
+            if seen_na.contains(a.name) { continue }
+            seen_na.push(a.name.clone())
+            if is_simple_jit_type(file, a.ty) {
+                jit_ids.push(nat_ids.attr_get_ids.get_cloned(a.name) ?? 0)
+            }
+        }
+        let seen_nm: Vec<str> = []
+        for m in ns.methods {
+            if seen_nm.contains(m.name) { continue }
+            seen_nm.push(m.name.clone())
+            let ov_count = count_overloads(ns.methods, m.name)
+            let all_args_simple = for arg in m.args {
+                if arg.variadic || !is_simple_jit_type(file, arg.ty) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ov_count == 1 && all_args_simple && is_simple_jit_type(file, m.return_type) {
+                jit_ids.push(nat_ids.method_ids.get_cloned(m.name) ?? 0)
+            }
+        }
+    }
+    (jit_ids, node_proj_ids)
+}
+
+priv fn emit_id_predicate_fn(mut out: std.bytes.Bytes, fn_name: str, doc: str, ids: Vec<u32>) {
+    out.push_str("/// ")
+    out.push_str(doc)
+    out.push_byte('\n')
+    out.push_str("pub fn ")
+    out.push_str(fn_name)
+    out.push_str("(native_id: u32) -> bool {\n")
+    if ids.is_empty() {
+        out.push_str("    let _ = native_id\n    false\n}\n\n")
+        return
+    }
+    out.push_str("    match native_id {\n")
+    let i: u64 = 0
+    while i < ids.len() {
+        out.push_str("        ")
+        let chunk_end = if i + 12 < ids.len() { i + 12 } else { ids.len() }
+        for j in i..chunk_end {
+            if j > i { out.push_str(" | ") }
+            out.push_u64(ids[j].to_u64())
+        }
+        out.push_str(" => true\n")
+        i = chunk_end
+    }
+    out.push_str("        _ => false\n    }\n}\n\n")
+}
+
+priv fn emit_global_tables(
+    mut out: std.bytes.Bytes
+    file: IdlFile
+    ranges: Map<str, ClassRangeInfo>
+    all_ids: AllocatedAllIds
+) {
     out.push_str("// ============================================================================\n")
-    out.push_str("// Global Registration, HostMember, Overload & Reflect Tables\n")
+    out.push_str("// Global Registration, HostBridge, NativeRegistry, Overload & Reflect Tables\n")
     out.push_str("// ============================================================================\n\n")
 
     out.push_str("/// Return prototype descriptors for all generated WebIDL interfaces.\n")
@@ -3191,14 +3972,69 @@ priv fn emit_global_tables(mut out: std.bytes.Bytes, file: IdlFile) {
     }
     out.push_str("    ]\n}\n\n")
 
-    out.push_str("/// Return all Ladybird #19821 `HostMemberSpec` fast-entry descriptors across all interfaces.\n")
-    out.push_str("pub fn all_host_members() -> Vec<HostMemberSpec> {\n")
-    out.push_str("    let out: Vec<HostMemberSpec> = []\n")
-    for iface in file.interfaces {
-        out.push_str("    for hm in ")
-        out.push_str(to_snake_case(iface.name))
-        out.push_str("_host_members() { out.push(hm.clone()) }\n")
+    out.push_str("/// Return Sprint 20E `HostInterfaceDescriptor` records for all generated WebIDL interfaces.\n")
+    out.push_str("pub fn all_host_interface_descriptors() -> Vec<HostInterfaceDescriptor> {\n")
+    out.push_str("    [\n")
+    for i in 0..file.interfaces.len() {
+        out.push_str("        ")
+        out.push_str(to_snake_case(file.interfaces[i].name))
+        out.push_str("_host_interface_descriptor()")
+        if i + 1 < file.interfaces.len() { out.push_byte(',') }
+        out.push_byte('\n')
     }
+    out.push_str("    ]\n}\n\n")
+
+    out.push_str("/// Return descriptors for all generated WebIDL namespaces.\n")
+    out.push_str("pub fn all_namespace_descriptors() -> Vec<NamespaceDescriptor> {\n")
+    out.push_str("    [\n")
+    for i in 0..file.namespaces.len() {
+        out.push_str("        ")
+        out.push_str(to_snake_case(file.namespaces[i].name))
+        out.push_str("_namespace_descriptor()")
+        if i + 1 < file.namespaces.len() { out.push_byte(',') }
+        out.push_byte('\n')
+    }
+    out.push_str("    ]\n}\n\n")
+
+    out.push_str("/// Return all Ladybird #19821 `HostMemberSpec` fast-entry descriptors across all interfaces and namespaces.\n")
+    out.push_str("pub fn all_host_members() -> Vec<HostMemberSpec> {\n")
+    if file.interfaces.is_empty() && file.namespaces.is_empty() {
+        out.push_str("    []\n}\n\n")
+    } else {
+        out.push_str("    let out: Vec<HostMemberSpec> = []\n")
+        for iface in file.interfaces {
+            out.push_str("    for hm in ")
+            out.push_str(to_snake_case(iface.name))
+            out.push_str("_host_members() { out.push(hm.clone()) }\n")
+        }
+        for ns in file.namespaces {
+            out.push_str("    for hm in ")
+            out.push_str(to_snake_case(ns.name))
+            out.push_str("_host_members() { out.push(hm.clone()) }\n")
+        }
+        out.push_str("    out\n}\n\n")
+    }
+
+    out.push_str("/// Return all Sprint 20E `NativeRegistryEntry` rows indexed by deterministic `native_id`.\n")
+    out.push_str("pub fn all_native_registry_entries() -> Vec<NativeRegistryEntry> {\n")
+    out.push_str("    let members = all_host_members()\n")
+    out.push_str("    let out: Vec<NativeRegistryEntry> = Vec.with_capacity(members.len())\n")
+    out.push_str("    for hm in members {\n")
+    out.push_str("        out.push(NativeRegistryEntry {\n")
+    out.push_str("            native_id: hm.native_id\n")
+    out.push_str("            interface_name: hm.interface_name.clone()\n")
+    out.push_str("            member_name: hm.member_name.clone()\n")
+    out.push_str("            kind: hm.kind\n")
+    out.push_str("            is_static: hm.is_static\n")
+    out.push_str("            min_args: hm.min_args\n")
+    out.push_str("            js_length: hm.js_length\n")
+    out.push_str("            return_kind: hm.return_kind\n")
+    out.push_str("            ce_reactions: hm.ce_reactions\n")
+    out.push_str("            is_pure_readonly: hm.is_pure_readonly\n")
+    out.push_str("            jit_direct_eligible: hm.jit_direct_eligible\n")
+    out.push_str("            node_projection_eligible: hm.node_projection_eligible\n")
+    out.push_str("        })\n")
+    out.push_str("    }\n")
     out.push_str("    out\n}\n\n")
 
     out.push_str("/// Return all WebIDL §3.7.3 overload resolution metadata entries.\n")
@@ -3293,32 +4129,160 @@ priv fn emit_global_tables(mut out: std.bytes.Bytes, file: IdlFile) {
             }
         }
     }
+    for ns in file.namespaces {
+        let seen_nm: Vec<str> = []
+        for m in ns.methods {
+            if seen_nm.contains(m.name) { continue }
+            seen_nm.push(m.name.clone())
+            if count_overloads(ns.methods, m.name) <= 1 { continue }
+            let ovs = collect_overloads(ns.methods, m.name)
+            let all_idx: Vec<u64> = []
+            let max_c: u64 = 0
+            for oi in 0..ovs.len() {
+                all_idx.push(oi)
+                if ovs[oi].args.len() > max_c {
+                    max_c = ovs[oi].args.len()
+                }
+            }
+            let dist = find_distinguishing_arg_index(file, ovs, all_idx, max_c)
+            for oi in 0..ovs.len() {
+                let om = ovs[oi].clone()
+                let d_kind = if dist is .Some(di) && di < om.args.len() {
+                    distinguishing_category(file, om.args[di].ty)
+                } else {
+                    "Any"
+                }
+                if !ov_first { out.push_str(",\n") }
+                ov_first = false
+                out.push_str("        OverloadEntry { interface_name: \"")
+                out.push_str(ns.name)
+                out.push_str("\", method_name: \"")
+                out.push_str(m.name)
+                out.push_str("\", overload_index: ")
+                out.push_u64(oi)
+                out.push_str(", min_args: ")
+                out.push_u64(required_arg_count(om.args))
+                out.push_str(", max_args: ")
+                out.push_u64(om.args.len())
+                out.push_str(", variadic: ")
+                out.push_str(if has_variadic_arg(om.args) { "true" } else { "false" })
+                if dist is .Some(di) {
+                    out.push_str(", distinguishing_index: .Some(")
+                    out.push_u64(di)
+                    out.push_byte(')')
+                }
+                out.push_str(", distinguishing_kind: \"")
+                out.push_str(d_kind)
+                out.push_str("\" }")
+            }
+        }
+    }
     if !ov_first { out.push_byte('\n') }
     out.push_str("    ]\n}\n\n")
 
     out.push_str("/// Return all auto-generated HTML `[Reflect]` attribute specifications.\n")
     out.push_str("pub fn all_reflect_specs() -> Vec<ReflectSpec> {\n")
-    out.push_str("    let out: Vec<ReflectSpec> = []\n")
-    for iface in file.interfaces {
+    let any_refl_iface = for iface in file.interfaces {
         let has_refl = for a in file.effective_attributes(iface.name) {
             if is_reflect_attr(a) { break true }
         } else {
             false
         }
-        if has_refl {
-            out.push_str("    for r in ")
-            out.push_str(to_snake_case(iface.name))
-            out.push_str("_reflect_specs() { out.push(r.clone()) }\n")
-        }
+        if has_refl { break true }
+    } else {
+        false
     }
-    out.push_str("    out\n}\n")
+    if !any_refl_iface {
+        out.push_str("    []\n}\n\n")
+    } else {
+        out.push_str("    let out: Vec<ReflectSpec> = []\n")
+        for iface in file.interfaces {
+            let has_refl = for a in file.effective_attributes(iface.name) {
+                if is_reflect_attr(a) { break true }
+            } else {
+                false
+            }
+            if has_refl {
+                out.push_str("    for r in ")
+                out.push_str(to_snake_case(iface.name))
+                out.push_str("_reflect_specs() { out.push(r.clone()) }\n")
+            }
+        }
+        out.push_str("    out\n}\n\n")
+    }
+
+    // Zero-allocation Sprint 19B Tier-2 direct & Sprint 17D node_projection predicates
+    let fast_pair = collect_fast_native_ids(file, ranges, all_ids)
+    emit_id_predicate_fn(
+        mut out
+        "is_jit_direct_native_id"
+        "Zero-allocation check whether `native_id` is eligible for Sprint 19B Tier-2 direct calls."
+        fast_pair.0
+    )
+    emit_id_predicate_fn(
+        mut out
+        "is_node_projection_native_id"
+        "Zero-allocation check whether `native_id` is eligible for Sprint 17D DOM `node_projection` fast-getters."
+        fast_pair.1
+    )
+
+    // Complete HostBridgeRegistry builder & lookup helpers
+    out.push_str("/// Build the complete Sprint 20E `HostBridgeRegistry` containing all interfaces, namespaces,\n")
+    out.push_str("/// `HostMemberSpec` records, `NativeRegistryEntry` rows, `[Reflect]` specs, and overload tables.\n")
+    out.push_str("pub fn host_bridge_registry() -> HostBridgeRegistry {\n")
+    out.push_str("    let interfaces = all_host_interface_descriptors()\n")
+    out.push_str("    let namespaces = all_namespace_descriptors()\n")
+    out.push_str("    let members = all_host_members()\n")
+    out.push_str("    let native_registry = all_native_registry_entries()\n")
+    out.push_str("    let reflect_specs = all_reflect_specs()\n")
+    out.push_str("    let overloads = all_overload_entries()\n")
+    out.push_str("    let jit_direct_count: u64 = 0\n")
+    out.push_str("    let node_projection_count: u64 = 0\n")
+    out.push_str("    let pure_readonly_getter_count: u64 = 0\n")
+    out.push_str("    for hm in members {\n")
+    out.push_str("        if hm.jit_direct_eligible { jit_direct_count += 1 }\n")
+    out.push_str("        if hm.node_projection_eligible { node_projection_count += 1 }\n")
+    out.push_str("        if hm.is_pure_readonly { pure_readonly_getter_count += 1 }\n")
+    out.push_str("    }\n")
+    out.push_str("    HostBridgeRegistry {\n")
+    out.push_str("        native_id_base: WEBIDL_NATIVE_ID_BASE\n")
+    out.push_str("        interfaces\n")
+    out.push_str("        namespaces\n")
+    out.push_str("        members\n")
+    out.push_str("        native_registry\n")
+    out.push_str("        reflect_specs\n")
+    out.push_str("        overloads\n")
+    out.push_str("        jit_direct_count\n")
+    out.push_str("        node_projection_count\n")
+    out.push_str("        pure_readonly_getter_count\n")
+    out.push_str("    }\n}\n\n")
+
+    out.push_str("/// Look up a `HostInterfaceDescriptor` by interface name.\n")
+    out.push_str("pub fn find_host_interface(reg: HostBridgeRegistry, name: str) -> Option<HostInterfaceDescriptor> {\n")
+    out.push_str("    for desc in reg.interfaces {\n")
+    out.push_str("        if desc.name == name { return .Some(desc.clone()) }\n")
+    out.push_str("    }\n")
+    out.push_str("    .None\n}\n\n")
+
+    out.push_str("/// Look up a `HostMemberSpec` by its deterministic `native_id`.\n")
+    out.push_str("pub fn find_host_member(reg: HostBridgeRegistry, native_id: u32) -> Option<HostMemberSpec> {\n")
+    out.push_str("    if native_id >= reg.native_id_base {\n")
+    out.push_str("        let idx = (native_id - reg.native_id_base).to_u64()\n")
+    out.push_str("        if idx < reg.members.len() && reg.members[idx].native_id == native_id {\n")
+    out.push_str("            return .Some(reg.members[idx].clone())\n")
+    out.push_str("        }\n")
+    out.push_str("    }\n")
+    out.push_str("    for hm in reg.members {\n")
+    out.push_str("        if hm.native_id == native_id { return .Some(hm.clone()) }\n")
+    out.push_str("    }\n")
+    out.push_str("    .None\n}\n")
 }
 
 /// Generate idiomatic, lint-clean Blood WebIDL binding dispatch code with full options.
 pub fn generate_blood_with_options(file: IdlFile, options: CodegenOptions) -> str {
-    let out = std.bytes.Bytes.with_capacity(65536)
+    let out = std.bytes.Bytes.with_capacity(131072)
     let ranges = compute_class_ranges(file)
-    let nat_table = allocate_all_native_ids(file, options.native_id_base)
+    let all_ids = allocate_all_native_ids(file, options.native_id_base)
 
     emit_header(mut out, file, options)
     emit_coercion_helpers(mut out, options.js_namespace)
@@ -3326,11 +4290,16 @@ pub fn generate_blood_with_options(file: IdlFile, options: CodegenOptions) -> st
     emit_dictionaries(mut out, file, options.js_namespace)
 
     for iface in file.interfaces {
-        let nat_ids = nat_table.get_cloned(iface.name) ?? AllocatedNativeIds {}
+        let nat_ids = all_ids.interfaces.get_cloned(iface.name) ?? AllocatedNativeIds {}
         emit_interface_binding(mut out, file, iface, ranges, nat_ids, options.js_namespace)
     }
 
-    emit_global_tables(mut out, file)
+    for ns in file.namespaces {
+        let nat_ids = all_ids.namespaces.get_cloned(ns.name) ?? AllocatedNativeIds {}
+        emit_namespace_binding(mut out, file, ns, nat_ids)
+    }
+
+    emit_global_tables(mut out, file, ranges, all_ids)
     out.to_str() ?? ""
 }
 
