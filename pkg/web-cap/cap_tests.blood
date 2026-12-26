@@ -1099,3 +1099,692 @@ pub fn bench_webcap_decompress_gzip(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+// ============================================================================
+// Wave 5B Tests: SIMD Percent-Encode, UrlSearchParams, URLPattern,
+//                RFC 9111 HttpCache, Fetch CORS, and CSP Level 3
+// ============================================================================
+
+priv fn scalar_needs_encode(b: u8, set: PercentEncodeSet) -> bool {
+    let c0 = b < 0x20u8 || b > 0x7Eu8
+    if c0 { return true }
+    let frag = b == ' ' || b == '"' || b == '<' || b == '>' || b == '`'
+    let query = b == ' ' || b == '"' || b == '#' || b == '<' || b == '>'
+    let squery = query || b == '\''
+    let path = query || b == '?' || b == '`' || b == '{' || b == '}'
+    let ui = path || b == '/' || b == ':' || b == ';' || b == '=' || b == '@'
+        || (b >= '[' && b <= '^') || b == '|'
+    let comp = ui || b == '$' || b == '%' || b == '&' || b == '+' || b == ','
+    let form = comp || b == '!' || b == '\'' || b == '(' || b == ')' || b == '~'
+    match set {
+        .C0Control => false
+        .Fragment => frag
+        .Query => query
+        .SpecialQuery => squery
+        .Path => path
+        .Userinfo => ui
+        .Component => comp
+        .ApplicationXWWWFormUrlencoded => form
+    }
+}
+
+priv fn scalar_percent_encode_ref(input: str, set: PercentEncodeSet) -> str {
+    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
+    let bs: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(bs.len() * 2u64)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if scalar_needs_encode(b, set) {
+            out.push_byte('%')
+            out.push_byte(hex[(b >> 4u8).to_u64()])
+            out.push_byte(hex[(b & 0x0Fu8).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+test "simd utf8_percent_encode bit-exact parity across all sets and 31/32/33/64-byte boundaries" {
+    let sets: Vec<PercentEncodeSet> = [
+        .C0Control,
+        .Fragment,
+        .Query,
+        .SpecialQuery,
+        .Path,
+        .Userinfo,
+        .Component,
+        .ApplicationXWWWFormUrlencoded,
+    ]
+
+    // Full printable ASCII + C0 control + UTF-8 multibyte probe.
+    let all_ascii_buf = std.bytes.Bytes.new()
+    for code in 0..128 {
+        all_ascii_buf.push_byte(code.to_u8())
+    }
+    all_ascii_buf.push_str("café € 你好 🚀")
+    let full_probe = std.bytes.Bytes.into_str(move all_ascii_buf) ?? ""
+
+    for si in 0..sets.len() {
+        let s = sets[si]
+        assert utf8_percent_encode(full_probe, s) == scalar_percent_encode_ref(full_probe, s)
+        assert utf8_percent_encode("", s) == ""
+    }
+
+    // Exercise exact SIMD lane boundaries: 0, 1, 15, 16, 31, 32, 33, 63, 64, 65, 96.
+    let lengths: Vec<u64> = [0u64, 1u64, 15u64, 16u64, 31u64, 32u64, 33u64, 63u64, 64u64, 65u64, 96u64]
+    for li in 0..lengths.len() {
+        let len = lengths[li]
+        let clean_buf = std.bytes.Bytes.with_capacity(len)
+        for k in 0..len {
+            clean_buf.push_byte((97u64 + (k % 26u64)).to_u8())
+        }
+        let clean = std.bytes.Bytes.into_str(move clean_buf) ?? ""
+
+        // Clean string passes through unchanged in every set.
+        for si in 0..sets.len() {
+            assert utf8_percent_encode(clean, sets[si]) == clean
+        }
+
+        // Inject a special char at the very end (right on boundary).
+        let with_tail = "${clean} !"
+        for si in 0..sets.len() {
+            assert utf8_percent_encode(with_tail, sets[si]) == scalar_percent_encode_ref(with_tail, sets[si])
+        }
+
+        // Inject multibyte UTF-8 right after the clean prefix and round-trip through percent_decode.
+        let with_utf8 = "${clean}/café?q=a+b&x=🚀"
+        let encoded = utf8_percent_encode(with_utf8, .Component)
+        assert encoded == scalar_percent_encode_ref(with_utf8, .Component)
+        assert percent_decode(encoded) == with_utf8
+    }
+
+    // Form-urlencoded space -> '+' and unreserved check.
+    assert form_urlencoded_encode("hello world! (a*b-c_d.e~f)") == "hello+world%21+%28a*b-c_d.e%7Ef%29"
+    let long_clean = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_-.*"
+    assert form_urlencoded_encode(long_clean) == long_clean
+    assert form_urlencoded_encode("${long_clean} end") == "${long_clean}+end"
+}
+
+test "simd percent_decode boundary cases at 31/32/33/64 bytes and invalid sequences" {
+    let p31 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let p32 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let p33 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let p64 = "${p32}${p32}"
+
+    assert percent_decode("${p31}%20") == "${p31} "
+    assert percent_decode("${p32}%20") == "${p32} "
+    assert percent_decode("${p33}%20") == "${p33} "
+    assert percent_decode("${p64}%20${p32}%2F${p31}%ZZ%2") == "${p64} ${p32}/${p31}%ZZ%2"
+    assert percent_decode("${p64}%F0%9F%9A%80") == "${p64}🚀"
+    assert percent_decode("${p31}%") == "${p31}%"
+    assert percent_decode("${p32}%A") == "${p32}%A"
+    assert percent_decode("${p33}%AG") == "${p33}%AG"
+}
+
+test "simd UrlSearchParams parsing, mutation, sorting, and serialization" {
+    let sp = UrlSearchParams.parse("?q=hello+world&tag=rust%2Fblood&empty=&flag&&dup=1&dup=2&key_over_32_bytes_0123456789abcdef=val%20ok")
+    assert sp.size() == 7u64
+    assert sp.get("q") == .Some("hello world")
+    assert sp.get("tag") == .Some("rust/blood")
+    assert sp.get("empty") == .Some("")
+    assert sp.get("flag") == .Some("")
+    assert sp.get("dup") == .Some("1")
+    assert sp.get_all("dup") == ["1", "2"]
+    assert sp.get("key_over_32_bytes_0123456789abcdef") == .Some("val ok")
+    assert sp.has("flag")
+    assert sp.has_value("dup", "2")
+    assert !sp.has_value("dup", "3")
+
+    // set() replaces first occurrence in place and drops later duplicates.
+    sp.set("dup", "replaced")
+    assert sp.get_all("dup") == ["replaced"]
+    assert sp.size() == 6u64
+
+    // delete_value() removes only matching pair.
+    sp.append("dup", "keep")
+    sp.delete_value("dup", "replaced")
+    assert sp.get_all("dup") == ["keep"]
+    sp.delete("empty")
+    assert !sp.has("empty")
+
+    // Stable sort including UTF-16 code unit ordering (U+1F600 surrogate pair 0xD83D < U+E000).
+    let s2 = UrlSearchParams.new()
+    s2.append("z", "1")
+    s2.append("a", "first")
+    s2.append("\u{E000}", "pua")
+    s2.append("🚀", "rocket")
+    s2.append("a", "second")
+    s2.sort()
+    assert s2.entries[0u64] == SearchParam { name: "a", value: "first" }
+    assert s2.entries[1u64] == SearchParam { name: "a", value: "second" }
+    assert s2.entries[2u64] == SearchParam { name: "z", value: "1" }
+    assert s2.entries[3u64] == SearchParam { name: "🚀", value: "rocket" }
+    assert s2.entries[4u64] == SearchParam { name: "\u{E000}", value: "pua" }
+
+    // Serialization round-trip via Url.
+    let s3 = UrlSearchParams.new()
+    s3.append("search query", "blood + simd")
+    s3.append("lang", "en-US")
+    let wire = s3.to_string()
+    assert wire == "search+query=blood+%2B+simd&lang=en-US"
+    let reparsed = UrlSearchParams.parse(wire)
+    assert reparsed == s3
+
+    let u = Url.parse("https://example.com/find?$wire")?
+    let from_u = UrlSearchParams.from_url(u)
+    assert from_u.get("search query") == .Some("blood + simd")
+    assert from_u.get("lang") == .Some("en-US")
+}
+
+test "WHATWG UrlPattern named groups, wildcards, modifiers, regex groups, escapes, and base URLs" {
+    // 1. Named groups + default search/hash wildcards.
+    let p1 = UrlPattern.parse("https://example.com/books/:id/chapters/:slug", .None)?
+    assert p1.test("https://example.com/books/42/chapters/intro")
+    assert p1.test("https://example.com/books/42/chapters/intro?page=2#top")
+    assert !p1.test("http://example.com/books/42/chapters/intro")
+    assert !p1.test("https://example.com/books/42/chapters")
+
+    let .Some(m1) = p1.exec("https://example.com/books/42/chapters/intro?page=2#top") else {
+        assert false
+        return
+    }
+    assert m1.protocol.input == "https"
+    assert m1.hostname.input == "example.com"
+    assert m1.pathname.groups.get_cloned("id") == .Some("42")
+    assert m1.pathname.groups.get_cloned("slug") == .Some("intro")
+    assert m1.search.input == "page=2"
+    assert m1.hash.input == "top"
+
+    // 2. Custom regex group `:id(\d+)` + optional `:slug?`.
+    let p2 = UrlPattern.parse("https://api.example.com/users/:id(\\d+)/:slug?", .None)?
+    assert p2.test("https://api.example.com/users/12345")
+    assert p2.test("https://api.example.com/users/12345/profile")
+    assert !p2.test("https://api.example.com/users/abc")
+    assert !p2.test("https://api.example.com/users/12345/profile/extra")
+
+    let .Some(m2a) = p2.exec("https://api.example.com/users/99") else {
+        assert false
+        return
+    }
+    assert m2a.pathname.groups.get_cloned("id") == .Some("99")
+    assert m2a.pathname.groups.get_cloned("slug") == .None
+
+    let .Some(m2b) = p2.exec("https://api.example.com/users/99/settings") else {
+        assert false
+        return
+    }
+    assert m2b.pathname.groups.get_cloned("id") == .Some("99")
+    assert m2b.pathname.groups.get_cloned("slug") == .Some("settings")
+
+    // 3. Repeating modifiers (`+` and `*`) and full wildcard (`*`).
+    let p_plus = UrlPattern.parse("https://cdn.example.com/assets/:path+", .None)?
+    assert !p_plus.test("https://cdn.example.com/assets")
+    assert p_plus.test("https://cdn.example.com/assets/js/app.js")
+    let .Some(mp) = p_plus.exec("https://cdn.example.com/assets/js/v2/app.js") else {
+        assert false
+        return
+    }
+    assert mp.pathname.groups.get_cloned("path") == .Some("js/v2/app.js")
+
+    let p_star = UrlPattern.parse("https://cdn.example.com/files/:rest*", .None)?
+    assert p_star.test("https://cdn.example.com/files")
+    assert p_star.test("https://cdn.example.com/files/a/b/c.txt")
+
+    let p_wild = UrlPattern.parse("https://*.example.com/v1/*", .None)?
+    assert p_wild.test("https://api.example.com/v1/items/99")
+    assert !p_wild.test("https://example.org/v1/items/99")
+    let .Some(mw) = p_wild.exec("https://sub.api.example.com/v1/items/99") else {
+        assert false
+        return
+    }
+    assert mw.hostname.groups.get_cloned("0") == .Some("sub.api")
+    assert mw.pathname.groups.get_cloned("0") == .Some("items/99")
+
+    // 4. Escaped literals & braced groups.
+    let p_esc = UrlPattern.parse("https://example.com/literal\\:id/star\\*/{:ver(v[0-9]+)}?", .None)?
+    assert p_esc.test("https://example.com/literal:id/star*/")
+    assert p_esc.test("https://example.com/literal:id/star*/v2")
+    assert !p_esc.test("https://example.com/literal:id/star*/beta")
+
+    // 5. Base URL resolution & relative without base error.
+    let p_rel = UrlPattern.parse("/blog/:year(\\d{4})/:slug", .Some("https://blog.example.dev/2026/index.html"))?
+    assert p_rel.test("https://blog.example.dev/blog/2026/simd-url")
+    assert !p_rel.test("https://other.example.dev/blog/2026/simd-url")
+    assert (try UrlPattern.parse("/relative/no-base", .None)).is_err()
+
+    // 6. `from_init` API with query & hash matching and duplicate group rejection.
+    let p_init = UrlPattern.from_init(
+        .Some("https"),
+        .None,
+        .None,
+        .Some(":sub.example.com"),
+        .Some("443"),
+        .Some("/items/:id(\\d+)"),
+        .Some("sort=:order(asc|desc)"),
+        .Some("sec-:num(\\d+)"),
+    )?
+    let .Some(mi) = p_init.exec("https://shop.example.com/items/77?sort=desc#sec-3") else {
+        assert false
+        return
+    }
+    assert mi.hostname.groups.get_cloned("sub") == .Some("shop")
+    assert mi.pathname.groups.get_cloned("id") == .Some("77")
+    assert mi.search.groups.get_cloned("order") == .Some("desc")
+    assert mi.hash.groups.get_cloned("num") == .Some("3")
+    assert !p_init.test("https://shop.example.com/items/77?sort=random#sec-3")
+
+    assert (try UrlPattern.parse("https://example.com/:id/:id", .None)).is_err()
+}
+
+test "RFC 9111 HttpCache freshness, Cache-Control, Vary, conditional revalidation, and 304 merge" {
+    // 1. Cache-Control directive parsing.
+    let cc = CacheControl.parse("public, max-age=60, s-maxage=300, must-revalidate, immutable, stale-while-revalidate=30")
+    assert cc.is_public
+    assert cc.max_age == .Some(60u64)
+    assert cc.s_maxage == .Some(300u64)
+    assert cc.must_revalidate
+    assert cc.immutable
+    assert cc.stale_while_revalidate == .Some(30u64)
+    assert !cc.no_cache && !cc.no_store
+
+    // 2. Private cache max-age + ETag + Last-Modified + staleness + 304 merge.
+    let cache = HttpCache.new()
+    let url = "https://cdn.example.com/app.js"
+    let stored = cache.store(
+        "GET",
+        url,
+        200u16,
+        [("Accept-Encoding", "gzip")],
+        [
+            ("Content-Type", "application/javascript"),
+            ("Cache-Control", "max-age=60"),
+            ("ETag", "\"v1-abc\""),
+            ("Last-Modified", "Sat, 26 Dec 2026 00:00:00 GMT"),
+            ("Vary", "Accept-Encoding"),
+        ],
+        std.bytes.of_str("console.log('v1')"),
+        1000u64,
+    )
+    assert stored
+    assert cache.len() == 1u64
+
+    // Fresh at t=1030 (age 30 < 60).
+    match cache.lookup("GET", url, [("Accept-Encoding", "gzip")], 1030u64) {
+        .Fresh(e) => {
+            assert e.status == 200u16
+            assert e.body_text() == "console.log('v1')"
+            assert e.age_at(1030u64) == 30u64
+        }
+        _ => assert false
+    }
+
+    // Vary mismatch misses!
+    assert cache.lookup("GET", url, [("Accept-Encoding", "br")], 1030u64) == .Miss
+
+    // Store a second Vary variant for `br` — both variants coexist cleanly.
+    assert cache.store(
+        "GET",
+        url,
+        200u16,
+        [("Accept-Encoding", "br")],
+        [
+            ("Content-Type", "application/javascript"),
+            ("Cache-Control", "max-age=60"),
+            ("ETag", "\"v1-br\""),
+            ("Vary", "Accept-Encoding"),
+        ],
+        std.bytes.of_str("console.log('v1-br')"),
+        1030u64,
+    )
+    assert cache.len() == 2u64
+    match cache.lookup("GET", url, [("Accept-Encoding", "br")], 1040u64) {
+        .Fresh(e) => assert e.body_text() == "console.log('v1-br')"
+        _ => assert false
+    }
+
+    // Stale at t=1060 (age 60 >= 60) -> returns conditional revalidation headers.
+    match cache.lookup("GET", url, [("Accept-Encoding", "gzip")], 1060u64) {
+        .Stale { entry, conditional } => {
+            assert entry.etag == .Some("\"v1-abc\"")
+            assert conditional.if_none_match == .Some("\"v1-abc\"")
+            assert conditional.if_modified_since == .Some("Sat, 26 Dec 2026 00:00:00 GMT")
+            assert conditional.to_header_pairs().len() == 2u64
+        }
+        _ => assert false
+    }
+
+    // Merge 304 Not Modified: preserves original 200 status & body, refreshes max-age & ETag.
+    let .Some(merged) = cache.merge_not_modified(
+        url,
+        [("Accept-Encoding", "gzip")],
+        [
+            ("Cache-Control", "max-age=120"),
+            ("ETag", "\"v1-abc\""),
+            ("X-Revalidated", "yes"),
+        ],
+        1065u64,
+    ) else {
+        assert false
+        return
+    }
+    assert merged.status == 200u16
+    assert merged.body_text() == "console.log('v1')"
+    assert header_get(merged.headers, "content-type") == .Some("application/javascript")
+    assert header_get(merged.headers, "x-revalidated") == .Some("yes")
+
+    // Now fresh again at t=1100 (age 35 < 120)!
+    match cache.lookup("GET", url, [("Accept-Encoding", "gzip")], 1100u64) {
+        .Fresh(e) => assert e.body_text() == "console.log('v1')"
+        _ => assert false
+    }
+
+    // 3. `no-store` is never stored; `no-cache` always requires revalidation; `Vary: *` never matches.
+    assert !cache.store(
+        "GET",
+        "https://example.com/secret",
+        200u16,
+        [],
+        [("Cache-Control", "no-store, max-age=3600")],
+        std.bytes.of_str("secret"),
+        1000u64,
+    )
+    assert cache.lookup("GET", "https://example.com/secret", [], 1001u64) == .Miss
+
+    assert cache.store(
+        "GET",
+        "https://example.com/reval",
+        200u16,
+        [],
+        [("Cache-Control", "no-cache, max-age=3600"), ("ETag", "\"r1\"")],
+        std.bytes.of_str("data"),
+        1000u64,
+    )
+    assert cache.lookup("GET", "https://example.com/reval", [], 1001u64) is .Stale { .. }
+
+    assert cache.store(
+        "GET",
+        "https://example.com/vary-star",
+        200u16,
+        [],
+        [("Cache-Control", "max-age=3600"), ("Vary", "*")],
+        std.bytes.of_str("unmatchable"),
+        1000u64,
+    )
+    assert cache.lookup("GET", "https://example.com/vary-star", [], 1001u64) == .Miss
+
+    // 4. Shared cache honors `s-maxage` over `max-age` and rejects `private`.
+    let shared = HttpCache.shared()
+    assert !shared.store(
+        "GET",
+        "https://example.com/me",
+        200u16,
+        [],
+        [("Cache-Control", "private, max-age=60")],
+        std.bytes.of_str("user"),
+        1000u64,
+    )
+    assert shared.store(
+        "GET",
+        "https://example.com/feed",
+        200u16,
+        [],
+        [("Cache-Control", "public, max-age=10, s-maxage=120")],
+        std.bytes.of_str("feed"),
+        1000u64,
+    )
+    // At t=1050 (age 50): exceeds max-age (10) but within s-maxage (120) -> Fresh in shared cache!
+    assert shared.lookup("GET", "https://example.com/feed", [], 1050u64) is .Fresh(_)
+
+    // 5. Unsafe method invalidates cached entries for URL.
+    cache.invalidate_for_unsafe_method("POST", url)
+    assert cache.lookup("GET", url, [("Accept-Encoding", "gzip")], 1100u64) == .Miss
+}
+
+test "Fetch CORS preflight detection, response checks, credentials, and preflight validation" {
+    assert is_cors_safelisted_method("GET")
+    assert is_cors_safelisted_method("head")
+    assert is_cors_safelisted_method("POST")
+    assert !is_cors_safelisted_method("PUT")
+    assert !is_cors_safelisted_method("DELETE")
+
+    assert is_cors_safelisted_request_header("Accept", "application/json")
+    assert is_cors_safelisted_request_header("Accept-Language", "en-US,en;q=0.9")
+    assert is_cors_safelisted_request_header("Content-Type", "text/plain; charset=utf-8")
+    assert is_cors_safelisted_request_header("Content-Type", "application/x-www-form-urlencoded")
+    assert is_cors_safelisted_request_header("Range", "bytes=0-1023")
+    assert !is_cors_safelisted_request_header("Content-Type", "application/json")
+    assert !is_cors_safelisted_request_header("Authorization", "Bearer tok")
+    assert !is_cors_safelisted_request_header("X-Custom", "1")
+    assert !is_cors_safelisted_request_header("Range", "bytes=100-50")
+
+    let same_u = Url.parse("https://app.example.com/api/data")?
+    let cross_u = Url.parse("https://api.other.com/v1/items")?
+
+    // Same-origin never needs CORS preflight even for DELETE + Authorization.
+    assert !needs_cors_preflight("DELETE", [("Authorization", "Bearer x")], "https://app.example.com", same_u)
+    // Simple cross-origin GET/POST needs no preflight.
+    assert !needs_cors_preflight("GET", [("Accept", "text/html")], "https://app.example.com", cross_u)
+    assert !needs_cors_preflight("POST", [("Content-Type", "text/plain")], "https://app.example.com", cross_u)
+    // Non-safelisted method or header triggers preflight.
+    assert needs_cors_preflight("PUT", [], "https://app.example.com", cross_u)
+    assert needs_cors_preflight("POST", [("Content-Type", "application/json")], "https://app.example.com", cross_u)
+
+    // Response checks: wildcard allowed without credentials, forbidden WITH credentials.
+    assert check_cors_response(
+        "https://app.example.com",
+        false,
+        [("Access-Control-Allow-Origin", "*")],
+    ) == .Allowed
+    assert !check_cors_response(
+        "https://app.example.com",
+        true,
+        [("Access-Control-Allow-Origin", "*"), ("Access-Control-Allow-Credentials", "true")],
+    ).is_allowed()
+    assert check_cors_response(
+        "https://app.example.com",
+        true,
+        [
+            ("Access-Control-Allow-Origin", "https://app.example.com"),
+            ("Access-Control-Allow-Credentials", "true"),
+        ],
+    ) == .Allowed
+    assert !check_cors_response(
+        "https://app.example.com",
+        true,
+        [("Access-Control-Allow-Origin", "https://app.example.com")],
+    ).is_allowed()
+
+    // Preflight response checks: `*` allows custom headers EXCEPT `Authorization`!
+    let preflight_hdrs: Vec<(str, str)> = [
+        ("Access-Control-Allow-Origin", "*"),
+        ("Access-Control-Allow-Methods", "GET, PUT, DELETE"),
+        ("Access-Control-Allow-Headers", "*"),
+        ("Access-Control-Max-Age", "600"),
+    ]
+    assert check_cors_preflight_response(
+        "https://app.example.com",
+        "PUT",
+        ["content-type", "x-request-id"],
+        false,
+        204u16,
+        preflight_hdrs,
+    ) == .Allowed
+    assert !check_cors_preflight_response(
+        "https://app.example.com",
+        "PUT",
+        ["authorization"],
+        false,
+        204u16,
+        preflight_hdrs,
+    ).is_allowed()
+    assert !check_cors_preflight_response(
+        "https://app.example.com",
+        "PATCH",
+        [],
+        false,
+        204u16,
+        preflight_hdrs,
+    ).is_allowed()
+    assert cors_preflight_max_age(preflight_hdrs) == .Some(600u64)
+}
+
+test "CSP Level 3 directive parsing, fallback chain, nonces, schemes, host wildcards, and inline checks" {
+    let hdr = "default-src 'self'; script-src 'self' 'nonce-abc123' https://*.cdn.example.com:8443/js/; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'none'; base-uri 'self'; upgrade-insecure-requests; script-src 'unsafe-inline'"
+    let p = CspPolicy.parse(hdr)
+
+    assert p.upgrade_insecure_requests
+    assert p.has_directive("default-src")
+    assert p.has_directive("script-src")
+
+    // Duplicate `script-src` later in header was ignored per CSP3 §2.2.1.
+    assert !p.allows_inline("script-src", .None, .None)
+    assert p.allows_inline("script-src", .Some("abc123"), .None)
+    assert p.allows_inline("style-src", .None, .None)
+    assert !p.allows_eval()
+
+    let orig = "https://app.example.com"
+    // `'self'` & fallback to `default-src` (e.g. `font-src` -> `default-src`).
+    assert p.allows("font-src", "https://app.example.com/fonts/inter.woff2", orig, .None)
+    assert p.allows("font-src", "/fonts/inter.woff2", orig, .None)
+    assert !p.allows("font-src", "https://evil.example.net/fonts/inter.woff2", orig, .None)
+
+    // `script-src-elem` falls back to `script-src`; host wildcard + port + path prefix.
+    assert p.allows("script-src-elem", "https://eu.cdn.example.com:8443/js/bundle.js", orig, .None)
+    assert !p.allows("script-src-elem", "https://cdn.example.com:8443/js/bundle.js", orig, .None)
+    assert !p.allows("script-src-elem", "https://eu.cdn.example.com:9000/js/bundle.js", orig, .None)
+    assert !p.allows("script-src-elem", "https://eu.cdn.example.com:8443/css/a.css", orig, .None)
+    // Valid nonce overrides host restriction for script loads.
+    assert p.allows("script-src", "https://third-party.example.org/sdk.js", orig, .Some("abc123"))
+
+    // `img-src` allows `data:` and `https:` schemes, blocks `http:`.
+    assert p.allows("img-src", "data:image/png;base64,AAAA", orig, .None)
+    assert p.allows("img-src", "https://images.other.org/pic.webp", orig, .None)
+    assert !p.allows("img-src", "http://images.other.org/pic.webp", orig, .None)
+
+    // `connect-src 'none'` blocks even same-origin.
+    assert !p.allows("connect-src", "https://app.example.com/api", orig, .None)
+
+    // Non-fetch directive `form-action` does NOT fall back to `default-src` -> allowed when omitted.
+    assert p.allows("form-action", "https://payments.other.com/checkout", orig, .None)
+    // `base-uri 'self'` blocks cross-origin base.
+    assert !p.allows("base-uri", "https://evil.example.net/", orig, .None)
+
+    // Wildcard `*` allows network schemes but blocks `data:` and `blob:`.
+    let p_star = CspPolicy.parse("img-src *")
+    assert p_star.allows("img-src", "https://any.example.org/a.png", orig, .None)
+    assert !p_star.allows("img-src", "data:image/svg+xml,<svg/>", orig, .None)
+
+    // `'unsafe-inline'` ignored when a nonce or hash is also present in the same directive.
+    let p_mixed = CspPolicy.parse("script-src 'unsafe-inline' 'nonce-xyz' 'sha256-deadbeef'")
+    assert !p_mixed.allows_inline("script-src", .None, .None)
+    assert p_mixed.allows_inline("script-src", .Some("xyz"), .None)
+    assert p_mixed.allows_inline("script-src", .None, .Some("sha256-deadbeef"))
+
+    // Multiple policies intersected: BOTH must allow.
+    let policies = CspPolicy.parse_multiple([
+        "script-src 'self' https://a.example.com https://b.example.com",
+        "script-src 'self' https://a.example.com",
+    ])
+    assert CspPolicy.allows_all(policies, "script-src", "https://a.example.com/x.js", orig, .None)
+    assert !CspPolicy.allows_all(policies, "script-src", "https://b.example.com/x.js", orig, .None)
+}
+
+// ============================================================================
+// Wave 5B Benchmarks (`blood bench pkg/web-cap -k bench_url_ --samples 5`)
+// ============================================================================
+
+pub fn bench_url_parse_1000(mut b: std.perf.Bencher) -> u64 {
+    let corpus: Vec<str> = [
+        "https://example.com/api/v2/users/profile?include=roles,teams&lang=en-US#summary",
+        "http://cdn.assets.example.org:8080/static/js/bundle.9f8a7b6c.min.js",
+        "HTTPS://Docs.Example.COM:443/guide/getting-started/installation.html#linux",
+        "https://en.wikipedia.org/wiki/SIMD#Instruction_sets",
+        "wss://realtime.chat.example.net/v1/stream?token=abcdef0123456789&room=general",
+        "http://example.com:80/index.html",
+        "https://sub.domain.co.uk/products/item-12345?color=blue&size=large&ref=homepage",
+        "https://api.github.com/repos/anomalyco/blood/pulls?state=open&per_page=50&page=2",
+        "ftp://files.mirror.example.edu:21/pub/releases/latest/checksums.txt",
+        "https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap",
+        "http://127.0.0.1:3000/dashboard/metrics/cpu?window=5m",
+        "https://search.example.com/results?q=hello+world%20simd&sort=relevance&offset=20",
+        "https://news.ycombinator.com/item?id=42000001",
+        "https://blog.example.dev/2026/12/26/zero-unsafe-simd-web-engine/#benchmarks",
+        "http://[::1]:8080/healthz",
+        "https://user:pass@vault.example.internal/secrets/v1/keys?format=json",
+        "https://cdn.jsdelivr.net/npm/react@19.0.0/umd/react.production.min.js",
+        "https://storage.googleapis.com/bucket-prod-01/assets/hero-banner-2026.avif",
+        "https://registry.npmjs.org/@scope/package-name/-/package-name-1.2.3.tgz",
+        "https://developer.mozilla.org/en-US/docs/Web/API/URLPattern/exec#return_value",
+    ]
+    // 20 URLs * 50 rounds = 1,000 URL parses per iteration.
+    let total_bytes: u64 = 0u64
+    for i in 0..corpus.len() {
+        total_bytes += corpus[i].len()
+    }
+    b.set_bytes_per_iter(total_bytes * 50u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        for _ in 0..50 {
+            for i in 0..corpus.len() {
+                if (try Url.parse(corpus[i])).ok() is .Some(u) {
+                    acc = acc.wrapping_add(u.host.len().wrapping_add(u.path.len()))
+                }
+            }
+        }
+    }
+    acc
+}
+
+pub fn bench_url_percent_encode_4kb(mut b: std.perf.Bencher) -> u64 {
+    // 64 bytes per block * 64 repeats = 4,096 bytes (realistic query/component payload).
+    let block = "https://example.com/search?q=blood lang simd&tag=v1.0/café#top! "
+    let payload = bench_build_str("", block, "", 64u64)
+    b.set_bytes_per_iter(payload.len())
+    let acc: u64 = 0u64
+    while b.step() {
+        let enc = utf8_percent_encode(payload, .Component)
+        acc = acc.wrapping_add(enc.len())
+    }
+    acc
+}
+
+pub fn bench_url_pattern_match_1000(mut b: std.perf.Bencher) -> u64 {
+    let p_api = (try UrlPattern.parse("https://api.example.com/v1/users/:id(\\d+)/posts/:slug", .None)).ok()
+    let p_cdn = (try UrlPattern.parse("https://*.cdn.example.com/assets/:path+", .None)).ok()
+    let urls: Vec<str> = [
+        "https://api.example.com/v1/users/42001/posts/zero-unsafe-simd",
+        "https://api.example.com/v1/users/998877/posts/blood-web-engine?lang=en",
+        "https://api.example.com/v1/users/notanumber/posts/fail",
+        "https://eu.cdn.example.com/assets/js/vendor/runtime.min.js",
+        "https://us.cdn.example.com/assets/css/theme/dark.css",
+        "https://other.example.org/v1/users/123/posts/miss",
+        "https://api.example.com/v1/users/7/posts/url-pattern-fast#sec",
+        "https://ap.cdn.example.com/assets/img/logo.svg",
+        "https://api.example.com/v1/users/555/posts/rfc9111-cache",
+        "https://cdn.example.com/wrong/path",
+    ]
+    let total_bytes: u64 = 0u64
+    for i in 0..urls.len() {
+        total_bytes += urls[i].len()
+    }
+    // 10 URLs * 100 rounds = 1,000 pattern matches per iteration.
+    b.set_bytes_per_iter(total_bytes * 100u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        if p_api is .Some(pa) {
+            if p_cdn is .Some(pc) {
+                for _ in 0..100 {
+                    for i in 0..urls.len() {
+                        if pa.test(urls[i]) {
+                            acc = acc.wrapping_add(1u64)
+                        } else if pc.test(urls[i]) {
+                            acc = acc.wrapping_add(2u64)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    acc
+}
