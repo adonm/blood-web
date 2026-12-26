@@ -7,7 +7,7 @@ priv fn write_stdout(s: str) needs { std.sys.Stdio } {
 }
 
 priv fn usage_text() -> str {
-    "wpt_runner CLI:\n  --dump [text|json] <file>\n  --paint [--light] <file>\n  --js-file <file...> [--js-prelude <path>]"
+    "wpt_runner CLI:\n  --dump [text|json] [--wpt-root <dir>] [--doc-url <url>] <file>\n  --paint [--light] <file>\n  --js-file <file...> [--js-prelude <path>]"
 }
 
 priv fn strip_file_scheme(raw: str) -> str {
@@ -108,6 +108,7 @@ priv enum ScriptPhase {
     Immediate
     Async
     Defer
+    HarnessTail
 }
 
 priv struct PlannedScript {
@@ -122,6 +123,7 @@ priv fn plan_scripts(dom: html.Arena) -> Vec<PlannedScript> {
     let immediate: Vec<PlannedScript> = []
     let async_list: Vec<PlannedScript> = []
     let defer_list: Vec<PlannedScript> = []
+    let tail_list: Vec<PlannedScript> = []
     let order = dom_preorder_ids(dom)
     for id in order {
         if dom.nodes[id.index()].kind is .Element(el) {
@@ -139,10 +141,16 @@ priv fn plan_scripts(dom: html.Arena) -> Vec<PlannedScript> {
             let is_module = web_cap.eq_ignore_ascii_case(base, "module")
             let has_async = el.attr("async").is_some()
             let has_defer = el.attr("defer").is_some()
+            let is_harness_tail = match el.attr("id") {
+                .Some(sid) => sid == "__wpt_lifecycle__" || sid == "__wpt_epilogue__"
+                .None => false
+            }
             if el.attr("src") is .Some(raw_src) {
                 let trimmed = raw_src.trim()
                 if trimmed.is_empty() { continue }
-                let phase = if is_module {
+                let phase = if is_harness_tail {
+                    ScriptPhase.HarnessTail
+                } else if is_module {
                     if has_async { ScriptPhase.Async } else { ScriptPhase.Defer }
                 } else if has_async {
                     ScriptPhase.Async
@@ -156,11 +164,14 @@ priv fn plan_scripts(dom: html.Arena) -> Vec<PlannedScript> {
                     .Immediate => immediate.push(move item)
                     .Async => async_list.push(move item)
                     .Defer => defer_list.push(move item)
+                    .HarnessTail => tail_list.push(move item)
                 }
             } else {
                 let body = dom.text_content(id)
                 if body.trim().is_empty() { continue }
-                let phase = if is_module {
+                let phase = if is_harness_tail {
+                    ScriptPhase.HarnessTail
+                } else if is_module {
                     if has_async { ScriptPhase.Async } else { ScriptPhase.Defer }
                 } else {
                     ScriptPhase.Immediate
@@ -170,6 +181,7 @@ priv fn plan_scripts(dom: html.Arena) -> Vec<PlannedScript> {
                     .Immediate => immediate.push(move item)
                     .Async => async_list.push(move item)
                     .Defer => defer_list.push(move item)
+                    .HarnessTail => tail_list.push(move item)
                 }
             }
         }
@@ -178,6 +190,7 @@ priv fn plan_scripts(dom: html.Arena) -> Vec<PlannedScript> {
     for s in move immediate { out.push(move s) }
     for s in move async_list { out.push(move s) }
     for s in move defer_list { out.push(move s) }
+    for s in move tail_list { out.push(move s) }
     out
 }
 
@@ -191,8 +204,29 @@ priv fn find_script_dom_index(dom: html.Arena, target: html.NodeId) -> Option<u6
     .None
 }
 
-priv fn read_local_url(url: web_cap.Url) -> Option<str> needs { std.sys.Fs } {
+priv fn strip_leading_slashes(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == '/' {
+        i += 1
+    }
+    if i == 0 { return s.clone() }
+    let v: view str = s[i..s.len()]
+    v.to_owned()
+}
+
+priv fn read_local_url_with_root(url: web_cap.Url, wpt_root: str) -> Option<str> needs { std.sys.Fs } {
     if url.scheme != "file" { return .None }
+    if !wpt_root.is_empty() && url.path.starts_with("/") && !url.path.starts_with(wpt_root) {
+        let rel = strip_leading_slashes(url.path)
+        let cand = std.path.normalize(std.path.join(wpt_root, rel))
+        let root_res: Result<str, str> = try { .Ok(std.sys.Fs.read_text(cand)?) } catch {
+            std.sys.IoError { .. } => .Err("io")
+            std.Malformed { .. } => .Err("utf8")
+        }
+        if root_res is .Ok(txt) {
+            return .Some(move txt)
+        }
+    }
     let res: Result<str, str> = try { .Ok(std.sys.Fs.read_text(url.path)?) } catch {
         std.sys.IoError { .. } => .Err("io")
         std.Malformed { .. } => .Err("utf8")
@@ -200,12 +234,12 @@ priv fn read_local_url(url: web_cap.Url) -> Option<str> needs { std.sys.Fs } {
     res.ok()
 }
 
-priv fn load_local_stylesheets(base_url: web_cap.Url, dom: html.Arena) -> Vec<str> needs { std.sys.Fs } {
+priv fn load_local_stylesheets(base_url: web_cap.Url, wpt_root: str, dom: html.Arena) -> Vec<str> needs { std.sys.Fs } {
     let hrefs = dom.stylesheet_links()
     let sheets: Vec<str> = []
     for h in hrefs {
         if (try base_url.resolve(h)).ok() is .Some(css_url) {
-            if read_local_url(css_url) is .Some(body) {
+            if read_local_url_with_root(css_url, wpt_root) is .Some(body) {
                 if !body.is_empty() {
                     sheets.push(move body)
                 }
@@ -215,7 +249,7 @@ priv fn load_local_stylesheets(base_url: web_cap.Url, dom: html.Arena) -> Vec<st
     sheets
 }
 
-priv layer LocalFileFetch(base_url: web_cap.Url): js.Fetch needs { std.sys.Fs } {
+priv layer LocalFileFetch(base_url: web_cap.Url, wpt_root: str): js.Fetch needs { std.sys.Fs } {
     fn fetch(url: str, method: str, body: str) -> js.FetchReply fails { js.Error } {
         let _ = body
         let norm_method = web_cap.to_ascii_lower(method.trim())
@@ -229,7 +263,7 @@ priv layer LocalFileFetch(base_url: web_cap.Url): js.Fetch needs { std.sys.Fs } 
         if resolved.scheme != "file" {
             fail js.Error.Runtime("fetch offline: non-file URL `$url`")
         }
-        let txt_opt = read_local_url(resolved)
+        let txt_opt = read_local_url_with_root(resolved, wpt_root)
         let .Some(txt) = move txt_opt else {
             fail js.Error.Runtime("fetch: cannot read `${resolved.path}`")
         }
@@ -246,6 +280,7 @@ priv layer LocalFileFetch(base_url: web_cap.Url): js.Fetch needs { std.sys.Fs } 
 priv fn run_scripts(
     mut dom: html.Arena,
     url: web_cap.Url,
+    wpt_root: str,
 ) -> (u64, Vec<str>, Vec<str>) needs { std.sys.Fs } {
     let plan = plan_scripts(dom)
     if plan.is_empty() {
@@ -254,14 +289,16 @@ priv fn run_scripts(
     let js_errors: Vec<str> = []
     let vm = js.Vm.new()
     vm.max_instructions = 100_000_000
+    vm.viewport_width = 800.0
+    vm.viewport_height = 600.0
     vm.set_user_agent("Vixen/0.9 (Blood)")
     vm.set_location(url.to_string())
-    provide { LocalFileFetch(url) } {
+    provide { LocalFileFetch(url, wpt_root) } {
         let mod_idx: u64 = 0
         for item in plan {
             let code_opt: Option<str> = match item.src {
                 .Some(raw_src) => match (try url.resolve(raw_src)).ok() {
-                    .Some(resolved) => read_local_url(resolved)
+                    .Some(resolved) => read_local_url_with_root(resolved, wpt_root)
                     .None => .None
                 }
                 .None => .Some(item.inline_code.clone())
@@ -319,8 +356,15 @@ priv fn run_scripts(
     (vm.instructions, vm.console_logs.clone(), js_errors)
 }
 
-priv fn run_dump_cli(fmt: str, target: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let path = strip_file_scheme(target)
+priv struct DumpCliOpts {
+    fmt: str
+    target: str
+    wpt_root: str
+    doc_url: str
+}
+
+priv fn run_dump_cli(opts: DumpCliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = strip_file_scheme(opts.target)
     let raw_res: Result<str, str> = try { .Ok(std.sys.Fs.read_text(path)?) } catch {
         std.sys.IoError { .. } => .Err("wpt_runner: cannot read `$path`")
         std.Malformed { .. } => .Err("wpt_runner: invalid UTF-8 in `$path`")
@@ -329,21 +373,25 @@ priv fn run_dump_cli(fmt: str, target: str) -> u8 needs { std.sys.Fs, std.sys.St
         .Ok(s) => s
         .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
     }
-    let url = target_url(target)
+    let url = if !opts.doc_url.is_empty() {
+        target_url(opts.doc_url)
+    } else {
+        target_url(opts.target)
+    }
     let dom = html.parse_html(markup)
-    let (js_insns, js_logs, js_errors) = run_scripts(mut dom, url)
-    let sheets = load_local_stylesheets(url, dom)
+    let (js_insns, js_logs, js_errors) = run_scripts(mut dom, url, opts.wpt_root)
+    let sheets = load_local_stylesheets(url, opts.wpt_root, dom)
     let palette = css.Palette.dark()
-    let media = css.MediaContext { viewport_width: 900.0, dark_mode: true }
+    let media = css.MediaContext { viewport_width: 800.0, viewport_height: 600.0, dark_mode: true }
     let styles = css.resolve_styles_with_context(dom, sheets, palette, media)
     let doc = layout.build_display_doc_with_metrics(
         dom,
         styles,
         url.to_std_url(),
-        900.0,
+        800.0,
         layout.FontMetricsSpec {},
     )
-    if fmt == "json" {
+    if opts.fmt == "json" {
         let json = inject_js_telemetry_json(doc.dump_json(), js_insns, js_logs, js_errors)
         write_stdout("$json\n")
     } else {
@@ -364,8 +412,8 @@ priv fn run_paint_cli(target: str, light_mode: bool) -> u8 needs { std.sys.Fs, s
     }
     let url = target_url(target)
     let dom = html.parse_html(markup)
-    let _ = run_scripts(mut dom, url)
-    let sheets = load_local_stylesheets(url, dom)
+    let _ = run_scripts(mut dom, url, "")
+    let sheets = load_local_stylesheets(url, "", dom)
     let palette = if light_mode { w3c_light_palette() } else { css.Palette.dark() }
     let media = css.MediaContext { viewport_width: 900.0, dark_mode: !light_mode }
     let styles = css.resolve_styles_with_context(dom, sheets, palette, media)
@@ -463,13 +511,33 @@ pub fn main() -> u8 {
             return run_paint_cli(target, light)
         }
         if cmd == "--dump" {
-            if args.len() == 2 {
-                return run_dump_cli("text", args[1])
+            let fmt = "text"
+            let fmt_set = false
+            let wpt_root = ""
+            let doc_url = ""
+            let target = ""
+            let i: u64 = 1
+            while i < args.len() {
+                let a = args[i]
+                if a == "--wpt-root" {
+                    if i + 1 >= args.len() { return 2u8 }
+                    wpt_root = args[i + 1].clone()
+                    i += 2
+                } else if a == "--doc-url" {
+                    if i + 1 >= args.len() { return 2u8 }
+                    doc_url = args[i + 1].clone()
+                    i += 2
+                } else if !fmt_set && target.is_empty() && (a == "text" || a == "json") {
+                    fmt = a.clone()
+                    fmt_set = true
+                    i += 1
+                } else {
+                    target = a.clone()
+                    i += 1
+                }
             }
-            if args.len() >= 3 {
-                return run_dump_cli(args[1], args[2])
-            }
-            return 2u8
+            if target.is_empty() { return 2u8 }
+            return run_dump_cli(DumpCliOpts { fmt, target, wpt_root, doc_url })
         }
         1u8
     }
