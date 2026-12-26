@@ -1,0 +1,2466 @@
+namespace wasm
+
+// ---------------------------------------------------------------------------
+// Runtime instance & call frame
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum FuncTarget {
+    Host(u32),
+    Local(u32),
+}
+
+pub struct Instance {
+    pub module: CompiledModule
+    pub func_targets: Vec<FuncTarget>
+    pub table_addrs: Vec<u32>
+    pub mem_addrs: Vec<u32>
+    pub global_addrs: Vec<u32>
+    pub dropped_elems: Vec<bool>
+    pub dropped_datas: Vec<bool>
+    pub export_map: Map<str, (ExportKind, u32)>
+}
+
+@derive(Copy)
+priv struct CallFrame {
+    priv local_func_idx: u32
+    priv pc: u32
+    priv s_locals: u64
+    priv v_locals: u64
+    priv sp_base: u64
+    priv vsp_base: u64
+}
+
+// ---------------------------------------------------------------------------
+// Instantiation & linking
+// ---------------------------------------------------------------------------
+
+priv fn eval_init_expr(expr: InitExpr, store: Store, global_addrs: [u32]) -> Val {
+    match expr {
+        .I32Const(v) => .I32(v),
+        .I64Const(v) => .I64(v),
+        .F32Const(bits) => .F32(std.f32.from_bits(bits)),
+        .F64Const(bits) => .F64(std.f64.from_bits(bits)),
+        .V128Const(v) => .V128(v),
+        .RefNull(rt) => match rt {
+            .FuncRef => .FuncRef(.None),
+            _ => .ExternRef(.None),
+        },
+        .RefFunc(fidx) => .FuncRef(.Some(fidx)),
+        .GlobalGet(gidx) => {
+            let addr = global_addrs[gidx.to_u64()]
+            store.globals[addr.to_u64()].get()
+        },
+    }
+}
+
+priv fn check_limits_compatible(actual_min: u32, actual_max: Option<u32>, req: Limits) fails { Error } {
+    if actual_min < req.min {
+        fail .Link("imported entity size smaller than required minimum")
+    }
+    if req.max is .Some(rmax) {
+        match actual_max {
+            .Some(amax) => if amax > rmax {
+                fail .Link("imported entity maximum exceeds required maximum")
+            },
+            .None => fail .Link("imported entity lacks required maximum"),
+        }
+    }
+}
+
+/// Instantiates a validated `CompiledModule` in `store` with the given `imports`
+/// and runs its `start` function (if any) using a custom stateful host dispatcher.
+pub fn instantiate_with_host(
+    mut store: Store,
+    move module: CompiledModule,
+    move imports: Vec<HostImport>,
+    host: (mut Store, u32, [Val]) -> Result<Vec<Val>, Error> from {},
+) -> Instance fails { Error } {
+    let func_targets: Vec<FuncTarget> = []
+    let table_addrs: Vec<u32> = []
+    let mem_addrs: Vec<u32> = []
+    let global_addrs: Vec<u32> = []
+
+    let used = Vec.filled(imports.len(), false)
+
+    for req in module.imports {
+        let found: Option<u64> = .None
+        for i in 0..imports.len() {
+            if !used[i] && imports[i].module == req.module && imports[i].name == req.name {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else {
+            fail .Link("missing import: ${req.module}.${req.name}")
+        }
+        used[idx] = true
+
+        match (req.desc, imports[idx].val) {
+            (.Func(tidx), .Func(hf)) => {
+                let want_ty = module.types[tidx.to_u64()]
+                if hf.ty != want_ty {
+                    fail .Link("imported function signature mismatch: ${req.module}.${req.name}")
+                }
+                let hidx = store.host_funcs.len().to_u32()
+                store.host_funcs.push(HostFunc { ty: hf.ty.clone(), kind: hf.kind })
+                func_targets.push(.Host(hidx))
+            },
+            (.Table(tt), .Table(taddr)) => {
+                if taddr.to_u64() >= store.tables.len() {
+                    fail .Link("invalid imported table address")
+                }
+                let tbl = store.tables[taddr.to_u64()]
+                if tbl.elem_type != tt.elem_type {
+                    fail .Link("imported table element type mismatch")
+                }
+                check_limits_compatible(tbl.size(), tbl.max, tt.limits)?
+                table_addrs.push(taddr)
+            },
+            (.Mem(mt), .Memory(maddr)) => {
+                if maddr.to_u64() >= store.memories.len() {
+                    fail .Link("invalid imported memory address")
+                }
+                let mem = store.memories[maddr.to_u64()]
+                check_limits_compatible(mem.page_count(), mem.max_pages, mt.limits)?
+                mem_addrs.push(maddr)
+            },
+            (.Global(gt), .Global(gaddr)) => {
+                if gaddr.to_u64() >= store.globals.len() {
+                    fail .Link("invalid imported global address")
+                }
+                let g = store.globals[gaddr.to_u64()]
+                if g.ty != gt {
+                    fail .Link("imported global type mismatch")
+                }
+                global_addrs.push(gaddr)
+            },
+            _ => fail .Link("import kind mismatch: ${req.module}.${req.name}"),
+        }
+    }
+
+    for i in 0..module.compiled_funcs.len() {
+        func_targets.push(.Local(i.to_u32()))
+    }
+    for tt in module.tables {
+        let addr = store.add_table(move Table.new(tt))
+        table_addrs.push(addr)
+    }
+    for mt in module.memories {
+        let mem = Memory.new(mt.limits.min, mt.limits.max)?
+        let addr = store.add_memory(move mem)
+        mem_addrs.push(addr)
+    }
+    for gd in module.globals {
+        let init_val = eval_init_expr(gd.init, store, global_addrs)
+        let addr = store.add_global(Global.new(gd.ty, init_val))
+        global_addrs.push(addr)
+    }
+
+    let dropped_elems = Vec.filled(module.elems.len(), false)
+    for i in 0..module.elems.len() {
+        let seg = module.elems[i]
+        match seg.mode {
+            .Active { table_idx, offset } => {
+                let off_val = eval_init_expr(offset, store, global_addrs)
+                let .I32(off_i32) = off_val else {
+                    fail .Trap("element offset must be i32")
+                }
+                let off_u64 = off_i32.cast_unsigned().to_u64()
+                let taddr = table_addrs[table_idx.to_u64()].to_u64()
+                let count = seg.items.len()
+                if off_u64 + count > store.tables[taddr].elements.len() {
+                    fail .Trap("out of bounds table access during instantiation")
+                }
+                for j in 0..count {
+                    let item_v = eval_init_expr(seg.items[j], store, global_addrs)
+                    store.tables[taddr].elements[off_u64 + j] = item_v.to_raw_scalar()
+                }
+                dropped_elems[i] = true
+            },
+            .Declarative => dropped_elems[i] = true,
+            .Passive => (),
+        }
+    }
+
+    let dropped_datas = Vec.filled(module.datas.len(), false)
+    for i in 0..module.datas.len() {
+        let seg = module.datas[i]
+        if seg.mode is .Active { mem_idx, offset } {
+            let off_val = eval_init_expr(offset, store, global_addrs)
+            let .I32(off_i32) = off_val else {
+                fail .Trap("data offset must be i32")
+            }
+            let off_u64 = off_i32.cast_unsigned().to_u64()
+            let maddr = mem_addrs[mem_idx.to_u64()].to_u64()
+            let dlen = seg.bytes.len()
+            if off_u64 + dlen > store.memories[maddr].data.len() {
+                fail .Trap("out of bounds memory access during instantiation")
+            }
+            if dlen > 0 {
+                store.memories[maddr].data.copy_from_slice(off_u64, seg.bytes, 0, dlen)
+            }
+            dropped_datas[i] = true
+        }
+    }
+
+    let export_map: Map<str, (ExportKind, u32)> = Map.new()
+    for exp in module.exports {
+        export_map.insert(exp.name.clone(), (exp.kind, exp.idx))
+    }
+
+    let start_fn = module.start
+    let inst = Instance {
+        module: move module,
+        func_targets: move func_targets,
+        table_addrs: move table_addrs,
+        mem_addrs: move mem_addrs,
+        global_addrs: move global_addrs,
+        dropped_elems: move dropped_elems,
+        dropped_datas: move dropped_datas,
+        export_map: move export_map,
+    }
+
+    if start_fn is .Some(sidx) {
+        let _ = inst.call_func_idx_with_host(mut store, sidx, [], host)?
+    }
+    inst
+}
+
+/// Instantiates a validated `CompiledModule` in `store` with the given `imports`.
+pub fn instantiate(
+    mut store: Store,
+    move module: CompiledModule,
+    move imports: Vec<HostImport>,
+) -> Instance fails { Error } {
+    instantiate_with_host(mut store, move module, move imports) { _, hid, _ =>
+        .Err(.Host("no host dispatcher registered for host_id $hid"))
+    }?
+}
+
+// ---------------------------------------------------------------------------
+// Instance export & inspection helpers
+// ---------------------------------------------------------------------------
+
+pub fn Instance.memory_addr(inst: Instance, name: str) -> Option<u32> {
+    let .Some(entry) = inst.export_map.get_cloned(name) else { return .None }
+    if entry.0 is .Mem {
+        .Some(inst.mem_addrs[entry.1.to_u64()])
+    } else {
+        .None
+    }
+}
+
+pub fn Instance.table_addr(inst: Instance, name: str) -> Option<u32> {
+    let .Some(entry) = inst.export_map.get_cloned(name) else { return .None }
+    if entry.0 is .Table {
+        .Some(inst.table_addrs[entry.1.to_u64()])
+    } else {
+        .None
+    }
+}
+
+pub fn Instance.global_addr(inst: Instance, name: str) -> Option<u32> {
+    let .Some(entry) = inst.export_map.get_cloned(name) else { return .None }
+    if entry.0 is .Global {
+        .Some(inst.global_addrs[entry.1.to_u64()])
+    } else {
+        .None
+    }
+}
+
+pub fn Instance.func_idx(inst: Instance, name: str) -> Option<u32> {
+    let .Some(entry) = inst.export_map.get_cloned(name) else { return .None }
+    if entry.0 is .Func { .Some(entry.1) } else { .None }
+}
+
+pub fn Instance.call(mut inst: Instance, mut store: Store, name: str, args: [Val]) -> Vec<Val> fails { Error } {
+    inst.call_with_host(mut store, name, args) { _, hid, _ =>
+        .Err(.Host("no host dispatcher registered for host_id $hid"))
+    }?
+}
+
+pub fn Instance.call_with_host(
+    mut inst: Instance,
+    mut store: Store,
+    name: str,
+    args: [Val],
+    host: (mut Store, u32, [Val]) -> Result<Vec<Val>, Error> from {},
+) -> Vec<Val> fails { Error } {
+    let .Some(fidx) = inst.func_idx(name) else {
+        fail .Link("exported function not found: $name")
+    }
+    inst.call_func_idx_with_host(mut store, fidx, args, host)?
+}
+
+// ---------------------------------------------------------------------------
+// Stack & numeric helpers
+// ---------------------------------------------------------------------------
+
+priv fn ensure_scalar_cap(mut stack: Vec<u64>, need: u64) {
+    if need > stack.len() {
+        let extra = need - stack.len()
+        stack.reserve(extra)
+        for _ in 0..extra {
+            stack.push(0)
+        }
+    }
+}
+
+priv fn ensure_v128_cap(mut vstack: Vec<V128>, need: u64) {
+    if need > vstack.len() {
+        let extra = need - vstack.len()
+        vstack.reserve(extra)
+        for _ in 0..extra {
+            vstack.push(V128.zero())
+        }
+    }
+}
+
+priv fn check_mem_bounds(mem: [u8], base_u32: u32, offset: u32, width: u64) -> u64 fails { Error } {
+    let ea = base_u32.to_u64() + offset.to_u64()
+    if ea + width > mem.len() {
+        fail .Trap("out of bounds memory access")
+    }
+    ea
+}
+
+// Trapping float-to-int conversions (exact WebAssembly bounds)
+
+priv fn trunc_f32_s_i32(x: f32) -> i32 fails { Error } {
+    if x.is_nan() { fail .Trap("invalid conversion to integer") }
+    if x < -2147483648.0f32 || x >= 2147483648.0f32 {
+        fail .Trap("integer overflow")
+    }
+    x.trunc().to_i32()
+}
+
+priv fn trunc_f32_u_i32(x: f32) -> u32 fails { Error } {
+    if x.is_nan() { fail .Trap("invalid conversion to integer") }
+    if x <= -1.0f32 || x >= 4294967296.0f32 {
+        fail .Trap("integer overflow")
+    }
+    x.trunc().to_u32()
+}
+
+priv fn trunc_f64_s_i32(x: f64) -> i32 fails { Error } {
+    if x.is_nan() { fail .Trap("invalid conversion to integer") }
+    if x <= -2147483649.0 || x >= 2147483648.0 {
+        fail .Trap("integer overflow")
+    }
+    x.trunc().to_i32()
+}
+
+priv fn trunc_f64_u_i32(x: f64) -> u32 fails { Error } {
+    if x.is_nan() { fail .Trap("invalid conversion to integer") }
+    if x <= -1.0 || x >= 4294967296.0 {
+        fail .Trap("integer overflow")
+    }
+    x.trunc().to_u32()
+}
+
+priv fn trunc_f32_s_i64(x: f32) -> i64 fails { Error } {
+    if x.is_nan() { fail .Trap("invalid conversion to integer") }
+    if x < -9223372036854775808.0f32 || x >= 9223372036854775808.0f32 {
+        fail .Trap("integer overflow")
+    }
+    x.trunc().to_i64()
+}
+
+priv fn trunc_f32_u_i64(x: f32) -> u64 fails { Error } {
+    if x.is_nan() { fail .Trap("invalid conversion to integer") }
+    if x <= -1.0f32 || x >= 18446744073709551616.0f32 {
+        fail .Trap("integer overflow")
+    }
+    x.trunc().to_u64()
+}
+
+priv fn trunc_f64_s_i64(x: f64) -> i64 fails { Error } {
+    if x.is_nan() { fail .Trap("invalid conversion to integer") }
+    if x < -9223372036854775808.0 || x >= 9223372036854775808.0 {
+        fail .Trap("integer overflow")
+    }
+    x.trunc().to_i64()
+}
+
+priv fn trunc_f64_u_i64(x: f64) -> u64 fails { Error } {
+    if x.is_nan() { fail .Trap("invalid conversion to integer") }
+    if x <= -1.0 || x >= 18446744073709551616.0 {
+        fail .Trap("integer overflow")
+    }
+    x.trunc().to_u64()
+}
+
+// Saturating float-to-int conversions (never trap)
+
+priv fn trunc_sat_f32_s_i64(x: f32) -> i64 {
+    if x.is_nan() { return 0 }
+    if x < -9223372036854775808.0f32 { return std.i64.MIN }
+    if x >= 9223372036854775808.0f32 { return std.i64.MAX }
+    x.trunc().to_i64()
+}
+
+priv fn trunc_sat_f32_u_i64(x: f32) -> u64 {
+    if x.is_nan() || x <= -1.0f32 { return 0 }
+    if x >= 18446744073709551616.0f32 { return std.u64.MAX }
+    x.trunc().to_u64()
+}
+
+priv fn trunc_sat_f64_s_i64(x: f64) -> i64 {
+    if x.is_nan() { return 0 }
+    if x < -9223372036854775808.0 { return std.i64.MIN }
+    if x >= 9223372036854775808.0 { return std.i64.MAX }
+    x.trunc().to_i64()
+}
+
+priv fn trunc_sat_f64_u_i64(x: f64) -> u64 {
+    if x.is_nan() || x <= -1.0 { return 0 }
+    if x >= 18446744073709551616.0 { return std.u64.MAX }
+    x.trunc().to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// SIMD128 execution helpers (accelerated via zero-unsafe `std.simd`)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn exec_simd_binary(op: u16, a: V128, b: V128) -> V128 {
+    match op {
+        OP_V128_AND => V128 { lo: a.lo & b.lo, hi: a.hi & b.hi },
+        OP_V128_ANDNOT => V128 { lo: a.lo & (b.lo ^ std.u64.MAX), hi: a.hi & (b.hi ^ std.u64.MAX) },
+        OP_V128_OR => V128 { lo: a.lo | b.lo, hi: a.hi | b.hi },
+        OP_V128_XOR => V128 { lo: a.lo ^ b.lo, hi: a.hi ^ b.hi },
+        OP_I8X16_SWIZZLE => V128.from_simd_u8x16(std.simd.u8x16.swizzle(a.to_u8x16(), b.to_u8x16())),
+        OP_I8X16_ADD => V128.from_simd_u8x16(std.simd.u8x16.wrapping_add(a.to_u8x16(), b.to_u8x16())),
+        OP_I8X16_SUB => V128.from_simd_u8x16(std.simd.u8x16.wrapping_sub(a.to_u8x16(), b.to_u8x16())),
+        OP_I8X16_ADD_SAT_S => V128.from_simd_i8x16(std.simd.i8x16.sat_add(a.to_i8x16(), b.to_i8x16())),
+        OP_I8X16_ADD_SAT_U => V128.from_simd_u8x16(std.simd.u8x16.sat_add(a.to_u8x16(), b.to_u8x16())),
+        OP_I8X16_SUB_SAT_S => V128.from_simd_i8x16(std.simd.i8x16.sat_sub(a.to_i8x16(), b.to_i8x16())),
+        OP_I8X16_SUB_SAT_U => V128.from_simd_u8x16(std.simd.u8x16.sat_sub(a.to_u8x16(), b.to_u8x16())),
+        OP_I8X16_MIN_S => V128.from_simd_i8x16(std.simd.i8x16.min(a.to_i8x16(), b.to_i8x16())),
+        OP_I8X16_MIN_U => V128.from_simd_u8x16(std.simd.u8x16.min(a.to_u8x16(), b.to_u8x16())),
+        OP_I8X16_MAX_S => V128.from_simd_i8x16(std.simd.i8x16.max(a.to_i8x16(), b.to_i8x16())),
+        OP_I8X16_MAX_U => V128.from_simd_u8x16(std.simd.u8x16.max(a.to_u8x16(), b.to_u8x16())),
+        OP_I8X16_EQ => {
+            let m = a.to_u8x16() == b.to_u8x16()
+            V128.from_simd_u8x16(std.simd.boolx16.select_u8(m, 0xFF, 0x00))
+        },
+        OP_I8X16_NE => {
+            let m = a.to_u8x16() != b.to_u8x16()
+            V128.from_simd_u8x16(std.simd.boolx16.select_u8(m, 0xFF, 0x00))
+        },
+        OP_I16X8_ADD => V128.from_simd_i16x8(std.simd.i16x8.wrapping_add(a.to_i16x8(), b.to_i16x8())),
+        OP_I16X8_SUB => V128.from_simd_i16x8(std.simd.i16x8.wrapping_sub(a.to_i16x8(), b.to_i16x8())),
+        OP_I16X8_MIN_S => V128.from_simd_i16x8(std.simd.i16x8.min(a.to_i16x8(), b.to_i16x8())),
+        OP_I16X8_MAX_S => V128.from_simd_i16x8(std.simd.i16x8.max(a.to_i16x8(), b.to_i16x8())),
+        OP_I16X8_MUL => {
+            let aa = std.simd.i16x8.to_array(a.to_i16x8())
+            let ba = std.simd.i16x8.to_array(b.to_i16x8())
+            let out: [i16; 8] = [
+                aa[0] * ba[0], aa[1] * ba[1], aa[2] * ba[2], aa[3] * ba[3],
+                aa[4] * ba[4], aa[5] * ba[5], aa[6] * ba[6], aa[7] * ba[7],
+            ]
+            V128.from_simd_i16x8(std.simd.i16x8.from_array(out))
+        },
+        OP_I32X4_DOT_I16X8_S => V128.from_simd_i32x4(std.simd.i16x8.madd(a.to_i16x8(), b.to_i16x8())),
+        OP_I32X4_ADD => V128.from_simd_i32x4(std.simd.i32x4.wrapping_add(a.to_i32x4(), b.to_i32x4())),
+        OP_I32X4_SUB => V128.from_simd_i32x4(std.simd.i32x4.wrapping_sub(a.to_i32x4(), b.to_i32x4())),
+        OP_I32X4_MUL => {
+            let aa = std.simd.i32x4.to_array(a.to_i32x4())
+            let ba = std.simd.i32x4.to_array(b.to_i32x4())
+            V128.from_i32x4(aa[0] * ba[0], aa[1] * ba[1], aa[2] * ba[2], aa[3] * ba[3])
+        },
+        OP_I32X4_MIN_S => V128.from_simd_i32x4(std.simd.i32x4.min(a.to_i32x4(), b.to_i32x4())),
+        OP_I32X4_MIN_U => V128.from_simd_u32x4(std.simd.u32x4.min(a.to_u32x4(), b.to_u32x4())),
+        OP_I32X4_MAX_S => V128.from_simd_i32x4(std.simd.i32x4.max(a.to_i32x4(), b.to_i32x4())),
+        OP_I32X4_MAX_U => V128.from_simd_u32x4(std.simd.u32x4.max(a.to_u32x4(), b.to_u32x4())),
+        OP_I32X4_EQ => {
+            let m = a.to_i32x4() == b.to_i32x4()
+            V128.from_simd_i32x4(std.simd.i32x4.select(m, std.simd.i32x4.splat(-1), std.simd.i32x4.splat(0)))
+        },
+        OP_I32X4_NE => {
+            let m = a.to_i32x4() != b.to_i32x4()
+            V128.from_simd_i32x4(std.simd.i32x4.select(m, std.simd.i32x4.splat(-1), std.simd.i32x4.splat(0)))
+        },
+        OP_I32X4_LT_S => {
+            let m = a.to_i32x4() < b.to_i32x4()
+            V128.from_simd_i32x4(std.simd.i32x4.select(m, std.simd.i32x4.splat(-1), std.simd.i32x4.splat(0)))
+        },
+        OP_I32X4_GT_S => {
+            let m = a.to_i32x4() > b.to_i32x4()
+            V128.from_simd_i32x4(std.simd.i32x4.select(m, std.simd.i32x4.splat(-1), std.simd.i32x4.splat(0)))
+        },
+        OP_I64X2_ADD => V128 { lo: a.lo + b.lo, hi: a.hi + b.hi },
+        OP_I64X2_SUB => V128 { lo: a.lo - b.lo, hi: a.hi - b.hi },
+        OP_I64X2_MUL => V128 { lo: a.lo * b.lo, hi: a.hi * b.hi },
+        OP_F32X4_ADD => V128.from_simd_f32x4(std.simd.f32x4.add(a.to_f32x4(), b.to_f32x4())),
+        OP_F32X4_SUB => V128.from_simd_f32x4(std.simd.f32x4.sub(a.to_f32x4(), b.to_f32x4())),
+        OP_F32X4_MUL => V128.from_simd_f32x4(std.simd.f32x4.mul(a.to_f32x4(), b.to_f32x4())),
+        OP_F32X4_DIV => V128.from_simd_f32x4(std.simd.f32x4.div(a.to_f32x4(), b.to_f32x4())),
+        OP_F32X4_MIN => {
+            let aa = std.simd.f32x4.to_array(a.to_f32x4())
+            let ba = std.simd.f32x4.to_array(b.to_f32x4())
+            V128.from_f32x4(
+                std.f32.minimum(aa[0], ba[0]),
+                std.f32.minimum(aa[1], ba[1]),
+                std.f32.minimum(aa[2], ba[2]),
+                std.f32.minimum(aa[3], ba[3]),
+            )
+        },
+        OP_F32X4_MAX => {
+            let aa = std.simd.f32x4.to_array(a.to_f32x4())
+            let ba = std.simd.f32x4.to_array(b.to_f32x4())
+            V128.from_f32x4(
+                std.f32.maximum(aa[0], ba[0]),
+                std.f32.maximum(aa[1], ba[1]),
+                std.f32.maximum(aa[2], ba[2]),
+                std.f32.maximum(aa[3], ba[3]),
+            )
+        },
+        OP_F32X4_EQ => {
+            let m = a.to_f32x4() == b.to_f32x4()
+            V128.from_simd_i32x4(std.simd.i32x4.select(m, std.simd.i32x4.splat(-1), std.simd.i32x4.splat(0)))
+        },
+        OP_F32X4_NE => {
+            let m = a.to_f32x4() != b.to_f32x4()
+            V128.from_simd_i32x4(std.simd.i32x4.select(m, std.simd.i32x4.splat(-1), std.simd.i32x4.splat(0)))
+        },
+        OP_F32X4_LT => {
+            let m = a.to_f32x4() < b.to_f32x4()
+            V128.from_simd_i32x4(std.simd.i32x4.select(m, std.simd.i32x4.splat(-1), std.simd.i32x4.splat(0)))
+        },
+        OP_F32X4_GT => {
+            let m = a.to_f32x4() > b.to_f32x4()
+            V128.from_simd_i32x4(std.simd.i32x4.select(m, std.simd.i32x4.splat(-1), std.simd.i32x4.splat(0)))
+        },
+        OP_F32X4_LE => {
+            let m = a.to_f32x4() <= b.to_f32x4()
+            V128.from_simd_i32x4(std.simd.i32x4.select(m, std.simd.i32x4.splat(-1), std.simd.i32x4.splat(0)))
+        },
+        OP_F32X4_GE => {
+            let m = a.to_f32x4() >= b.to_f32x4()
+            V128.from_simd_i32x4(std.simd.i32x4.select(m, std.simd.i32x4.splat(-1), std.simd.i32x4.splat(0)))
+        },
+        OP_F64X2_ADD => V128.from_simd_f64x2(std.simd.f64x2.add(a.to_f64x2(), b.to_f64x2())),
+        OP_F64X2_SUB => V128.from_simd_f64x2(std.simd.f64x2.sub(a.to_f64x2(), b.to_f64x2())),
+        OP_F64X2_MUL => V128.from_simd_f64x2(std.simd.f64x2.mul(a.to_f64x2(), b.to_f64x2())),
+        OP_F64X2_DIV => V128.from_simd_f64x2(std.simd.f64x2.div(a.to_f64x2(), b.to_f64x2())),
+        OP_F64X2_MIN => V128.from_f64x2(
+            std.f64.minimum(a.f64_lane(0), b.f64_lane(0)),
+            std.f64.minimum(a.f64_lane(1), b.f64_lane(1)),
+        ),
+        OP_F64X2_MAX => V128.from_f64x2(
+            std.f64.maximum(a.f64_lane(0), b.f64_lane(0)),
+            std.f64.maximum(a.f64_lane(1), b.f64_lane(1)),
+        ),
+        OP_F64X2_EQ => V128 {
+            lo: if a.f64_lane(0) == b.f64_lane(0) { std.u64.MAX } else { 0 },
+            hi: if a.f64_lane(1) == b.f64_lane(1) { std.u64.MAX } else { 0 },
+        },
+        OP_F64X2_NE => V128 {
+            lo: if a.f64_lane(0) != b.f64_lane(0) { std.u64.MAX } else { 0 },
+            hi: if a.f64_lane(1) != b.f64_lane(1) { std.u64.MAX } else { 0 },
+        },
+        OP_F64X2_LT => V128 {
+            lo: if a.f64_lane(0) < b.f64_lane(0) { std.u64.MAX } else { 0 },
+            hi: if a.f64_lane(1) < b.f64_lane(1) { std.u64.MAX } else { 0 },
+        },
+        OP_F64X2_GT => V128 {
+            lo: if a.f64_lane(0) > b.f64_lane(0) { std.u64.MAX } else { 0 },
+            hi: if a.f64_lane(1) > b.f64_lane(1) { std.u64.MAX } else { 0 },
+        },
+        OP_F64X2_LE => V128 {
+            lo: if a.f64_lane(0) <= b.f64_lane(0) { std.u64.MAX } else { 0 },
+            hi: if a.f64_lane(1) <= b.f64_lane(1) { std.u64.MAX } else { 0 },
+        },
+        OP_F64X2_GE => V128 {
+            lo: if a.f64_lane(0) >= b.f64_lane(0) { std.u64.MAX } else { 0 },
+            hi: if a.f64_lane(1) >= b.f64_lane(1) { std.u64.MAX } else { 0 },
+        },
+        _ => V128.zero(),
+    }
+}
+
+@overflow(wrap)
+priv fn exec_simd_unary(op: u16, a: V128) -> V128 {
+    match op {
+        OP_V128_NOT => V128 { lo: a.lo ^ std.u64.MAX, hi: a.hi ^ std.u64.MAX },
+        OP_I8X16_NEG => V128.from_simd_u8x16(std.simd.u8x16.wrapping_sub(std.simd.u8x16.splat(0), a.to_u8x16())),
+        OP_I32X4_NEG => V128.from_simd_i32x4(std.simd.i32x4.wrapping_sub(std.simd.i32x4.splat(0), a.to_i32x4())),
+        OP_I32X4_ABS => {
+            let aa = std.simd.i32x4.to_array(a.to_i32x4())
+            V128.from_i32x4(
+                if aa[0] < 0 { 0 - aa[0] } else { aa[0] },
+                if aa[1] < 0 { 0 - aa[1] } else { aa[1] },
+                if aa[2] < 0 { 0 - aa[2] } else { aa[2] },
+                if aa[3] < 0 { 0 - aa[3] } else { aa[3] },
+            )
+        },
+        OP_I64X2_NEG => V128 { lo: 0 - a.lo, hi: 0 - a.hi },
+        OP_F32X4_ABS => V128 {
+            lo: a.lo & 0x7FFF_FFFF_7FFF_FFFF,
+            hi: a.hi & 0x7FFF_FFFF_7FFF_FFFF,
+        },
+        OP_F32X4_NEG => V128 {
+            lo: a.lo ^ 0x8000_0000_8000_0000,
+            hi: a.hi ^ 0x8000_0000_8000_0000,
+        },
+        OP_F32X4_SQRT => V128.from_simd_f32x4(std.simd.f32x4.sqrt(a.to_f32x4())),
+        OP_F64X2_ABS => V128 {
+            lo: a.lo & 0x7FFF_FFFF_FFFF_FFFF,
+            hi: a.hi & 0x7FFF_FFFF_FFFF_FFFF,
+        },
+        OP_F64X2_NEG => V128 {
+            lo: a.lo ^ 0x8000_0000_0000_0000,
+            hi: a.hi ^ 0x8000_0000_0000_0000,
+        },
+        OP_F64X2_SQRT => V128.from_simd_f64x2(std.simd.f64x2.sqrt(a.to_f64x2())),
+        OP_F32X4_CONVERT_I32X4_S => V128.from_simd_f32x4(std.simd.i32x4.to_f32(a.to_i32x4())),
+        OP_F32X4_CONVERT_I32X4_U => V128.from_simd_f32x4(std.simd.u32x4.to_f32(a.to_u32x4())),
+        OP_I32X4_TRUNC_SAT_F32X4_S => {
+            let aa = std.simd.f32x4.to_array(a.to_f32x4())
+            V128.from_i32x4(
+                std.f32.to_i32_sat(aa[0]),
+                std.f32.to_i32_sat(aa[1]),
+                std.f32.to_i32_sat(aa[2]),
+                std.f32.to_i32_sat(aa[3]),
+            )
+        },
+        OP_I32X4_TRUNC_SAT_F32X4_U => {
+            let aa = std.simd.f32x4.to_array(a.to_f32x4())
+            V128.from_u32x4(
+                std.f32.to_u32_sat(aa[0]),
+                std.f32.to_u32_sat(aa[1]),
+                std.f32.to_u32_sat(aa[2]),
+                std.f32.to_u32_sat(aa[3]),
+            )
+        },
+        _ => V128.zero(),
+    }
+}
+
+priv fn replace_lane_u8(v: V128, lane: u32, val: u8) -> V128 {
+    let bs = v.to_bytes()
+    bs[lane.to_u64()] = val
+    V128.from_bytes(bs)
+}
+
+priv fn replace_lane_u16(v: V128, lane: u32, val: u16) -> V128 {
+    let bs = v.to_bytes()
+    std.bytes.store_u16_le_slice(mut bs, lane.to_u64() * 2, val)
+    V128.from_bytes(bs)
+}
+
+priv fn replace_lane_u32(v: V128, lane: u32, val: u32) -> V128 {
+    let vu = val.to_u64()
+    match lane {
+        0 => V128 { lo: (v.lo & 0xFFFF_FFFF_0000_0000) | vu, hi: v.hi },
+        1 => V128 { lo: (v.lo & 0x0000_0000_FFFF_FFFF) | (vu << 32), hi: v.hi },
+        2 => V128 { lo: v.lo, hi: (v.hi & 0xFFFF_FFFF_0000_0000) | vu },
+        _ => V128 { lo: v.lo, hi: (v.hi & 0x0000_0000_FFFF_FFFF) | (vu << 32) },
+    }
+}
+
+priv fn replace_lane_u64(v: V128, lane: u32, val: u64) -> V128 {
+    if lane == 0 { V128 { lo: val, hi: v.hi } } else { V128 { lo: v.lo, hi: val } }
+}
+
+priv fn exec_simd_shuffle(a: V128, b: V128, mask: V128) -> V128 {
+    let ab = a.to_bytes()
+    let bb = b.to_bytes()
+    let mb = mask.to_bytes()
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        let idx = mb[i]
+        out[i] = if idx < 16 { ab[idx.to_u64()] } else { bb[(idx - 16).to_u64()] }
+    }
+    V128.from_bytes(out)
+}
+
+priv fn exec_simd_mem_load(op: u16, mem: [u8], base_u32: u32, offset: u32) -> V128 fails { Error } {
+    match op {
+        OP_V128_LOAD => {
+            let ea = check_mem_bounds(mem, base_u32, offset, 16)?
+            V128 {
+                lo: std.bytes.load_u64_le(mem, ea),
+                hi: std.bytes.load_u64_le(mem, ea + 8),
+            }
+        },
+        OP_V128_LOAD8_SPLAT => {
+            let ea = check_mem_bounds(mem, base_u32, offset, 1)?
+            V128.from_simd_u8x16(std.simd.u8x16.splat(mem[ea]))
+        },
+        OP_V128_LOAD16_SPLAT => {
+            let ea = check_mem_bounds(mem, base_u32, offset, 2)?
+            let v = std.bytes.load_u16_le(mem, ea).to_i16()
+            V128.from_simd_i16x8(std.simd.i16x8.splat(v))
+        },
+        OP_V128_LOAD32_SPLAT => {
+            let ea = check_mem_bounds(mem, base_u32, offset, 4)?
+            let v = std.bytes.load_u32_le(mem, ea)
+            let pair = v.to_u64() | (v.to_u64() << 32)
+            V128 { lo: pair, hi: pair }
+        },
+        OP_V128_LOAD64_SPLAT => {
+            let ea = check_mem_bounds(mem, base_u32, offset, 8)?
+            let v = std.bytes.load_u64_le(mem, ea)
+            V128 { lo: v, hi: v }
+        },
+        OP_V128_LOAD32_ZERO => {
+            let ea = check_mem_bounds(mem, base_u32, offset, 4)?
+            V128 { lo: std.bytes.load_u32_le(mem, ea).to_u64(), hi: 0 }
+        },
+        OP_V128_LOAD64_ZERO => {
+            let ea = check_mem_bounds(mem, base_u32, offset, 8)?
+            V128 { lo: std.bytes.load_u64_le(mem, ea), hi: 0 }
+        },
+        OP_V128_LOAD8X8_S => {
+            let ea = check_mem_bounds(mem, base_u32, offset, 8)?
+            let out: [i16; 8] = [
+                mem[ea].to_i8().to_i16(), mem[ea + 1].to_i8().to_i16(),
+                mem[ea + 2].to_i8().to_i16(), mem[ea + 3].to_i8().to_i16(),
+                mem[ea + 4].to_i8().to_i16(), mem[ea + 5].to_i8().to_i16(),
+                mem[ea + 6].to_i8().to_i16(), mem[ea + 7].to_i8().to_i16(),
+            ]
+            V128.from_simd_i16x8(std.simd.i16x8.from_array(out))
+        },
+        OP_V128_LOAD8X8_U => {
+            let ea = check_mem_bounds(mem, base_u32, offset, 8)?
+            let out: [i16; 8] = [
+                mem[ea].to_i16(), mem[ea + 1].to_i16(),
+                mem[ea + 2].to_i16(), mem[ea + 3].to_i16(),
+                mem[ea + 4].to_i16(), mem[ea + 5].to_i16(),
+                mem[ea + 6].to_i16(), mem[ea + 7].to_i16(),
+            ]
+            V128.from_simd_i16x8(std.simd.i16x8.from_array(out))
+        },
+        OP_V128_LOAD16X4_S => {
+            let ea = check_mem_bounds(mem, base_u32, offset, 8)?
+            V128.from_i32x4(
+                std.bytes.load_i16_le(mem, ea).to_i32(),
+                std.bytes.load_i16_le(mem, ea + 2).to_i32(),
+                std.bytes.load_i16_le(mem, ea + 4).to_i32(),
+                std.bytes.load_i16_le(mem, ea + 6).to_i32(),
+            )
+        },
+        OP_V128_LOAD16X4_U => {
+            let ea = check_mem_bounds(mem, base_u32, offset, 8)?
+            V128.from_u32x4(
+                std.bytes.load_u16_le(mem, ea).to_u32(),
+                std.bytes.load_u16_le(mem, ea + 2).to_u32(),
+                std.bytes.load_u16_le(mem, ea + 4).to_u32(),
+                std.bytes.load_u16_le(mem, ea + 6).to_u32(),
+            )
+        },
+        OP_V128_LOAD32X2_S => {
+            let ea = check_mem_bounds(mem, base_u32, offset, 8)?
+            V128 {
+                lo: std.bytes.load_i32_le(mem, ea).to_i64().cast_unsigned(),
+                hi: std.bytes.load_i32_le(mem, ea + 4).to_i64().cast_unsigned(),
+            }
+        },
+        OP_V128_LOAD32X2_U => {
+            let ea = check_mem_bounds(mem, base_u32, offset, 8)?
+            V128 {
+                lo: std.bytes.load_u32_le(mem, ea).to_u64(),
+                hi: std.bytes.load_u32_le(mem, ea + 4).to_u64(),
+            }
+        },
+        _ => fail .Trap("unsupported SIMD load op"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core @overflow(wrap) flat-bytecode interpreter loop
+// ---------------------------------------------------------------------------
+
+priv fn invoke_host_func(
+    mut store: Store,
+    hidx: u32,
+    ft: FuncType,
+    sp_in: u64,
+    vsp_in: u64,
+    host: (mut Store, u32, [Val]) -> Result<Vec<Val>, Error> from {},
+) -> (u64, u64) fails { Error } {
+    let sp = sp_in
+    let vsp = vsp_in
+    let p_count = ft.params.len()
+    let sc_params = ft.scalar_param_count().to_u64()
+    let vc_params = ft.v128_param_count().to_u64()
+    let s_start = sp - sc_params
+    let v_start = vsp - vc_params
+    let s_cur = s_start
+    let v_cur = v_start
+    let args: Vec<Val> = Vec.with_capacity(p_count)
+    for pt in ft.params {
+        if pt.is_v128() {
+            args.push(.V128(store.vstack[v_cur]))
+            v_cur += 1
+        } else {
+            args.push(Val.from_raw_scalar(pt, store.stack[s_cur]))
+            s_cur += 1
+        }
+    }
+    sp = s_start
+    vsp = v_start
+
+    let res: Vec<Val> = match store.host_funcs[hidx.to_u64()].kind {
+        .Callback(cb) => {
+            let raw = cb(mut store, args)
+            match raw {
+                .Ok(vs) => vs.clone(),
+                .Err(e) => fail e.clone(),
+            }
+        },
+        .Dispatch(hid) => host(mut store, hid, args)?,
+    }
+
+    if res.len() != ft.results.len() {
+        fail .Host("host function returned wrong number of results")
+    }
+    let sc_res = ft.scalar_result_count().to_u64()
+    let vc_res = ft.v128_result_count().to_u64()
+    ensure_scalar_cap(mut store.stack, sp + sc_res + 4)
+    ensure_v128_cap(mut store.vstack, vsp + vc_res + 4)
+    for i in 0..res.len() {
+        let rv = res[i]
+        if rv.val_type() != ft.results[i] {
+            fail .Host("host function returned mismatched result type")
+        }
+        match rv {
+            .V128(v) => {
+                store.vstack[vsp] = v
+                vsp += 1
+            },
+            _ => {
+                store.stack[sp] = rv.to_raw_scalar()
+                sp += 1
+            },
+        }
+    }
+    (sp, vsp)
+}
+
+@overflow(wrap)
+pub fn Instance.call_func_idx_with_host(
+    mut inst: Instance,
+    mut store: Store,
+    fidx: u32,
+    args: [Val],
+    host: (mut Store, u32, [Val]) -> Result<Vec<Val>, Error> from {},
+) -> Vec<Val> fails { Error } {
+    if fidx.to_u64() >= inst.func_targets.len() {
+        fail .Trap("function index out of bounds")
+    }
+    let tidx = inst.module.func_types[fidx.to_u64()]
+    let entry_ft = inst.module.types[tidx.to_u64()]
+    if args.len() != entry_ft.params.len() {
+        fail .Trap("argument count mismatch")
+    }
+
+    let sp: u64 = 0
+    let vsp: u64 = 0
+    ensure_scalar_cap(mut store.stack, args.len() + 16)
+    ensure_v128_cap(mut store.vstack, args.len() + 16)
+
+    for i in 0..args.len() {
+        let av = args[i]
+        if av.val_type() != entry_ft.params[i] {
+            fail .Trap("argument type mismatch")
+        }
+        match av {
+            .V128(v) => {
+                store.vstack[vsp] = v
+                vsp += 1
+            },
+            _ => {
+                store.stack[sp] = av.to_raw_scalar()
+                sp += 1
+            },
+        }
+    }
+
+    let target = inst.func_targets[fidx.to_u64()]
+    let local_idx = match target {
+        .Host(hidx) => {
+            let (nsp, nvsp) = invoke_host_func(mut store, hidx, entry_ft, sp, vsp, host)?
+            let out: Vec<Val> = Vec.with_capacity(entry_ft.results.len())
+            let si: u64 = 0
+            let vi: u64 = 0
+            for rt in entry_ft.results {
+                if rt.is_v128() {
+                    out.push(.V128(store.vstack[vi]))
+                    vi += 1
+                } else {
+                    out.push(Val.from_raw_scalar(rt, store.stack[si]))
+                    si += 1
+                }
+            }
+            let _ = nsp
+            let _ = nvsp
+            return out
+        },
+        .Local(li) => li,
+    }
+
+    let frames: Vec<CallFrame> = Vec.with_capacity(64)
+    let cur_func_idx: u32 = local_idx
+    let pc: u32 = 0
+    let s_locals: u64 = 0
+    let v_locals: u64 = 0
+    let cf0 = inst.module.compiled_funcs[cur_func_idx.to_u64()]
+    let sp_base: u64 = cf0.param_scalar_count.to_u64() + cf0.extra_scalar_locals.to_u64()
+    let vsp_base: u64 = cf0.param_v128_count.to_u64() + cf0.extra_v128_locals.to_u64()
+    ensure_scalar_cap(mut store.stack, sp_base + cf0.max_scalar_stack.to_u64() + 4)
+    ensure_v128_cap(mut store.vstack, vsp_base + cf0.max_v128_stack.to_u64() + 4)
+    for k in cf0.param_scalar_count.to_u64()..sp_base {
+        store.stack[k] = 0
+    }
+    for k in cf0.param_v128_count.to_u64()..vsp_base {
+        store.vstack[k] = V128.zero()
+    }
+    sp = sp_base
+    vsp = vsp_base
+
+    let max_depth = store.max_call_depth.to_u64()
+    let fuel_on = store.fuel_enabled
+    let fuel = store.fuel
+
+    while true {
+        if fuel_on {
+            if fuel == 0 {
+                store.fuel = 0
+                fail .Trap("out of fuel")
+            }
+            fuel -= 1
+        }
+
+        let ins = inst.module.compiled_funcs[cur_func_idx.to_u64()].code[pc.to_u64()]
+        pc += 1
+
+        match ins.op {
+            OP_LOCAL_GET_S => {
+                store.stack[sp] = store.stack[s_locals + ins.b.to_u64()]
+                sp += 1
+            },
+            OP_LOCAL_SET_S => {
+                sp -= 1
+                store.stack[s_locals + ins.b.to_u64()] = store.stack[sp]
+            },
+            OP_LOCAL_TEE_S => {
+                store.stack[s_locals + ins.b.to_u64()] = store.stack[sp - 1]
+            },
+            OP_CONST_S => {
+                store.stack[sp] = ins.imm
+                sp += 1
+            },
+            OP_I32_ADD => {
+                sp -= 1
+                let a = store.stack[sp - 1].to_u32()
+                let b = store.stack[sp].to_u32()
+                store.stack[sp - 1] = (a + b).to_u64()
+            },
+            OP_I32_SUB => {
+                sp -= 1
+                let a = store.stack[sp - 1].to_u32()
+                let b = store.stack[sp].to_u32()
+                store.stack[sp - 1] = (a - b).to_u64()
+            },
+            OP_I32_MUL => {
+                sp -= 1
+                let a = store.stack[sp - 1].to_u32()
+                let b = store.stack[sp].to_u32()
+                store.stack[sp - 1] = (a * b).to_u64()
+            },
+            OP_I32_LT_S => {
+                sp -= 1
+                let a = store.stack[sp - 1].to_u32().cast_signed()
+                let b = store.stack[sp].to_u32().cast_signed()
+                store.stack[sp - 1] = if a < b { 1 } else { 0 }
+            },
+            OP_I32_LE_S => {
+                sp -= 1
+                let a = store.stack[sp - 1].to_u32().cast_signed()
+                let b = store.stack[sp].to_u32().cast_signed()
+                store.stack[sp - 1] = if a <= b { 1 } else { 0 }
+            },
+            OP_I32_GT_S => {
+                sp -= 1
+                let a = store.stack[sp - 1].to_u32().cast_signed()
+                let b = store.stack[sp].to_u32().cast_signed()
+                store.stack[sp - 1] = if a > b { 1 } else { 0 }
+            },
+            OP_I32_GE_S => {
+                sp -= 1
+                let a = store.stack[sp - 1].to_u32().cast_signed()
+                let b = store.stack[sp].to_u32().cast_signed()
+                store.stack[sp - 1] = if a >= b { 1 } else { 0 }
+            },
+            OP_I32_EQ => {
+                sp -= 1
+                store.stack[sp - 1] = if store.stack[sp - 1].to_u32() == store.stack[sp].to_u32() { 1 } else { 0 }
+            },
+            OP_I32_NE => {
+                sp -= 1
+                store.stack[sp - 1] = if store.stack[sp - 1].to_u32() != store.stack[sp].to_u32() { 1 } else { 0 }
+            },
+            OP_I32_EQZ => {
+                store.stack[sp - 1] = if store.stack[sp - 1].to_u32() == 0 { 1 } else { 0 }
+            },
+            OP_JUMP => {
+                pc = ins.b
+            },
+            OP_BR_IF_Z => {
+                sp -= 1
+                if store.stack[sp].to_u32() == 0 {
+                    pc = ins.b
+                }
+            },
+            OP_BR => {
+                let bt = BrTarget.unpack(ins.b, ins.imm)
+                let dst_s = sp_base + bt.scalar_depth.to_u64()
+                let sa = bt.scalar_arity.to_u64()
+                if sa == 1 {
+                    let top = store.stack[sp - 1]
+                    store.stack[dst_s] = top
+                    sp = dst_s + 1
+                } else if sa == 0 {
+                    sp = dst_s
+                } else {
+                    let src_s = sp - sa
+                    if dst_s != src_s {
+                        for k in 0..sa {
+                            store.stack[dst_s + k] = store.stack[src_s + k]
+                        }
+                    }
+                    sp = dst_s + sa
+                }
+                let dst_v = vsp_base + bt.v128_depth.to_u64()
+                let va = bt.v128_arity.to_u64()
+                if va == 0 {
+                    vsp = dst_v
+                } else if va == 1 {
+                    let top_v = store.vstack[vsp - 1]
+                    store.vstack[dst_v] = top_v
+                    vsp = dst_v + 1
+                } else {
+                    let src_v = vsp - va
+                    if dst_v != src_v {
+                        for k in 0..va {
+                            store.vstack[dst_v + k] = store.vstack[src_v + k]
+                        }
+                    }
+                    vsp = dst_v + va
+                }
+                pc = bt.pc
+            },
+            OP_BR_IF => {
+                sp -= 1
+                if store.stack[sp].to_u32() != 0 {
+                    let bt = BrTarget.unpack(ins.b, ins.imm)
+                    let dst_s = sp_base + bt.scalar_depth.to_u64()
+                    let sa = bt.scalar_arity.to_u64()
+                    if sa == 1 {
+                        let top = store.stack[sp - 1]
+                        store.stack[dst_s] = top
+                        sp = dst_s + 1
+                    } else if sa == 0 {
+                        sp = dst_s
+                    } else {
+                        let src_s = sp - sa
+                        if dst_s != src_s {
+                            for k in 0..sa {
+                                store.stack[dst_s + k] = store.stack[src_s + k]
+                            }
+                        }
+                        sp = dst_s + sa
+                    }
+                    let dst_v = vsp_base + bt.v128_depth.to_u64()
+                    let va = bt.v128_arity.to_u64()
+                    if va == 0 {
+                        vsp = dst_v
+                    } else if va == 1 {
+                        let top_v = store.vstack[vsp - 1]
+                        store.vstack[dst_v] = top_v
+                        vsp = dst_v + 1
+                    } else {
+                        let src_v = vsp - va
+                        if dst_v != src_v {
+                            for k in 0..va {
+                                store.vstack[dst_v + k] = store.vstack[src_v + k]
+                            }
+                        }
+                        vsp = dst_v + va
+                    }
+                    pc = bt.pc
+                }
+            },
+            OP_BR_TABLE => {
+                sp -= 1
+                let idx = store.stack[sp].to_u32().to_u64()
+                let tbl_len = inst.module.compiled_funcs[cur_func_idx.to_u64()].br_tables[ins.b.to_u64()].targets.len()
+                let bt = if idx < tbl_len {
+                    inst.module.compiled_funcs[cur_func_idx.to_u64()].br_tables[ins.b.to_u64()].targets[idx]
+                } else {
+                    inst.module.compiled_funcs[cur_func_idx.to_u64()].br_tables[ins.b.to_u64()].default
+                }
+                let dst_s = sp_base + bt.scalar_depth.to_u64()
+                let sa = bt.scalar_arity.to_u64()
+                if sa > 0 {
+                    let src_s = sp - sa
+                    if dst_s != src_s {
+                        for k in 0..sa {
+                            store.stack[dst_s + k] = store.stack[src_s + k]
+                        }
+                    }
+                }
+                sp = dst_s + sa
+                let dst_v = vsp_base + bt.v128_depth.to_u64()
+                let va = bt.v128_arity.to_u64()
+                if va > 0 {
+                    let src_v = vsp - va
+                    if dst_v != src_v {
+                        for k in 0..va {
+                            store.vstack[dst_v + k] = store.vstack[src_v + k]
+                        }
+                    }
+                }
+                vsp = dst_v + va
+                pc = bt.pc
+            },
+            OP_RETURN => {
+                let rs = inst.module.compiled_funcs[cur_func_idx.to_u64()].result_scalar_count.to_u64()
+                let rv = inst.module.compiled_funcs[cur_func_idx.to_u64()].result_v128_count.to_u64()
+                if rs == 1 {
+                    let top = store.stack[sp - 1]
+                    store.stack[s_locals] = top
+                    sp = s_locals + 1
+                } else if rs == 0 {
+                    sp = s_locals
+                } else {
+                    let src_s = sp - rs
+                    if s_locals != src_s {
+                        for k in 0..rs {
+                            store.stack[s_locals + k] = store.stack[src_s + k]
+                        }
+                    }
+                    sp = s_locals + rs
+                }
+                if rv == 0 {
+                    vsp = v_locals
+                } else if rv == 1 {
+                    let top_v = store.vstack[vsp - 1]
+                    store.vstack[v_locals] = top_v
+                    vsp = v_locals + 1
+                } else {
+                    let src_v = vsp - rv
+                    if v_locals != src_v {
+                        for k in 0..rv {
+                            store.vstack[v_locals + k] = store.vstack[src_v + k]
+                        }
+                    }
+                    vsp = v_locals + rv
+                }
+                if frames.is_empty() {
+                    break
+                }
+                let prev = frames.pop() catch { NotFound => break }
+                cur_func_idx = prev.local_func_idx
+                pc = prev.pc
+                s_locals = prev.s_locals
+                v_locals = prev.v_locals
+                sp_base = prev.sp_base
+                vsp_base = prev.vsp_base
+            },
+            OP_CALL => {
+                let callee_fidx = ins.b
+                match inst.func_targets[callee_fidx.to_u64()] {
+                    .Host(hidx) => {
+                        let c_tidx = inst.module.func_types[callee_fidx.to_u64()]
+                        let c_ft = inst.module.types[c_tidx.to_u64()]
+                        if fuel_on { store.fuel = fuel }
+                        let (nsp, nvsp) = invoke_host_func(mut store, hidx, c_ft, sp, vsp, host)?
+                        sp = nsp
+                        vsp = nvsp
+                    },
+                    .Local(callee_local) => {
+                        if frames.len() + 1 >= max_depth {
+                            if fuel_on { store.fuel = fuel }
+                            fail .Trap("call stack exhausted")
+                        }
+                        frames.push(CallFrame {
+                            local_func_idx: cur_func_idx,
+                            pc,
+                            s_locals,
+                            v_locals,
+                            sp_base,
+                            vsp_base,
+                        })
+                        cur_func_idx = callee_local
+                        pc = 0
+                        let ps = inst.module.compiled_funcs[callee_local.to_u64()].param_scalar_count.to_u64()
+                        let pv = inst.module.compiled_funcs[callee_local.to_u64()].param_v128_count.to_u64()
+                        let es = inst.module.compiled_funcs[callee_local.to_u64()].extra_scalar_locals.to_u64()
+                        let ev = inst.module.compiled_funcs[callee_local.to_u64()].extra_v128_locals.to_u64()
+                        let ms = inst.module.compiled_funcs[callee_local.to_u64()].max_scalar_stack.to_u64()
+                        let mv = inst.module.compiled_funcs[callee_local.to_u64()].max_v128_stack.to_u64()
+                        s_locals = sp - ps
+                        v_locals = vsp - pv
+                        sp_base = sp + es
+                        vsp_base = vsp + ev
+                        if sp_base + ms > store.stack.len() {
+                            ensure_scalar_cap(mut store.stack, sp_base + ms + 64)
+                        }
+                        if vsp_base + mv > store.vstack.len() {
+                            ensure_v128_cap(mut store.vstack, vsp_base + mv + 16)
+                        }
+                        for k in sp..sp_base {
+                            store.stack[k] = 0
+                        }
+                        for k in vsp..vsp_base {
+                            store.vstack[k] = V128.zero()
+                        }
+                        sp = sp_base
+                        vsp = vsp_base
+                    },
+                }
+            },
+            OP_CALL_INDIRECT => {
+                sp -= 1
+                let elem_idx = store.stack[sp].to_u32().to_u64()
+                let taddr = inst.table_addrs[ins.a.to_u64()].to_u64()
+                if elem_idx >= store.tables[taddr].elements.len() {
+                    if fuel_on { store.fuel = fuel }
+                    fail .Trap("undefined element")
+                }
+                let raw_ref = store.tables[taddr].elements[elem_idx]
+                if raw_ref == REF_NULL {
+                    if fuel_on { store.fuel = fuel }
+                    fail .Trap("uninitialized element")
+                }
+                let callee_fidx = raw_ref.to_u32()
+                let actual_tidx = inst.module.func_types[callee_fidx.to_u64()]
+                let want_tidx = ins.b
+                if actual_tidx != want_tidx {
+                    if inst.module.types[actual_tidx.to_u64()] != inst.module.types[want_tidx.to_u64()] {
+                        if fuel_on { store.fuel = fuel }
+                        fail .Trap("indirect call type mismatch")
+                    }
+                }
+                match inst.func_targets[callee_fidx.to_u64()] {
+                    .Host(hidx) => {
+                        let c_ft = inst.module.types[actual_tidx.to_u64()]
+                        if fuel_on { store.fuel = fuel }
+                        let (nsp, nvsp) = invoke_host_func(mut store, hidx, c_ft, sp, vsp, host)?
+                        sp = nsp
+                        vsp = nvsp
+                    },
+                    .Local(callee_local) => {
+                        if frames.len() + 1 >= max_depth {
+                            if fuel_on { store.fuel = fuel }
+                            fail .Trap("call stack exhausted")
+                        }
+                        frames.push(CallFrame {
+                            local_func_idx: cur_func_idx,
+                            pc,
+                            s_locals,
+                            v_locals,
+                            sp_base,
+                            vsp_base,
+                        })
+                        cur_func_idx = callee_local
+                        pc = 0
+                        let ps = inst.module.compiled_funcs[callee_local.to_u64()].param_scalar_count.to_u64()
+                        let pv = inst.module.compiled_funcs[callee_local.to_u64()].param_v128_count.to_u64()
+                        let es = inst.module.compiled_funcs[callee_local.to_u64()].extra_scalar_locals.to_u64()
+                        let ev = inst.module.compiled_funcs[callee_local.to_u64()].extra_v128_locals.to_u64()
+                        let ms = inst.module.compiled_funcs[callee_local.to_u64()].max_scalar_stack.to_u64()
+                        let mv = inst.module.compiled_funcs[callee_local.to_u64()].max_v128_stack.to_u64()
+                        s_locals = sp - ps
+                        v_locals = vsp - pv
+                        sp_base = sp + es
+                        vsp_base = vsp + ev
+                        if sp_base + ms > store.stack.len() {
+                            ensure_scalar_cap(mut store.stack, sp_base + ms + 64)
+                        }
+                        if vsp_base + mv > store.vstack.len() {
+                            ensure_v128_cap(mut store.vstack, vsp_base + mv + 16)
+                        }
+                        for k in sp..sp_base {
+                            store.stack[k] = 0
+                        }
+                        for k in vsp..vsp_base {
+                            store.vstack[k] = V128.zero()
+                        }
+                        sp = sp_base
+                        vsp = vsp_base
+                    },
+                }
+            },
+            OP_UNREACHABLE => {
+                if fuel_on { store.fuel = fuel }
+                fail .Trap("unreachable executed")
+            },
+            OP_NOP => (),
+            OP_DROP_S => sp -= 1,
+            OP_DROP_V => vsp -= 1,
+            OP_SELECT_S => {
+                sp -= 1
+                let c = store.stack[sp].to_u32()
+                sp -= 1
+                if c == 0 {
+                    store.stack[sp - 1] = store.stack[sp]
+                }
+            },
+            OP_SELECT_V => {
+                sp -= 1
+                let c = store.stack[sp].to_u32()
+                vsp -= 1
+                if c == 0 {
+                    store.vstack[vsp - 1] = store.vstack[vsp]
+                }
+            },
+            OP_REF_IS_NULL => {
+                store.stack[sp - 1] = if store.stack[sp - 1] == REF_NULL { 1 } else { 0 }
+            },
+            OP_LOCAL_GET_V => {
+                store.vstack[vsp] = store.vstack[v_locals + ins.b.to_u64()]
+                vsp += 1
+            },
+            OP_LOCAL_SET_V => {
+                vsp -= 1
+                store.vstack[v_locals + ins.b.to_u64()] = store.vstack[vsp]
+            },
+            OP_LOCAL_TEE_V => {
+                store.vstack[v_locals + ins.b.to_u64()] = store.vstack[vsp - 1]
+            },
+            OP_GLOBAL_GET_S => {
+                let gaddr = inst.global_addrs[ins.b.to_u64()].to_u64()
+                store.stack[sp] = store.globals[gaddr].scalar
+                sp += 1
+            },
+            OP_GLOBAL_SET_S => {
+                sp -= 1
+                let gaddr = inst.global_addrs[ins.b.to_u64()].to_u64()
+                store.globals[gaddr].scalar = store.stack[sp]
+            },
+            OP_GLOBAL_GET_V => {
+                let gaddr = inst.global_addrs[ins.b.to_u64()].to_u64()
+                store.vstack[vsp] = store.globals[gaddr].v128
+                vsp += 1
+            },
+            OP_GLOBAL_SET_V => {
+                vsp -= 1
+                let gaddr = inst.global_addrs[ins.b.to_u64()].to_u64()
+                store.globals[gaddr].v128 = store.vstack[vsp]
+            },
+            OP_CONST_V => {
+                store.vstack[vsp] = inst.module.compiled_funcs[cur_func_idx.to_u64()].v128_consts[ins.b.to_u64()]
+                vsp += 1
+            },
+
+            // Table ops
+            OP_TABLE_GET => {
+                let idx = store.stack[sp - 1].to_u32().to_u64()
+                let taddr = inst.table_addrs[ins.b.to_u64()].to_u64()
+                if idx >= store.tables[taddr].elements.len() {
+                    fail .Trap("out of bounds table access")
+                }
+                store.stack[sp - 1] = store.tables[taddr].elements[idx]
+            },
+            OP_TABLE_SET => {
+                sp -= 1
+                let val = store.stack[sp]
+                sp -= 1
+                let idx = store.stack[sp].to_u32().to_u64()
+                let taddr = inst.table_addrs[ins.b.to_u64()].to_u64()
+                if idx >= store.tables[taddr].elements.len() {
+                    fail .Trap("out of bounds table access")
+                }
+                store.tables[taddr].elements[idx] = val
+            },
+            OP_TABLE_SIZE => {
+                let taddr = inst.table_addrs[ins.b.to_u64()].to_u64()
+                store.stack[sp] = store.tables[taddr].size().to_u64()
+                sp += 1
+            },
+            OP_TABLE_GROW => {
+                sp -= 1
+                let delta = store.stack[sp].to_u32()
+                let init = store.stack[sp - 1]
+                let taddr = inst.table_addrs[ins.b.to_u64()].to_u64()
+                let prev = store.tables[taddr].grow(init, delta)
+                store.stack[sp - 1] = prev.cast_unsigned().to_u64()
+            },
+            OP_TABLE_FILL => {
+                sp -= 1
+                let n = store.stack[sp].to_u32().to_u64()
+                sp -= 1
+                let val = store.stack[sp]
+                sp -= 1
+                let dst = store.stack[sp].to_u32().to_u64()
+                let taddr = inst.table_addrs[ins.b.to_u64()].to_u64()
+                if dst + n > store.tables[taddr].elements.len() {
+                    fail .Trap("out of bounds table access")
+                }
+                for k in 0..n {
+                    store.tables[taddr].elements[dst + k] = val
+                }
+            },
+            OP_TABLE_COPY => {
+                sp -= 1
+                let n = store.stack[sp].to_u32().to_u64()
+                sp -= 1
+                let s = store.stack[sp].to_u32().to_u64()
+                sp -= 1
+                let d = store.stack[sp].to_u32().to_u64()
+                let daddr = inst.table_addrs[ins.a.to_u64()].to_u64()
+                let saddr = inst.table_addrs[ins.b.to_u64()].to_u64()
+                if d + n > store.tables[daddr].elements.len() || s + n > store.tables[saddr].elements.len() {
+                    fail .Trap("out of bounds table access")
+                }
+                if daddr == saddr {
+                    store.tables[daddr].elements.copy_within(d, s, n)
+                } else {
+                    for k in 0..n {
+                        store.tables[daddr].elements[d + k] = store.tables[saddr].elements[s + k]
+                    }
+                }
+            },
+            OP_TABLE_INIT => {
+                sp -= 1
+                let n = store.stack[sp].to_u32().to_u64()
+                sp -= 1
+                let s = store.stack[sp].to_u32().to_u64()
+                sp -= 1
+                let d = store.stack[sp].to_u32().to_u64()
+                let taddr = inst.table_addrs[ins.a.to_u64()].to_u64()
+                let eidx = ins.b.to_u64()
+                let seg_len = if inst.dropped_elems[eidx] { 0 } else { inst.module.elems[eidx].items.len() }
+                if s + n > seg_len || d + n > store.tables[taddr].elements.len() {
+                    fail .Trap("out of bounds table access")
+                }
+                for k in 0..n {
+                    let v = eval_init_expr(inst.module.elems[eidx].items[s + k], store, inst.global_addrs)
+                    store.tables[taddr].elements[d + k] = v.to_raw_scalar()
+                }
+            },
+            OP_ELEM_DROP => {
+                inst.dropped_elems[ins.b.to_u64()] = true
+            },
+
+            // Memory loads & stores
+            OP_I32_LOAD | OP_F32_LOAD => {
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp - 1].to_u32(), ins.b, 4)?
+                store.stack[sp - 1] = std.bytes.load_u32_le(store.memories[maddr].data, ea).to_u64()
+            },
+            OP_I64_LOAD | OP_F64_LOAD => {
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp - 1].to_u32(), ins.b, 8)?
+                store.stack[sp - 1] = std.bytes.load_u64_le(store.memories[maddr].data, ea)
+            },
+            OP_I32_LOAD8_S => {
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp - 1].to_u32(), ins.b, 1)?
+                store.stack[sp - 1] = store.memories[maddr].data[ea].to_i8().to_i32().cast_unsigned().to_u64()
+            },
+            OP_I32_LOAD8_U => {
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp - 1].to_u32(), ins.b, 1)?
+                store.stack[sp - 1] = store.memories[maddr].data[ea].to_u64()
+            },
+            OP_I32_LOAD16_S => {
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp - 1].to_u32(), ins.b, 2)?
+                store.stack[sp - 1] = std.bytes.load_i16_le(store.memories[maddr].data, ea).to_i32().cast_unsigned().to_u64()
+            },
+            OP_I32_LOAD16_U => {
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp - 1].to_u32(), ins.b, 2)?
+                store.stack[sp - 1] = std.bytes.load_u16_le(store.memories[maddr].data, ea).to_u64()
+            },
+            OP_I64_LOAD8_S => {
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp - 1].to_u32(), ins.b, 1)?
+                store.stack[sp - 1] = store.memories[maddr].data[ea].to_i8().to_i64().cast_unsigned()
+            },
+            OP_I64_LOAD8_U => {
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp - 1].to_u32(), ins.b, 1)?
+                store.stack[sp - 1] = store.memories[maddr].data[ea].to_u64()
+            },
+            OP_I64_LOAD16_S => {
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp - 1].to_u32(), ins.b, 2)?
+                store.stack[sp - 1] = std.bytes.load_i16_le(store.memories[maddr].data, ea).to_i64().cast_unsigned()
+            },
+            OP_I64_LOAD16_U => {
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp - 1].to_u32(), ins.b, 2)?
+                store.stack[sp - 1] = std.bytes.load_u16_le(store.memories[maddr].data, ea).to_u64()
+            },
+            OP_I64_LOAD32_S => {
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp - 1].to_u32(), ins.b, 4)?
+                store.stack[sp - 1] = std.bytes.load_i32_le(store.memories[maddr].data, ea).to_i64().cast_unsigned()
+            },
+            OP_I64_LOAD32_U => {
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp - 1].to_u32(), ins.b, 4)?
+                store.stack[sp - 1] = std.bytes.load_u32_le(store.memories[maddr].data, ea).to_u64()
+            },
+            OP_I32_STORE | OP_F32_STORE | OP_I64_STORE32 => {
+                sp -= 2
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp].to_u32(), ins.b, 4)?
+                store.memories[maddr].data.put_u32_le(ea, store.stack[sp + 1].to_u32())
+            },
+            OP_I64_STORE | OP_F64_STORE => {
+                sp -= 2
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp].to_u32(), ins.b, 8)?
+                store.memories[maddr].data.put_u64_le(ea, store.stack[sp + 1])
+            },
+            OP_I32_STORE8 | OP_I64_STORE8 => {
+                sp -= 2
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp].to_u32(), ins.b, 1)?
+                store.memories[maddr].data[ea] = (store.stack[sp + 1] & 0xFF).to_u8()
+            },
+            OP_I32_STORE16 | OP_I64_STORE16 => {
+                sp -= 2
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp].to_u32(), ins.b, 2)?
+                store.memories[maddr].data.put_u16_le(ea, (store.stack[sp + 1] & 0xFFFF).to_u16())
+            },
+            OP_MEMORY_SIZE => {
+                let maddr = inst.mem_addrs[ins.b.to_u64()].to_u64()
+                store.stack[sp] = store.memories[maddr].page_count().to_u64()
+                sp += 1
+            },
+            OP_MEMORY_GROW => {
+                let delta = store.stack[sp - 1].to_u32()
+                let maddr = inst.mem_addrs[ins.b.to_u64()].to_u64()
+                let prev = store.memories[maddr].grow(delta)
+                store.stack[sp - 1] = prev.cast_unsigned().to_u64()
+            },
+            OP_MEMORY_INIT => {
+                sp -= 3
+                let dst = store.stack[sp].to_u32().to_u64()
+                let src = store.stack[sp + 1].to_u32().to_u64()
+                let n = store.stack[sp + 2].to_u32().to_u64()
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let didx = ins.b.to_u64()
+                let seg_len = if inst.dropped_datas[didx] { 0 } else { inst.module.datas[didx].bytes.len() }
+                if src + n > seg_len || dst + n > store.memories[maddr].data.len() {
+                    fail .Trap("out of bounds memory access")
+                }
+                if n > 0 {
+                    store.memories[maddr].data.copy_from_slice(dst, inst.module.datas[didx].bytes, src, n)
+                }
+            },
+            OP_DATA_DROP => {
+                inst.dropped_datas[ins.b.to_u64()] = true
+            },
+            OP_MEMORY_COPY => {
+                sp -= 3
+                let dst = store.stack[sp].to_u32().to_u64()
+                let src = store.stack[sp + 1].to_u32().to_u64()
+                let n = store.stack[sp + 2].to_u32().to_u64()
+                let daddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let saddr = inst.mem_addrs[ins.b.to_u64()].to_u64()
+                if dst + n > store.memories[daddr].data.len() || src + n > store.memories[saddr].data.len() {
+                    fail .Trap("out of bounds memory access")
+                }
+                if n > 0 {
+                    if daddr == saddr {
+                        store.memories[daddr].data.copy_within(dst, src, n)
+                    } else {
+                        for k in 0..n {
+                            store.memories[daddr].data[dst + k] = store.memories[saddr].data[src + k]
+                        }
+                    }
+                }
+            },
+            OP_MEMORY_FILL => {
+                sp -= 3
+                let dst = store.stack[sp].to_u32().to_u64()
+                let fill_b = (store.stack[sp + 1] & 0xFF).to_u8()
+                let n = store.stack[sp + 2].to_u32().to_u64()
+                let maddr = inst.mem_addrs[ins.b.to_u64()].to_u64()
+                if dst + n > store.memories[maddr].data.len() {
+                    fail .Trap("out of bounds memory access")
+                }
+                let i: u64 = 0
+                if n >= 16 {
+                    let vfill = std.simd.u8x16.splat(fill_b)
+                    while i + 16 <= n {
+                        std.simd.u8x16.store(vfill, mut store.memories[maddr].data, dst + i)
+                        i += 16
+                    }
+                }
+                while i < n {
+                    store.memories[maddr].data[dst + i] = fill_b
+                    i += 1
+                }
+            },
+
+            // Remaining i32 numeric ops
+            OP_I32_LT_U => {
+                sp -= 1
+                store.stack[sp - 1] = if store.stack[sp - 1].to_u32() < store.stack[sp].to_u32() { 1 } else { 0 }
+            },
+            OP_I32_GT_U => {
+                sp -= 1
+                store.stack[sp - 1] = if store.stack[sp - 1].to_u32() > store.stack[sp].to_u32() { 1 } else { 0 }
+            },
+            OP_I32_LE_U => {
+                sp -= 1
+                store.stack[sp - 1] = if store.stack[sp - 1].to_u32() <= store.stack[sp].to_u32() { 1 } else { 0 }
+            },
+            OP_I32_GE_U => {
+                sp -= 1
+                store.stack[sp - 1] = if store.stack[sp - 1].to_u32() >= store.stack[sp].to_u32() { 1 } else { 0 }
+            },
+            OP_I32_CLZ => {
+                store.stack[sp - 1] = store.stack[sp - 1].to_u32().leading_zeros().to_u64()
+            },
+            OP_I32_CTZ => {
+                store.stack[sp - 1] = store.stack[sp - 1].to_u32().trailing_zeros().to_u64()
+            },
+            OP_I32_POPCNT => {
+                store.stack[sp - 1] = store.stack[sp - 1].to_u32().popcount().to_u64()
+            },
+            OP_I32_DIV_S => {
+                sp -= 1
+                let a = store.stack[sp - 1].to_u32().cast_signed()
+                let b = store.stack[sp].to_u32().cast_signed()
+                if b == 0 { fail .Trap("integer divide by zero") }
+                if a == std.i32.MIN && b == -1 { fail .Trap("integer overflow") }
+                store.stack[sp - 1] = (a / b).cast_unsigned().to_u64()
+            },
+            OP_I32_DIV_U => {
+                sp -= 1
+                let a = store.stack[sp - 1].to_u32()
+                let b = store.stack[sp].to_u32()
+                if b == 0 { fail .Trap("integer divide by zero") }
+                store.stack[sp - 1] = (a / b).to_u64()
+            },
+            OP_I32_REM_S => {
+                sp -= 1
+                let a = store.stack[sp - 1].to_u32().cast_signed()
+                let b = store.stack[sp].to_u32().cast_signed()
+                if b == 0 { fail .Trap("integer divide by zero") }
+                if a == std.i32.MIN && b == -1 {
+                    store.stack[sp - 1] = 0
+                } else {
+                    store.stack[sp - 1] = (a % b).cast_unsigned().to_u64()
+                }
+            },
+            OP_I32_REM_U => {
+                sp -= 1
+                let a = store.stack[sp - 1].to_u32()
+                let b = store.stack[sp].to_u32()
+                if b == 0 { fail .Trap("integer divide by zero") }
+                store.stack[sp - 1] = (a % b).to_u64()
+            },
+            OP_I32_AND => {
+                sp -= 1
+                store.stack[sp - 1] = (store.stack[sp - 1].to_u32() & store.stack[sp].to_u32()).to_u64()
+            },
+            OP_I32_OR => {
+                sp -= 1
+                store.stack[sp - 1] = (store.stack[sp - 1].to_u32() | store.stack[sp].to_u32()).to_u64()
+            },
+            OP_I32_XOR => {
+                sp -= 1
+                store.stack[sp - 1] = (store.stack[sp - 1].to_u32() ^ store.stack[sp].to_u32()).to_u64()
+            },
+            OP_I32_SHL => {
+                sp -= 1
+                let a = store.stack[sp - 1].to_u32()
+                let b = store.stack[sp].to_u32() & 31
+                store.stack[sp - 1] = (a << b).to_u64()
+            },
+            OP_I32_SHR_S => {
+                sp -= 1
+                let a = store.stack[sp - 1].to_u32().cast_signed()
+                let b = store.stack[sp].to_u32() & 31
+                store.stack[sp - 1] = (a >> b.cast_signed()).cast_unsigned().to_u64()
+            },
+            OP_I32_SHR_U => {
+                sp -= 1
+                let a = store.stack[sp - 1].to_u32()
+                let b = store.stack[sp].to_u32() & 31
+                store.stack[sp - 1] = (a >> b).to_u64()
+            },
+            OP_I32_ROTL => {
+                sp -= 1
+                let a = store.stack[sp - 1].to_u32()
+                let b = store.stack[sp].to_u32() & 31
+                store.stack[sp - 1] = a.rotate_left(b).to_u64()
+            },
+            OP_I32_ROTR => {
+                sp -= 1
+                let a = store.stack[sp - 1].to_u32()
+                let b = store.stack[sp].to_u32() & 31
+                store.stack[sp - 1] = a.rotate_right(b).to_u64()
+            },
+
+            // i64 numeric ops
+            OP_I64_EQZ => {
+                store.stack[sp - 1] = if store.stack[sp - 1] == 0 { 1 } else { 0 }
+            },
+            OP_I64_EQ => {
+                sp -= 1
+                store.stack[sp - 1] = if store.stack[sp - 1] == store.stack[sp] { 1 } else { 0 }
+            },
+            OP_I64_NE => {
+                sp -= 1
+                store.stack[sp - 1] = if store.stack[sp - 1] != store.stack[sp] { 1 } else { 0 }
+            },
+            OP_I64_LT_S => {
+                sp -= 1
+                store.stack[sp - 1] = if store.stack[sp - 1].cast_signed() < store.stack[sp].cast_signed() { 1 } else { 0 }
+            },
+            OP_I64_LT_U => {
+                sp -= 1
+                store.stack[sp - 1] = if store.stack[sp - 1] < store.stack[sp] { 1 } else { 0 }
+            },
+            OP_I64_GT_S => {
+                sp -= 1
+                store.stack[sp - 1] = if store.stack[sp - 1].cast_signed() > store.stack[sp].cast_signed() { 1 } else { 0 }
+            },
+            OP_I64_GT_U => {
+                sp -= 1
+                store.stack[sp - 1] = if store.stack[sp - 1] > store.stack[sp] { 1 } else { 0 }
+            },
+            OP_I64_LE_S => {
+                sp -= 1
+                store.stack[sp - 1] = if store.stack[sp - 1].cast_signed() <= store.stack[sp].cast_signed() { 1 } else { 0 }
+            },
+            OP_I64_LE_U => {
+                sp -= 1
+                store.stack[sp - 1] = if store.stack[sp - 1] <= store.stack[sp] { 1 } else { 0 }
+            },
+            OP_I64_GE_S => {
+                sp -= 1
+                store.stack[sp - 1] = if store.stack[sp - 1].cast_signed() >= store.stack[sp].cast_signed() { 1 } else { 0 }
+            },
+            OP_I64_GE_U => {
+                sp -= 1
+                store.stack[sp - 1] = if store.stack[sp - 1] >= store.stack[sp] { 1 } else { 0 }
+            },
+            OP_I64_CLZ => store.stack[sp - 1] = store.stack[sp - 1].leading_zeros(),
+            OP_I64_CTZ => store.stack[sp - 1] = store.stack[sp - 1].trailing_zeros(),
+            OP_I64_POPCNT => store.stack[sp - 1] = store.stack[sp - 1].popcount(),
+            OP_I64_ADD => {
+                sp -= 1
+                store.stack[sp - 1] = store.stack[sp - 1] + store.stack[sp]
+            },
+            OP_I64_SUB => {
+                sp -= 1
+                store.stack[sp - 1] = store.stack[sp - 1] - store.stack[sp]
+            },
+            OP_I64_MUL => {
+                sp -= 1
+                store.stack[sp - 1] = store.stack[sp - 1] * store.stack[sp]
+            },
+            OP_I64_DIV_S => {
+                sp -= 1
+                let a = store.stack[sp - 1].cast_signed()
+                let b = store.stack[sp].cast_signed()
+                if b == 0 { fail .Trap("integer divide by zero") }
+                if a == std.i64.MIN && b == -1 { fail .Trap("integer overflow") }
+                store.stack[sp - 1] = (a / b).cast_unsigned()
+            },
+            OP_I64_DIV_U => {
+                sp -= 1
+                let a = store.stack[sp - 1]
+                let b = store.stack[sp]
+                if b == 0 { fail .Trap("integer divide by zero") }
+                store.stack[sp - 1] = a / b
+            },
+            OP_I64_REM_S => {
+                sp -= 1
+                let a = store.stack[sp - 1].cast_signed()
+                let b = store.stack[sp].cast_signed()
+                if b == 0 { fail .Trap("integer divide by zero") }
+                if a == std.i64.MIN && b == -1 {
+                    store.stack[sp - 1] = 0
+                } else {
+                    store.stack[sp - 1] = (a % b).cast_unsigned()
+                }
+            },
+            OP_I64_REM_U => {
+                sp -= 1
+                let a = store.stack[sp - 1]
+                let b = store.stack[sp]
+                if b == 0 { fail .Trap("integer divide by zero") }
+                store.stack[sp - 1] = a % b
+            },
+            OP_I64_AND => {
+                sp -= 1
+                store.stack[sp - 1] = store.stack[sp - 1] & store.stack[sp]
+            },
+            OP_I64_OR => {
+                sp -= 1
+                store.stack[sp - 1] = store.stack[sp - 1] | store.stack[sp]
+            },
+            OP_I64_XOR => {
+                sp -= 1
+                store.stack[sp - 1] = store.stack[sp - 1] ^ store.stack[sp]
+            },
+            OP_I64_SHL => {
+                sp -= 1
+                store.stack[sp - 1] = store.stack[sp - 1] << (store.stack[sp] & 63)
+            },
+            OP_I64_SHR_S => {
+                sp -= 1
+                let a = store.stack[sp - 1].cast_signed()
+                let b = (store.stack[sp] & 63).cast_signed()
+                store.stack[sp - 1] = (a >> b).cast_unsigned()
+            },
+            OP_I64_SHR_U => {
+                sp -= 1
+                store.stack[sp - 1] = store.stack[sp - 1] >> (store.stack[sp] & 63)
+            },
+            OP_I64_ROTL => {
+                sp -= 1
+                store.stack[sp - 1] = store.stack[sp - 1].rotate_left(store.stack[sp] & 63)
+            },
+            OP_I64_ROTR => {
+                sp -= 1
+                store.stack[sp - 1] = store.stack[sp - 1].rotate_right(store.stack[sp] & 63)
+            },
+
+            // f32 ops
+            OP_F32_EQ => {
+                sp -= 1
+                let a = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                let b = std.f32.from_bits(store.stack[sp].to_u32())
+                store.stack[sp - 1] = if a == b { 1 } else { 0 }
+            },
+            OP_F32_NE => {
+                sp -= 1
+                let a = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                let b = std.f32.from_bits(store.stack[sp].to_u32())
+                store.stack[sp - 1] = if a != b { 1 } else { 0 }
+            },
+            OP_F32_LT => {
+                sp -= 1
+                let a = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                let b = std.f32.from_bits(store.stack[sp].to_u32())
+                store.stack[sp - 1] = if a < b { 1 } else { 0 }
+            },
+            OP_F32_GT => {
+                sp -= 1
+                let a = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                let b = std.f32.from_bits(store.stack[sp].to_u32())
+                store.stack[sp - 1] = if a > b { 1 } else { 0 }
+            },
+            OP_F32_LE => {
+                sp -= 1
+                let a = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                let b = std.f32.from_bits(store.stack[sp].to_u32())
+                store.stack[sp - 1] = if a <= b { 1 } else { 0 }
+            },
+            OP_F32_GE => {
+                sp -= 1
+                let a = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                let b = std.f32.from_bits(store.stack[sp].to_u32())
+                store.stack[sp - 1] = if a >= b { 1 } else { 0 }
+            },
+            OP_F32_ABS => store.stack[sp - 1] = (store.stack[sp - 1].to_u32() & 0x7FFF_FFFF).to_u64(),
+            OP_F32_NEG => store.stack[sp - 1] = (store.stack[sp - 1].to_u32() ^ 0x8000_0000).to_u64(),
+            OP_F32_CEIL => {
+                let x = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                store.stack[sp - 1] = x.ceil().to_bits().to_u64()
+            },
+            OP_F32_FLOOR => {
+                let x = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                store.stack[sp - 1] = x.floor().to_bits().to_u64()
+            },
+            OP_F32_TRUNC => {
+                let x = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                store.stack[sp - 1] = x.trunc().to_bits().to_u64()
+            },
+            OP_F32_NEAREST => {
+                let x = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                store.stack[sp - 1] = x.round_ties_even().to_bits().to_u64()
+            },
+            OP_F32_SQRT => {
+                let x = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                store.stack[sp - 1] = x.sqrt().to_bits().to_u64()
+            },
+            OP_F32_ADD => {
+                sp -= 1
+                let a = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                let b = std.f32.from_bits(store.stack[sp].to_u32())
+                store.stack[sp - 1] = (a + b).to_bits().to_u64()
+            },
+            OP_F32_SUB => {
+                sp -= 1
+                let a = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                let b = std.f32.from_bits(store.stack[sp].to_u32())
+                store.stack[sp - 1] = (a - b).to_bits().to_u64()
+            },
+            OP_F32_MUL => {
+                sp -= 1
+                let a = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                let b = std.f32.from_bits(store.stack[sp].to_u32())
+                store.stack[sp - 1] = (a * b).to_bits().to_u64()
+            },
+            OP_F32_DIV => {
+                sp -= 1
+                let a = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                let b = std.f32.from_bits(store.stack[sp].to_u32())
+                store.stack[sp - 1] = (a / b).to_bits().to_u64()
+            },
+            OP_F32_MIN => {
+                sp -= 1
+                let a = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                let b = std.f32.from_bits(store.stack[sp].to_u32())
+                store.stack[sp - 1] = std.f32.minimum(a, b).to_bits().to_u64()
+            },
+            OP_F32_MAX => {
+                sp -= 1
+                let a = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                let b = std.f32.from_bits(store.stack[sp].to_u32())
+                store.stack[sp - 1] = std.f32.maximum(a, b).to_bits().to_u64()
+            },
+            OP_F32_COPYSIGN => {
+                sp -= 1
+                let a = store.stack[sp - 1].to_u32()
+                let b = store.stack[sp].to_u32()
+                store.stack[sp - 1] = ((a & 0x7FFF_FFFF) | (b & 0x8000_0000)).to_u64()
+            },
+
+            // f64 ops
+            OP_F64_EQ => {
+                sp -= 1
+                let a = std.f64.from_bits(store.stack[sp - 1])
+                let b = std.f64.from_bits(store.stack[sp])
+                store.stack[sp - 1] = if a == b { 1 } else { 0 }
+            },
+            OP_F64_NE => {
+                sp -= 1
+                let a = std.f64.from_bits(store.stack[sp - 1])
+                let b = std.f64.from_bits(store.stack[sp])
+                store.stack[sp - 1] = if a != b { 1 } else { 0 }
+            },
+            OP_F64_LT => {
+                sp -= 1
+                let a = std.f64.from_bits(store.stack[sp - 1])
+                let b = std.f64.from_bits(store.stack[sp])
+                store.stack[sp - 1] = if a < b { 1 } else { 0 }
+            },
+            OP_F64_GT => {
+                sp -= 1
+                let a = std.f64.from_bits(store.stack[sp - 1])
+                let b = std.f64.from_bits(store.stack[sp])
+                store.stack[sp - 1] = if a > b { 1 } else { 0 }
+            },
+            OP_F64_LE => {
+                sp -= 1
+                let a = std.f64.from_bits(store.stack[sp - 1])
+                let b = std.f64.from_bits(store.stack[sp])
+                store.stack[sp - 1] = if a <= b { 1 } else { 0 }
+            },
+            OP_F64_GE => {
+                sp -= 1
+                let a = std.f64.from_bits(store.stack[sp - 1])
+                let b = std.f64.from_bits(store.stack[sp])
+                store.stack[sp - 1] = if a >= b { 1 } else { 0 }
+            },
+            OP_F64_ABS => store.stack[sp - 1] = store.stack[sp - 1] & 0x7FFF_FFFF_FFFF_FFFF,
+            OP_F64_NEG => store.stack[sp - 1] = store.stack[sp - 1] ^ 0x8000_0000_0000_0000,
+            OP_F64_CEIL => {
+                let x = std.f64.from_bits(store.stack[sp - 1])
+                store.stack[sp - 1] = x.ceil().to_bits()
+            },
+            OP_F64_FLOOR => {
+                let x = std.f64.from_bits(store.stack[sp - 1])
+                store.stack[sp - 1] = x.floor().to_bits()
+            },
+            OP_F64_TRUNC => {
+                let x = std.f64.from_bits(store.stack[sp - 1])
+                store.stack[sp - 1] = x.trunc().to_bits()
+            },
+            OP_F64_NEAREST => {
+                let x = std.f64.from_bits(store.stack[sp - 1])
+                store.stack[sp - 1] = x.round_ties_even().to_bits()
+            },
+            OP_F64_SQRT => {
+                let x = std.f64.from_bits(store.stack[sp - 1])
+                store.stack[sp - 1] = x.sqrt().to_bits()
+            },
+            OP_F64_ADD => {
+                sp -= 1
+                let a = std.f64.from_bits(store.stack[sp - 1])
+                let b = std.f64.from_bits(store.stack[sp])
+                store.stack[sp - 1] = (a + b).to_bits()
+            },
+            OP_F64_SUB => {
+                sp -= 1
+                let a = std.f64.from_bits(store.stack[sp - 1])
+                let b = std.f64.from_bits(store.stack[sp])
+                store.stack[sp - 1] = (a - b).to_bits()
+            },
+            OP_F64_MUL => {
+                sp -= 1
+                let a = std.f64.from_bits(store.stack[sp - 1])
+                let b = std.f64.from_bits(store.stack[sp])
+                store.stack[sp - 1] = (a * b).to_bits()
+            },
+            OP_F64_DIV => {
+                sp -= 1
+                let a = std.f64.from_bits(store.stack[sp - 1])
+                let b = std.f64.from_bits(store.stack[sp])
+                store.stack[sp - 1] = (a / b).to_bits()
+            },
+            OP_F64_MIN => {
+                sp -= 1
+                let a = std.f64.from_bits(store.stack[sp - 1])
+                let b = std.f64.from_bits(store.stack[sp])
+                store.stack[sp - 1] = std.f64.minimum(a, b).to_bits()
+            },
+            OP_F64_MAX => {
+                sp -= 1
+                let a = std.f64.from_bits(store.stack[sp - 1])
+                let b = std.f64.from_bits(store.stack[sp])
+                store.stack[sp - 1] = std.f64.maximum(a, b).to_bits()
+            },
+            OP_F64_COPYSIGN => {
+                sp -= 1
+                let a = store.stack[sp - 1]
+                let b = store.stack[sp]
+                store.stack[sp - 1] = (a & 0x7FFF_FFFF_FFFF_FFFF) | (b & 0x8000_0000_0000_0000)
+            },
+
+            // Conversions, sign-extension, saturating trunc
+            OP_I32_WRAP_I64 => store.stack[sp - 1] = store.stack[sp - 1] & 0xFFFF_FFFF,
+            OP_I32_TRUNC_F32_S => {
+                let x = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                store.stack[sp - 1] = trunc_f32_s_i32(x)?.cast_unsigned().to_u64()
+            },
+            OP_I32_TRUNC_F32_U => {
+                let x = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                store.stack[sp - 1] = trunc_f32_u_i32(x)?.to_u64()
+            },
+            OP_I32_TRUNC_F64_S => {
+                let x = std.f64.from_bits(store.stack[sp - 1])
+                store.stack[sp - 1] = trunc_f64_s_i32(x)?.cast_unsigned().to_u64()
+            },
+            OP_I32_TRUNC_F64_U => {
+                let x = std.f64.from_bits(store.stack[sp - 1])
+                store.stack[sp - 1] = trunc_f64_u_i32(x)?.to_u64()
+            },
+            OP_I64_EXTEND_I32_S => {
+                store.stack[sp - 1] = store.stack[sp - 1].to_u32().cast_signed().to_i64().cast_unsigned()
+            },
+            OP_I64_EXTEND_I32_U => {
+                store.stack[sp - 1] = store.stack[sp - 1] & 0xFFFF_FFFF
+            },
+            OP_I64_TRUNC_F32_S => {
+                let x = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                store.stack[sp - 1] = trunc_f32_s_i64(x)?.cast_unsigned()
+            },
+            OP_I64_TRUNC_F32_U => {
+                let x = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                store.stack[sp - 1] = trunc_f32_u_i64(x)?
+            },
+            OP_I64_TRUNC_F64_S => {
+                let x = std.f64.from_bits(store.stack[sp - 1])
+                store.stack[sp - 1] = trunc_f64_s_i64(x)?.cast_unsigned()
+            },
+            OP_I64_TRUNC_F64_U => {
+                let x = std.f64.from_bits(store.stack[sp - 1])
+                store.stack[sp - 1] = trunc_f64_u_i64(x)?
+            },
+            OP_F32_CONVERT_I32_S => {
+                store.stack[sp - 1] = store.stack[sp - 1].to_u32().cast_signed().to_f32().to_bits().to_u64()
+            },
+            OP_F32_CONVERT_I32_U => {
+                store.stack[sp - 1] = store.stack[sp - 1].to_u32().to_f32().to_bits().to_u64()
+            },
+            OP_F32_CONVERT_I64_S => {
+                store.stack[sp - 1] = store.stack[sp - 1].cast_signed().to_f32().to_bits().to_u64()
+            },
+            OP_F32_CONVERT_I64_U => {
+                store.stack[sp - 1] = store.stack[sp - 1].to_f32().to_bits().to_u64()
+            },
+            OP_F32_DEMOTE_F64 => {
+                store.stack[sp - 1] = std.f64.from_bits(store.stack[sp - 1]).to_f32().to_bits().to_u64()
+            },
+            OP_F64_CONVERT_I32_S => {
+                store.stack[sp - 1] = store.stack[sp - 1].to_u32().cast_signed().to_f64().to_bits()
+            },
+            OP_F64_CONVERT_I32_U => {
+                store.stack[sp - 1] = store.stack[sp - 1].to_u32().to_f64().to_bits()
+            },
+            OP_F64_CONVERT_I64_S => {
+                store.stack[sp - 1] = store.stack[sp - 1].cast_signed().to_f64().to_bits()
+            },
+            OP_F64_CONVERT_I64_U => {
+                store.stack[sp - 1] = store.stack[sp - 1].to_f64().to_bits()
+            },
+            OP_F64_PROMOTE_F32 => {
+                store.stack[sp - 1] = std.f32.from_bits(store.stack[sp - 1].to_u32()).to_f64().to_bits()
+            },
+            OP_I32_EXTEND8_S => {
+                store.stack[sp - 1] = (store.stack[sp - 1] & 0xFF).to_u8().to_i8().to_i32().cast_unsigned().to_u64()
+            },
+            OP_I32_EXTEND16_S => {
+                store.stack[sp - 1] = (store.stack[sp - 1] & 0xFFFF).to_u16().to_i16().to_i32().cast_unsigned().to_u64()
+            },
+            OP_I64_EXTEND8_S => {
+                store.stack[sp - 1] = (store.stack[sp - 1] & 0xFF).to_u8().to_i8().to_i64().cast_unsigned()
+            },
+            OP_I64_EXTEND16_S => {
+                store.stack[sp - 1] = (store.stack[sp - 1] & 0xFFFF).to_u16().to_i16().to_i64().cast_unsigned()
+            },
+            OP_I64_EXTEND32_S => {
+                store.stack[sp - 1] = store.stack[sp - 1].to_u32().cast_signed().to_i64().cast_unsigned()
+            },
+            OP_I32_TRUNC_SAT_F32_S => {
+                let x = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                store.stack[sp - 1] = std.f32.to_i32_sat(x).cast_unsigned().to_u64()
+            },
+            OP_I32_TRUNC_SAT_F32_U => {
+                let x = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                store.stack[sp - 1] = std.f32.to_u32_sat(x).to_u64()
+            },
+            OP_I32_TRUNC_SAT_F64_S => {
+                let x = std.f64.from_bits(store.stack[sp - 1])
+                store.stack[sp - 1] = std.f64.to_i32_sat(x).cast_unsigned().to_u64()
+            },
+            OP_I32_TRUNC_SAT_F64_U => {
+                let x = std.f64.from_bits(store.stack[sp - 1])
+                store.stack[sp - 1] = std.f64.to_u32_sat(x).to_u64()
+            },
+            OP_I64_TRUNC_SAT_F32_S => {
+                let x = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                store.stack[sp - 1] = trunc_sat_f32_s_i64(x).cast_unsigned()
+            },
+            OP_I64_TRUNC_SAT_F32_U => {
+                let x = std.f32.from_bits(store.stack[sp - 1].to_u32())
+                store.stack[sp - 1] = trunc_sat_f32_u_i64(x)
+            },
+            OP_I64_TRUNC_SAT_F64_S => {
+                let x = std.f64.from_bits(store.stack[sp - 1])
+                store.stack[sp - 1] = trunc_sat_f64_s_i64(x).cast_unsigned()
+            },
+            OP_I64_TRUNC_SAT_F64_U => {
+                let x = std.f64.from_bits(store.stack[sp - 1])
+                store.stack[sp - 1] = trunc_sat_f64_u_i64(x)
+            },
+
+            // SIMD128 memory ops
+            OP_V128_LOAD => {
+                sp -= 1
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp].to_u32(), ins.b, 16)?
+                store.vstack[vsp] = V128 {
+                    lo: std.bytes.load_u64_le(store.memories[maddr].data, ea),
+                    hi: std.bytes.load_u64_le(store.memories[maddr].data, ea + 8),
+                }
+                vsp += 1
+            },
+            OP_V128_STORE => {
+                sp -= 1
+                vsp -= 1
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp].to_u32(), ins.b, 16)?
+                let v = store.vstack[vsp]
+                store.memories[maddr].data.put_u64_le(ea, v.lo)
+                store.memories[maddr].data.put_u64_le(ea + 8, v.hi)
+            },
+            OP_V128_LOAD8X8_S | OP_V128_LOAD8X8_U | OP_V128_LOAD16X4_S | OP_V128_LOAD16X4_U
+            | OP_V128_LOAD32X2_S | OP_V128_LOAD32X2_U | OP_V128_LOAD8_SPLAT | OP_V128_LOAD16_SPLAT
+            | OP_V128_LOAD32_SPLAT | OP_V128_LOAD64_SPLAT | OP_V128_LOAD32_ZERO | OP_V128_LOAD64_ZERO => {
+                sp -= 1
+                let maddr = inst.mem_addrs[ins.a.to_u64()].to_u64()
+                store.vstack[vsp] = exec_simd_mem_load(ins.op, store.memories[maddr].data, store.stack[sp].to_u32(), ins.b)?
+                vsp += 1
+            },
+            OP_V128_LOAD8_LANE => {
+                sp -= 1
+                let lane = (ins.a & 0xFF).to_u32()
+                let maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp].to_u32(), ins.b, 1)?
+                store.vstack[vsp - 1] = replace_lane_u8(store.vstack[vsp - 1], lane, store.memories[maddr].data[ea])
+            },
+            OP_V128_LOAD16_LANE => {
+                sp -= 1
+                let lane = (ins.a & 0xFF).to_u32()
+                let maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp].to_u32(), ins.b, 2)?
+                store.vstack[vsp - 1] = replace_lane_u16(store.vstack[vsp - 1], lane, std.bytes.load_u16_le(store.memories[maddr].data, ea))
+            },
+            OP_V128_LOAD32_LANE => {
+                sp -= 1
+                let lane = (ins.a & 0xFF).to_u32()
+                let maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp].to_u32(), ins.b, 4)?
+                store.vstack[vsp - 1] = replace_lane_u32(store.vstack[vsp - 1], lane, std.bytes.load_u32_le(store.memories[maddr].data, ea))
+            },
+            OP_V128_LOAD64_LANE => {
+                sp -= 1
+                let lane = (ins.a & 0xFF).to_u32()
+                let maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp].to_u32(), ins.b, 8)?
+                store.vstack[vsp - 1] = replace_lane_u64(store.vstack[vsp - 1], lane, std.bytes.load_u64_le(store.memories[maddr].data, ea))
+            },
+            OP_V128_STORE8_LANE => {
+                sp -= 1
+                vsp -= 1
+                let lane = (ins.a & 0xFF).to_u32()
+                let maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp].to_u32(), ins.b, 1)?
+                store.memories[maddr].data[ea] = store.vstack[vsp].u8_lane(lane)
+            },
+            OP_V128_STORE16_LANE => {
+                sp -= 1
+                vsp -= 1
+                let lane = (ins.a & 0xFF).to_u32()
+                let maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp].to_u32(), ins.b, 2)?
+                store.memories[maddr].data.put_u16_le(ea, store.vstack[vsp].u16_lane(lane))
+            },
+            OP_V128_STORE32_LANE => {
+                sp -= 1
+                vsp -= 1
+                let lane = (ins.a & 0xFF).to_u32()
+                let maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp].to_u32(), ins.b, 4)?
+                store.memories[maddr].data.put_u32_le(ea, store.vstack[vsp].u32_lane(lane))
+            },
+            OP_V128_STORE64_LANE => {
+                sp -= 1
+                vsp -= 1
+                let lane = (ins.a & 0xFF).to_u32()
+                let maddr = inst.mem_addrs[(ins.a >> 8).to_u64()].to_u64()
+                let ea = check_mem_bounds(store.memories[maddr].data, store.stack[sp].to_u32(), ins.b, 8)?
+                store.memories[maddr].data.put_u64_le(ea, store.vstack[vsp].u64_lane(lane))
+            },
+
+            // SIMD128 shuffle, splat, extract/replace lane, bitselect, shifts, reductions
+            OP_I8X16_SHUFFLE => {
+                vsp -= 1
+                let mask = inst.module.compiled_funcs[cur_func_idx.to_u64()].v128_consts[ins.b.to_u64()]
+                store.vstack[vsp - 1] = exec_simd_shuffle(store.vstack[vsp - 1], store.vstack[vsp], mask)
+            },
+            OP_I8X16_SPLAT => {
+                sp -= 1
+                store.vstack[vsp] = V128.from_simd_u8x16(std.simd.u8x16.splat((store.stack[sp] & 0xFF).to_u8()))
+                vsp += 1
+            },
+            OP_I16X8_SPLAT => {
+                sp -= 1
+                store.vstack[vsp] = V128.from_simd_i16x8(std.simd.i16x8.splat((store.stack[sp] & 0xFFFF).to_u16().to_i16()))
+                vsp += 1
+            },
+            OP_I32X4_SPLAT | OP_F32X4_SPLAT => {
+                sp -= 1
+                let u = store.stack[sp].to_u32().to_u64()
+                let pair = u | (u << 32)
+                store.vstack[vsp] = V128 { lo: pair, hi: pair }
+                vsp += 1
+            },
+            OP_I64X2_SPLAT | OP_F64X2_SPLAT => {
+                sp -= 1
+                let u = store.stack[sp]
+                store.vstack[vsp] = V128 { lo: u, hi: u }
+                vsp += 1
+            },
+            OP_I8X16_EXTRACT_LANE_S => {
+                vsp -= 1
+                store.stack[sp] = store.vstack[vsp].i8_lane(ins.a.to_u32()).to_i32().cast_unsigned().to_u64()
+                sp += 1
+            },
+            OP_I8X16_EXTRACT_LANE_U => {
+                vsp -= 1
+                store.stack[sp] = store.vstack[vsp].u8_lane(ins.a.to_u32()).to_u64()
+                sp += 1
+            },
+            OP_I8X16_REPLACE_LANE => {
+                sp -= 1
+                store.vstack[vsp - 1] = replace_lane_u8(store.vstack[vsp - 1], ins.a.to_u32(), (store.stack[sp] & 0xFF).to_u8())
+            },
+            OP_I16X8_EXTRACT_LANE_S => {
+                vsp -= 1
+                store.stack[sp] = store.vstack[vsp].i16_lane(ins.a.to_u32()).to_i32().cast_unsigned().to_u64()
+                sp += 1
+            },
+            OP_I16X8_EXTRACT_LANE_U => {
+                vsp -= 1
+                store.stack[sp] = store.vstack[vsp].u16_lane(ins.a.to_u32()).to_u64()
+                sp += 1
+            },
+            OP_I16X8_REPLACE_LANE => {
+                sp -= 1
+                store.vstack[vsp - 1] = replace_lane_u16(store.vstack[vsp - 1], ins.a.to_u32(), (store.stack[sp] & 0xFFFF).to_u16())
+            },
+            OP_I32X4_EXTRACT_LANE | OP_F32X4_EXTRACT_LANE => {
+                vsp -= 1
+                store.stack[sp] = store.vstack[vsp].u32_lane(ins.a.to_u32()).to_u64()
+                sp += 1
+            },
+            OP_I32X4_REPLACE_LANE | OP_F32X4_REPLACE_LANE => {
+                sp -= 1
+                store.vstack[vsp - 1] = replace_lane_u32(store.vstack[vsp - 1], ins.a.to_u32(), store.stack[sp].to_u32())
+            },
+            OP_I64X2_EXTRACT_LANE | OP_F64X2_EXTRACT_LANE => {
+                vsp -= 1
+                store.stack[sp] = store.vstack[vsp].u64_lane(ins.a.to_u32())
+                sp += 1
+            },
+            OP_I64X2_REPLACE_LANE | OP_F64X2_REPLACE_LANE => {
+                sp -= 1
+                store.vstack[vsp - 1] = replace_lane_u64(store.vstack[vsp - 1], ins.a.to_u32(), store.stack[sp])
+            },
+            OP_V128_BITSELECT => {
+                vsp -= 2
+                let a = store.vstack[vsp - 1]
+                let b = store.vstack[vsp]
+                let c = store.vstack[vsp + 1]
+                store.vstack[vsp - 1] = V128 {
+                    lo: (a.lo & c.lo) | (b.lo & (c.lo ^ std.u64.MAX)),
+                    hi: (a.hi & c.hi) | (b.hi & (c.hi ^ std.u64.MAX)),
+                }
+            },
+            OP_V128_ANY_TRUE => {
+                vsp -= 1
+                let v = store.vstack[vsp]
+                store.stack[sp] = if (v.lo | v.hi) != 0 { 1 } else { 0 }
+                sp += 1
+            },
+            OP_I8X16_ALL_TRUE => {
+                vsp -= 1
+                let m = store.vstack[vsp].to_u8x16() != std.simd.u8x16.splat(0)
+                store.stack[sp] = if std.simd.boolx16.all(m) { 1 } else { 0 }
+                sp += 1
+            },
+            OP_I8X16_BITMASK => {
+                vsp -= 1
+                let m = store.vstack[vsp].to_i8x16() < std.simd.i8x16.splat(0)
+                store.stack[sp] = std.simd.boolx16.bitmask(m).to_u64()
+                sp += 1
+            },
+            OP_I32X4_ALL_TRUE => {
+                vsp -= 1
+                let m = store.vstack[vsp].to_i32x4() != std.simd.i32x4.splat(0)
+                store.stack[sp] = if std.simd.boolx4.all(m) { 1 } else { 0 }
+                sp += 1
+            },
+            OP_I32X4_BITMASK => {
+                vsp -= 1
+                let m = store.vstack[vsp].to_i32x4() < std.simd.i32x4.splat(0)
+                store.stack[sp] = std.simd.boolx4.bitmask(m).to_u64()
+                sp += 1
+            },
+            OP_I32X4_SHL => {
+                sp -= 1
+                let s = store.stack[sp].to_u32() & 31
+                let aa = std.simd.u32x4.to_array(store.vstack[vsp - 1].to_u32x4())
+                store.vstack[vsp - 1] = V128.from_u32x4(aa[0] << s, aa[1] << s, aa[2] << s, aa[3] << s)
+            },
+            OP_I32X4_SHR_S => {
+                sp -= 1
+                let s = (store.stack[sp].to_u32() & 31).cast_signed()
+                let aa = std.simd.i32x4.to_array(store.vstack[vsp - 1].to_i32x4())
+                store.vstack[vsp - 1] = V128.from_i32x4(aa[0] >> s, aa[1] >> s, aa[2] >> s, aa[3] >> s)
+            },
+            OP_I32X4_SHR_U => {
+                sp -= 1
+                let s = store.stack[sp].to_u32() & 31
+                let aa = std.simd.u32x4.to_array(store.vstack[vsp - 1].to_u32x4())
+                store.vstack[vsp - 1] = V128.from_u32x4(aa[0] >> s, aa[1] >> s, aa[2] >> s, aa[3] >> s)
+            },
+
+            // Hot SIMD128 f64x2 / f32x4 / i32x4 inline fast paths
+            OP_F64X2_ADD => {
+                vsp -= 1
+                let a = store.vstack[vsp - 1].to_f64x2()
+                let b = store.vstack[vsp].to_f64x2()
+                store.vstack[vsp - 1] = V128.from_simd_f64x2(std.simd.f64x2.add(a, b))
+            },
+            OP_F64X2_MUL => {
+                vsp -= 1
+                let a = store.vstack[vsp - 1].to_f64x2()
+                let b = store.vstack[vsp].to_f64x2()
+                store.vstack[vsp - 1] = V128.from_simd_f64x2(std.simd.f64x2.mul(a, b))
+            },
+            OP_F32X4_ADD => {
+                vsp -= 1
+                let a = store.vstack[vsp - 1].to_f32x4()
+                let b = store.vstack[vsp].to_f32x4()
+                store.vstack[vsp - 1] = V128.from_simd_f32x4(std.simd.f32x4.add(a, b))
+            },
+            OP_F32X4_MUL => {
+                vsp -= 1
+                let a = store.vstack[vsp - 1].to_f32x4()
+                let b = store.vstack[vsp].to_f32x4()
+                store.vstack[vsp - 1] = V128.from_simd_f32x4(std.simd.f32x4.mul(a, b))
+            },
+            OP_I32X4_ADD => {
+                vsp -= 1
+                let a = store.vstack[vsp - 1].to_i32x4()
+                let b = store.vstack[vsp].to_i32x4()
+                store.vstack[vsp - 1] = V128.from_simd_i32x4(std.simd.i32x4.wrapping_add(a, b))
+            },
+
+            // Remaining SIMD128 unary ops
+            OP_V128_NOT | OP_I8X16_NEG | OP_I32X4_ABS | OP_I32X4_NEG | OP_I64X2_NEG
+            | OP_F32X4_ABS | OP_F32X4_NEG | OP_F32X4_SQRT
+            | OP_F64X2_ABS | OP_F64X2_NEG | OP_F64X2_SQRT
+            | OP_F32X4_CONVERT_I32X4_S | OP_F32X4_CONVERT_I32X4_U
+            | OP_I32X4_TRUNC_SAT_F32X4_S | OP_I32X4_TRUNC_SAT_F32X4_U => {
+                store.vstack[vsp - 1] = exec_simd_unary(ins.op, store.vstack[vsp - 1])
+            },
+
+            // Remaining SIMD128 binary ops
+            OP_I8X16_SWIZZLE | OP_V128_AND | OP_V128_ANDNOT | OP_V128_OR | OP_V128_XOR
+            | OP_I8X16_ADD | OP_I8X16_SUB | OP_I8X16_ADD_SAT_S | OP_I8X16_ADD_SAT_U
+            | OP_I8X16_SUB_SAT_S | OP_I8X16_SUB_SAT_U | OP_I8X16_MIN_S | OP_I8X16_MIN_U
+            | OP_I8X16_MAX_S | OP_I8X16_MAX_U | OP_I8X16_EQ | OP_I8X16_NE
+            | OP_I16X8_ADD | OP_I16X8_SUB | OP_I16X8_MUL | OP_I16X8_MIN_S | OP_I16X8_MAX_S
+            | OP_I32X4_SUB | OP_I32X4_MUL | OP_I32X4_MIN_S | OP_I32X4_MIN_U
+            | OP_I32X4_MAX_S | OP_I32X4_MAX_U | OP_I32X4_EQ | OP_I32X4_NE
+            | OP_I32X4_LT_S | OP_I32X4_GT_S | OP_I32X4_DOT_I16X8_S
+            | OP_I64X2_ADD | OP_I64X2_SUB | OP_I64X2_MUL
+            | OP_F32X4_SUB | OP_F32X4_DIV | OP_F32X4_MIN | OP_F32X4_MAX
+            | OP_F32X4_EQ | OP_F32X4_NE | OP_F32X4_LT | OP_F32X4_GT | OP_F32X4_LE | OP_F32X4_GE
+            | OP_F64X2_SUB | OP_F64X2_DIV | OP_F64X2_MIN | OP_F64X2_MAX
+            | OP_F64X2_EQ | OP_F64X2_NE | OP_F64X2_LT | OP_F64X2_GT | OP_F64X2_LE | OP_F64X2_GE => {
+                vsp -= 1
+                store.vstack[vsp - 1] = exec_simd_binary(ins.op, store.vstack[vsp - 1], store.vstack[vsp])
+            },
+
+            _ => {
+                if fuel_on { store.fuel = fuel }
+                fail .Trap("unsupported opcode: ${ins.op}")
+            },
+        }
+    }
+
+    if fuel_on {
+        store.fuel = fuel
+    }
+
+    let out: Vec<Val> = Vec.with_capacity(entry_ft.results.len())
+    let si: u64 = 0
+    let vi: u64 = 0
+    for rt in entry_ft.results {
+        if rt.is_v128() {
+            out.push(.V128(store.vstack[vi]))
+            vi += 1
+        } else {
+            out.push(Val.from_raw_scalar(rt, store.stack[si]))
+            si += 1
+        }
+    }
+    out
+}
