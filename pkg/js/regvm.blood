@@ -237,6 +237,8 @@ pub struct RegChunk {
     pub is_fast_frame: bool = false
     pub is_strict: bool = false
     pub is_numeric_leaf: bool = false
+    pub is_inline_leaf: bool = false
+    pub leaf_kind: u8 = 0u8
     pub hot_calls: u32 = 0u32
     pub hot_loop_iters: u32 = 0u32
     pub tier2_id: i32 = TIER2_NONE
@@ -1543,6 +1545,17 @@ pub fn compile_chunk_to_reg(chunk: Chunk) -> Option<RegChunk> {
         && num_locals <= 4u16
         && l.max_regs <= 8u16
         && detect_numeric_leaf(l.ops, l.consts)
+    let ts_ok = match ts {
+        .None => true
+        .Some(s) => s < 8u16
+    }
+    let is_inline_leaf = !is_numeric_leaf
+        && chunk.is_fast_frame
+        && ts_ok
+        && num_locals <= 4u16
+        && l.max_regs <= 8u16
+        && detect_inline_leaf(l.ops, l.consts)
+    let leaf_kind: u8 = if is_numeric_leaf { 1u8 } else if is_inline_leaf { 2u8 } else { 0u8 }
     .Some(RegChunk {
         ops: move l.ops
         op_tags: move op_tags
@@ -1555,6 +1568,8 @@ pub fn compile_chunk_to_reg(chunk: Chunk) -> Option<RegChunk> {
         is_fast_frame: chunk.is_fast_frame
         is_strict: chunk.is_strict
         is_numeric_leaf
+        is_inline_leaf
+        leaf_kind
         hot_calls: 0u32
         hot_loop_iters: 0u32
         tier2_id: TIER2_NONE
@@ -1756,7 +1771,7 @@ priv fn leaf_write(
 
 /// Zero-frame fast path for tiny straight-line pure-arithmetic leaf functions
 /// (`num_locals <= 4`, `num_regs <= 8`, no `this`, no env/closure/heap ops).
-@inline(always)
+@inline(never)
 @overflow(wrap)
 pub fn try_exec_numeric_leaf(rc: RegChunk, a0: u64, a1: u64, a2: u64, a3: u64, argc: u8) -> Option<u64> {
     let np = rc.num_params
@@ -1974,6 +1989,379 @@ pub fn try_exec_numeric_leaf(rc: RegChunk, a0: u64, a1: u64, a2: u64, a3: u64, a
             _ => return .None
         }
     }
+    .Some(NAN_UNDEF.raw)
+}
+
+priv fn detect_inline_leaf(ops: [RegOp], consts: [NanVal]) -> bool {
+    let n = ops.len
+    if n == 0u64 || n > 10u64 {
+        return false
+    }
+    for i in 0u64..(n - 1u64) {
+        let ok = match ops[i] {
+            .LoadConst(_, ci) => ci.to_u64() < consts.len
+            .LoadSmi(_, _)
+            | .LoadUndef(_)
+            | .LoadNull(_)
+            | .LoadBool(_, _)
+            | .Move(_, _)
+            | .AddRR(_, _, _)
+            | .AddRI(_, _, _)
+            | .AddI32RR(_, _, _)
+            | .AddI32RI(_, _, _)
+            | .MulAddI32RI(_, _, _, _)
+            | .SubRR(_, _, _)
+            | .SubRI(_, _, _)
+            | .MulRR(_, _, _)
+            | .MulRI(_, _, _)
+            | .DivRR(_, _, _)
+            | .RemRR(_, _, _)
+            | .BitAndRR(_, _, _)
+            | .BitAndRI(_, _, _)
+            | .BitOrRR(_, _, _)
+            | .BitOrRI(_, _, _)
+            | .BitXorRR(_, _, _)
+            | .ShlRR(_, _, _)
+            | .ShrRR(_, _, _)
+            | .UshrRR(_, _, _)
+            | .UshrRI(_, _, _)
+            | .NegR(_, _)
+            | .NotR(_, _)
+            | .BitNotR(_, _)
+            | .LtRR(_, _, _)
+            | .LeRR(_, _, _)
+            | .GtRR(_, _, _)
+            | .GeRR(_, _, _)
+            | .StrictEqRR(_, _, _)
+            | .StrictNeRR(_, _, _)
+            | .IncR(_)
+            | .DecR(_)
+            | .GetPropR(_, _, _, _)
+            | .GetVarR(_, _, _) => true
+            _ => false
+        }
+        if !ok {
+            return false
+        }
+    }
+    match ops[n - 1u64] {
+        .ReturnR(_) | .AddReturnR(_, _) | .ReturnUndef => true
+        _ => false
+    }
+}
+
+/// Zero-frame fast entry for read-only inline expression functions, getter/export thunks (`() => x`, `(o) => o.prop`),
+/// small read-only prototype methods (`Vec2.dot`), and closure microtask callbacks (`v => (v + (i & 15) + 1) | 0`).
+/// Purely read-only (no `SetPropR`), so any deopt fallback is zero-cost and side-effect-free.
+@inline(never)
+@overflow(wrap)
+pub fn try_exec_inline_leaf(
+    rc: RegChunk,
+    chunk: Chunk,
+    heap: Heap,
+    fn_env: EnvId,
+    recv_raw: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    argc: u8,
+    mut ic_hits: u64,
+) -> Option<u64> {
+    let np = rc.num_params
+    let r: [u64; 8] = [
+        if argc > 0u8 && np > 0u16 { a0 } else { NAN_UNDEF.raw },
+        if argc > 1u8 && np > 1u16 { a1 } else { NAN_UNDEF.raw },
+        if argc > 2u8 && np > 2u16 { a2 } else { NAN_UNDEF.raw },
+        if argc > 3u8 && np > 3u16 { a3 } else { NAN_UNDEF.raw },
+        NAN_UNDEF.raw,
+        NAN_UNDEF.raw,
+        NAN_UNDEF.raw,
+        NAN_UNDEF.raw,
+    ]
+    if rc.this_slot is .Some(ts) {
+        r[ts.to_u64() & 7u64] = recv_raw
+    }
+    let local_ic_hits: u64 = 0u64
+    let n = rc.op_tags.len()
+    for i in 0u64..n {
+        let tag = rc.op_tags[i]
+        let d = rc.op_data[i]
+        match tag {
+            REG_OP_LOAD_CONST => r[d.a.to_u64() & 7u64] = rc.consts[d.b.to_u64()].raw
+            REG_OP_LOAD_SMI => r[d.a.to_u64() & 7u64] = NanVal.from_smi(d.imm0).raw
+            REG_OP_LOAD_UNDEF => r[d.a.to_u64() & 7u64] = NAN_UNDEF.raw
+            REG_OP_LOAD_NULL => r[d.a.to_u64() & 7u64] = NAN_NULL.raw
+            REG_OP_LOAD_BOOL => r[d.a.to_u64() & 7u64] = NanVal.from_bool(d.imm0 != 0i32).raw
+            REG_OP_MOVE => r[d.a.to_u64() & 7u64] = r[d.b.to_u64() & 7u64]
+            REG_OP_GET_VAR_R => {
+                let ic_u = d.c.to_u64()
+                let ic = rc.ics[ic_u]
+                if ic.kind == IC_KIND_ENV && ic.target0 == fn_env.raw && ic.epoch == heap.env_epoch {
+                    let v = heap.envs[ic.shape0.to_u64()].bindings.values_view()[ic.slot0.to_u64()]
+                    if v.is_uninit() { return .None }
+                    local_ic_hits += 1u64
+                    r[d.a.to_u64() & 7u64] = v.raw
+                } else {
+                    let eidx = fn_env.raw.to_u64()
+                    if eidx >= heap.envs.len() || !heap.envs[eidx].alive || heap.env_has_with(eidx) {
+                        return .None
+                    }
+                    let vname: view str = chunk.names[d.b.to_u64()]
+                    let .Some(slot) = heap.envs[eidx].bindings.index_of_str_opt(vname) else {
+                        return .None
+                    }
+                    let v = heap.envs[eidx].bindings.values_view()[slot]
+                    if v.is_uninit() { return .None }
+                    r[d.a.to_u64() & 7u64] = v.raw
+                }
+            }
+            REG_OP_GET_PROP_R => {
+                let obj = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                if !obj.is_obj() { return .None }
+                let oidx = obj.raw.to_u32().to_u64()
+                if oidx >= heap.objects.len()
+                    || !heap.objects[oidx].alive
+                    || heap.objects[oidx].is_exotic
+                    || heap.objects[oidx].has_meta
+                {
+                    return .None
+                }
+                let obj_shape = heap.objects[oidx].shape.raw
+                let .Some(slot) = rc.ics[d.d.to_u64()].match_own_shape(obj_shape) else {
+                    return .None
+                }
+                local_ic_hits += 1u64
+                r[d.a.to_u64() & 7u64] = heap.obj_slot_nan(oidx, slot.to_u64()).raw
+            }
+            REG_OP_ADD_RR => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+                if !nan_both_num(va, vb) { return .None }
+                r[d.a.to_u64() & 7u64] = nan_add_num(va, vb).raw
+            }
+            REG_OP_ADD_RI => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let res = if va.is_smi() { nan_add_smi(va.as_smi(), d.imm0) } else if va.is_f64() { NanVal.from_f64_raw(va.as_f64() + d.imm0.to_f64()) } else { return .None }
+                r[d.a.to_u64() & 7u64] = res.raw
+            }
+            REG_OP_ADD_I32_RR => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+                let res = if nan_both_smi(va, vb) { NanVal.from_smi(va.as_smi() + vb.as_smi()) } else if nan_both_num(va, vb) { NanVal.from_smi(nan_f64_to_i32(va.as_num_f64() + vb.as_num_f64())) } else { return .None }
+                r[d.a.to_u64() & 7u64] = res.raw
+            }
+            REG_OP_ADD_I32_RI => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let res = if va.is_smi() { NanVal.from_smi(va.as_smi() + d.imm0) } else if va.is_f64() { NanVal.from_smi(nan_f64_to_i32(va.as_f64() + d.imm0.to_f64())) } else { return .None }
+                r[d.a.to_u64() & 7u64] = res.raw
+            }
+            REG_OP_MUL_ADD_I32_RI => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let res = if va.is_smi() {
+                    NanVal.from_smi((va.as_smi().to_i64() * d.imm0.to_i64() + d.imm1.to_i64()).to_i32())
+                } else if va.is_f64() {
+                    NanVal.from_smi(nan_f64_to_i32(va.as_f64() * d.imm0.to_f64() + d.imm1.to_f64()))
+                } else {
+                    return .None
+                }
+                r[d.a.to_u64() & 7u64] = res.raw
+            }
+            REG_OP_SUB_RR => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+                if !nan_both_num(va, vb) { return .None }
+                r[d.a.to_u64() & 7u64] = nan_sub_num(va, vb).raw
+            }
+            REG_OP_SUB_RI => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let res = if va.is_smi() { nan_sub_smi(va.as_smi(), d.imm0) } else if va.is_f64() { NanVal.from_f64_raw(va.as_f64() - d.imm0.to_f64()) } else { return .None }
+                r[d.a.to_u64() & 7u64] = res.raw
+            }
+            REG_OP_MUL_RR => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+                if !nan_both_num(va, vb) { return .None }
+                r[d.a.to_u64() & 7u64] = nan_mul_num(va, vb).raw
+            }
+            REG_OP_MUL_RI => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let res = if va.is_smi() { nan_mul_smi(va.as_smi(), d.imm0) } else if va.is_f64() { NanVal.from_f64_raw(va.as_f64() * d.imm0.to_f64()) } else { return .None }
+                r[d.a.to_u64() & 7u64] = res.raw
+            }
+            REG_OP_DIV_RR => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+                if !nan_both_num(va, vb) { return .None }
+                r[d.a.to_u64() & 7u64] = NanVal.from_f64(va.as_num_f64() / vb.as_num_f64()).raw
+            }
+            REG_OP_REM_RR => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+                let res = if nan_both_smi(va, vb) && va.as_smi() >= 0i32 && vb.as_smi() > 0i32 {
+                    NanVal.from_smi(va.as_smi() % vb.as_smi())
+                } else if nan_both_num(va, vb) {
+                    NanVal.from_f64_raw(va.as_num_f64() % vb.as_num_f64())
+                } else {
+                    return .None
+                }
+                r[d.a.to_u64() & 7u64] = res.raw
+            }
+            REG_OP_BIT_AND_RR => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+                if !nan_both_num(va, vb) { return .None }
+                r[d.a.to_u64() & 7u64] = nan_bit_and_num(va, vb).raw
+            }
+            REG_OP_BIT_AND_RI => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                if !va.is_number() { return .None }
+                r[d.a.to_u64() & 7u64] = NanVal.from_smi(nan_num_to_i32(va) & d.imm0).raw
+            }
+            REG_OP_BIT_OR_RR => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+                if !nan_both_num(va, vb) { return .None }
+                r[d.a.to_u64() & 7u64] = nan_bit_or_num(va, vb).raw
+            }
+            REG_OP_BIT_OR_RI => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                if !va.is_number() { return .None }
+                r[d.a.to_u64() & 7u64] = NanVal.from_smi(nan_num_to_i32(va) | d.imm0).raw
+            }
+            REG_OP_BIT_XOR_RR => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+                if !nan_both_num(va, vb) { return .None }
+                r[d.a.to_u64() & 7u64] = nan_bit_xor_num(va, vb).raw
+            }
+            REG_OP_SHL_RR => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+                if !nan_both_num(va, vb) { return .None }
+                r[d.a.to_u64() & 7u64] = nan_shl_num(va, vb).raw
+            }
+            REG_OP_SHR_RR => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+                if !nan_both_num(va, vb) { return .None }
+                r[d.a.to_u64() & 7u64] = nan_shr_num(va, vb).raw
+            }
+            REG_OP_USHR_RR => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+                if !nan_both_num(va, vb) { return .None }
+                r[d.a.to_u64() & 7u64] = nan_ushr_num(va, vb).raw
+            }
+            REG_OP_USHR_RI => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                if !va.is_number() { return .None }
+                let u = std.i32.cast_unsigned(nan_num_to_i32(va)) >> d.imm0.to_u32()
+                let res = if u <= 0x7FFF_FFFFu32 { NanVal.from_smi(std.u32.cast_signed(u)) } else { NanVal.from_f64_raw(u.to_f64()) }
+                r[d.a.to_u64() & 7u64] = res.raw
+            }
+            REG_OP_NEG_R => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let res = if va.is_smi() {
+                    let ai = va.as_smi()
+                    if ai == 0i32 { NanVal { raw: NEG_ZERO_BITS } } else if ai == -2147483648i32 { NanVal.from_f64_raw(2147483648.0) } else { NanVal.from_smi(-ai) }
+                } else if va.is_f64() {
+                    NanVal.from_f64_raw(-va.as_f64())
+                } else {
+                    return .None
+                }
+                r[d.a.to_u64() & 7u64] = res.raw
+            }
+            REG_OP_NOT_R => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                if va.is_str() { return .None }
+                let tr = if va.is_smi() { va.as_smi() != 0i32 }
+                    else if va.is_f64() { let f = va.as_f64(); f != 0.0 && !std.f64.is_nan(f) }
+                    else if va.is_bool() { va.as_bool() }
+                    else if va.is_undef() || va.is_null() { false }
+                    else { true }
+                r[d.a.to_u64() & 7u64] = NanVal.from_bool(!tr).raw
+            }
+            REG_OP_BIT_NOT_R => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                if !va.is_number() { return .None }
+                r[d.a.to_u64() & 7u64] = NanVal.from_smi(~nan_num_to_i32(va)).raw
+            }
+            REG_OP_LT_RR => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+                if !nan_both_num(va, vb) { return .None }
+                r[d.a.to_u64() & 7u64] = NanVal.from_bool(nan_lt_num(va, vb)).raw
+            }
+            REG_OP_LE_RR => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+                if !nan_both_num(va, vb) { return .None }
+                r[d.a.to_u64() & 7u64] = NanVal.from_bool(nan_le_num(va, vb)).raw
+            }
+            REG_OP_GT_RR => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+                if !nan_both_num(va, vb) { return .None }
+                r[d.a.to_u64() & 7u64] = NanVal.from_bool(nan_gt_num(va, vb)).raw
+            }
+            REG_OP_GE_RR => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+                if !nan_both_num(va, vb) { return .None }
+                r[d.a.to_u64() & 7u64] = NanVal.from_bool(nan_ge_num(va, vb)).raw
+            }
+            REG_OP_STRICT_EQ_RR => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+                if va.is_str() && vb.is_str() && va.raw != vb.raw { return .None }
+                let eq = if nan_both_num(va, vb) {
+                    if nan_both_smi(va, vb) { va.as_smi() == vb.as_smi() } else { va.as_num_f64() == vb.as_num_f64() }
+                } else {
+                    va.raw == vb.raw
+                }
+                r[d.a.to_u64() & 7u64] = NanVal.from_bool(eq).raw
+            }
+            REG_OP_STRICT_NE_RR => {
+                let va = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.c.to_u64() & 7u64])
+                if va.is_str() && vb.is_str() && va.raw != vb.raw { return .None }
+                let eq = if nan_both_num(va, vb) {
+                    if nan_both_smi(va, vb) { va.as_smi() == vb.as_smi() } else { va.as_num_f64() == vb.as_num_f64() }
+                } else {
+                    va.raw == vb.raw
+                }
+                r[d.a.to_u64() & 7u64] = NanVal.from_bool(!eq).raw
+            }
+            REG_OP_INC_R => {
+                let va = NanVal.from_raw(r[d.a.to_u64() & 7u64])
+                let res = if va.is_smi() { nan_add_smi(va.as_smi(), 1i32) } else if va.is_f64() { NanVal.from_f64_raw(va.as_f64() + 1.0) } else { return .None }
+                r[d.a.to_u64() & 7u64] = res.raw
+            }
+            REG_OP_DEC_R => {
+                let va = NanVal.from_raw(r[d.a.to_u64() & 7u64])
+                let res = if va.is_smi() { nan_sub_smi(va.as_smi(), 1i32) } else if va.is_f64() { NanVal.from_f64_raw(va.as_f64() - 1.0) } else { return .None }
+                r[d.a.to_u64() & 7u64] = res.raw
+            }
+            REG_OP_ADD_RETURN_R => {
+                let va = NanVal.from_raw(r[d.a.to_u64() & 7u64])
+                let vb = NanVal.from_raw(r[d.b.to_u64() & 7u64])
+                if !nan_both_num(va, vb) { return .None }
+                ic_hits += local_ic_hits
+                return .Some(nan_add_num(va, vb).raw)
+            }
+            REG_OP_RETURN_R => {
+                ic_hits += local_ic_hits
+                return .Some(r[d.a.to_u64() & 7u64])
+            }
+            REG_OP_RETURN_UNDEF => {
+                ic_hits += local_ic_hits
+                return .Some(NAN_UNDEF.raw)
+            }
+            _ => return .None
+        }
+    }
+    ic_hits += local_ic_hits
     .Some(NAN_UNDEF.raw)
 }
 
@@ -3178,24 +3566,24 @@ priv fn exec_reg_lite(
                         let obj_shape = heap.objects[oidx].shape.raw
                         if reg_chunks[cid].ics[ic_u].match_own_shape(obj_shape) is .Some(slot) {
                             ic_hits += 1u64
-                            regs[bp + dst.to_u64()] = heap.objects[oidx].slots[slot.to_u64()]
+                            regs[bp + dst.to_u64()] = heap.obj_slot_nan(oidx, slot.to_u64())
                             continue
                         }
                         if reg_chunks[cid].ics[ic_u].kind == IC_KIND_PROTO_PROP && heap.objects[oidx].proto is .Some(poid) && reg_chunks[cid].ics[ic_u].epoch == heap.proto_epoch {
                             if reg_chunks[cid].ics[ic_u].shape0 == obj_shape && reg_chunks[cid].ics[ic_u].proto0 == poid.raw {
                                 let hidx = reg_chunks[cid].ics[ic_u].target0.to_u64()
                                 let hsu = reg_chunks[cid].ics[ic_u].slot0.to_u64()
-                                if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.objects[hidx].slots.len() {
+                                if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.obj_slot_len(hidx) {
                                     ic_hits += 1u64
-                                    regs[bp + dst.to_u64()] = heap.objects[hidx].slots[hsu]
+                                    regs[bp + dst.to_u64()] = heap.obj_slot_nan(hidx, hsu)
                                     continue
                                 }
                             } else if ic_lookup_proto_prop(reg_chunks[cid].ics[ic_u], obj_shape, poid.raw, heap.proto_epoch) is .Some((h_raw, h_slot)) {
                                 let hidx = h_raw.to_u64()
                                 let hsu = h_slot.to_u64()
-                                if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.objects[hidx].slots.len() {
+                                if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.obj_slot_len(hidx) {
                                     ic_hits += 1u64
-                                    regs[bp + dst.to_u64()] = heap.objects[hidx].slots[hsu]
+                                    regs[bp + dst.to_u64()] = heap.obj_slot_nan(hidx, hsu)
                                     continue
                                 }
                             }
@@ -3220,9 +3608,9 @@ priv fn exec_reg_lite(
                         {
                             let hidx = reg_chunks[cid].ics[ic_u].target0.to_u64()
                             let hsu = reg_chunks[cid].ics[ic_u].slot0.to_u64()
-                            if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.objects[hidx].slots.len() {
+                            if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.obj_slot_len(hidx) {
                                 ic_hits += 1u64
-                                regs[bp + dst.to_u64()] = heap.objects[hidx].slots[hsu]
+                                regs[bp + dst.to_u64()] = heap.obj_slot_nan(hidx, hsu)
                                 continue
                             }
                         }
@@ -3237,9 +3625,9 @@ priv fn exec_reg_lite(
                         if reg_chunks[cid].ics[ic_u].kind == IC_KIND_BUILTIN_PROTO_PROP && reg_chunks[cid].ics[ic_u].shape0 == string_proto.raw && reg_chunks[cid].ics[ic_u].epoch == heap.proto_epoch {
                             let hidx = reg_chunks[cid].ics[ic_u].target0.to_u64()
                             let hsu = reg_chunks[cid].ics[ic_u].slot0.to_u64()
-                            if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.objects[hidx].slots.len() {
+                            if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.obj_slot_len(hidx) {
                                 ic_hits += 1u64
-                                regs[bp + dst.to_u64()] = heap.objects[hidx].slots[hsu]
+                                regs[bp + dst.to_u64()] = heap.obj_slot_nan(hidx, hsu)
                                 continue
                             }
                         }
@@ -3254,9 +3642,9 @@ priv fn exec_reg_lite(
                         if reg_chunks[cid].ics[ic_u].kind == IC_KIND_BUILTIN_PROTO_PROP && reg_chunks[cid].ics[ic_u].shape0 == map_proto.raw && reg_chunks[cid].ics[ic_u].epoch == heap.proto_epoch {
                             let hidx = reg_chunks[cid].ics[ic_u].target0.to_u64()
                             let hsu = reg_chunks[cid].ics[ic_u].slot0.to_u64()
-                            if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.objects[hidx].slots.len() {
+                            if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.obj_slot_len(hidx) {
                                 ic_hits += 1u64
-                                regs[bp + dst.to_u64()] = heap.objects[hidx].slots[hsu]
+                                regs[bp + dst.to_u64()] = heap.obj_slot_nan(hidx, hsu)
                                 continue
                             }
                         }
@@ -3271,9 +3659,9 @@ priv fn exec_reg_lite(
                         if reg_chunks[cid].ics[ic_u].kind == IC_KIND_BUILTIN_PROTO_PROP && reg_chunks[cid].ics[ic_u].shape0 == set_proto.raw && reg_chunks[cid].ics[ic_u].epoch == heap.proto_epoch {
                             let hidx = reg_chunks[cid].ics[ic_u].target0.to_u64()
                             let hsu = reg_chunks[cid].ics[ic_u].slot0.to_u64()
-                            if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.objects[hidx].slots.len() {
+                            if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.obj_slot_len(hidx) {
                                 ic_hits += 1u64
-                                regs[bp + dst.to_u64()] = heap.objects[hidx].slots[hsu]
+                                regs[bp + dst.to_u64()] = heap.obj_slot_nan(hidx, hsu)
                                 continue
                             }
                         }
@@ -3284,9 +3672,9 @@ priv fn exec_reg_lite(
                         if ridx < heap.regexps.len() && heap.regexps[ridx].alive && heap.regexps[ridx].extra_props.is_none() {
                             let hidx = reg_chunks[cid].ics[ic_u].target0.to_u64()
                             let hsu = reg_chunks[cid].ics[ic_u].slot0.to_u64()
-                            if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.objects[hidx].slots.len() {
+                            if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.obj_slot_len(hidx) {
                                 ic_hits += 1u64
-                                regs[bp + dst.to_u64()] = heap.objects[hidx].slots[hsu]
+                                regs[bp + dst.to_u64()] = heap.obj_slot_nan(hidx, hsu)
                                 continue
                             }
                         }
@@ -3309,23 +3697,21 @@ priv fn exec_reg_lite(
                         if reg_chunks[cid].ics[ic_u].match_own_shape(obj_shape) is .Some(slot) {
                             let val = regs[bp + val_r.to_u64()]
                             heap.write_barrier_obj_nan(oidx, val)
-                            heap.objects[oidx].slots[slot.to_u64()] = val
+                            heap.obj_set_slot_nan(oidx, slot.to_u64(), val)
                             if heap.obj_is_proto(oidx) {
                                 heap.proto_epoch = heap.proto_epoch.wrapping_add(1u32)
                             }
                             ic_hits += 1u64
                             continue
                         }
-                        if reg_chunks[cid].ics[ic_u].kind == IC_KIND_SET_TRANS
-                            && reg_chunks[cid].ics[ic_u].shape0 == obj_shape
-                            && reg_chunks[cid].ics[ic_u].target0 != IC_UNINIT
+                        if reg_chunks[cid].ics[ic_u].epoch == heap.proto_epoch
                             && heap.objects[oidx].extensible
-                            && reg_chunks[cid].ics[ic_u].epoch == heap.proto_epoch
+                            && reg_chunks[cid].ics[ic_u].match_transition(obj_shape) is .Some((to_shape, _))
                         {
                             let val = regs[bp + val_r.to_u64()]
                             heap.write_barrier_obj_nan(oidx, val)
-                            heap.objects[oidx].shape = ShapeId { raw: reg_chunks[cid].ics[ic_u].target0 }
-                            heap.objects[oidx].slots.push(val)
+                            heap.objects[oidx].shape = ShapeId { raw: to_shape }
+                            let _ = heap.obj_push_slot_nan(oidx, val)
                             if heap.obj_is_proto(oidx) {
                                 heap.proto_epoch = heap.proto_epoch.wrapping_add(1u32)
                             }
@@ -3348,14 +3734,13 @@ priv fn exec_reg_lite(
                         && !heap.objects[oidx].has_meta
                     {
                         let obj_shape = heap.objects[oidx].shape.raw
-                        let tgt = reg_chunks[cid].ics[ic_u].target0
-                        if reg_chunks[cid].ics[ic_u].shape0 == obj_shape && tgt != IC_UNINIT {
+                        if reg_chunks[cid].ics[ic_u].match_transition(obj_shape) is .Some((tgt, slot)) {
                             heap.write_barrier_obj_nan(oidx, val)
                             if tgt == obj_shape {
-                                heap.objects[oidx].slots[reg_chunks[cid].ics[ic_u].slot0.to_u64()] = val
+                                heap.obj_set_slot_nan(oidx, slot.to_u64(), val)
                             } else {
                                 heap.objects[oidx].shape = ShapeId { raw: tgt }
-                                heap.objects[oidx].slots.push(val)
+                                let _ = heap.obj_push_slot_nan(oidx, val)
                             }
                             ic_hits += 1u64
                             continue
@@ -3479,6 +3864,32 @@ priv fn exec_reg_lite(
                 }
                 return .SlowOp { cid, pc: op_pc, bp, cur_env, fn_env, result_slot, ins, ic_hits, loop_backedge_hits }
             }
+            71u8 => { // NewObjectR
+                if !has_realms && !heap.needs_safepoint_gc() {
+                    let oid = heap.alloc_object()
+                    regs[bp + d.a.to_u64()] = NanVal.from_obj(oid)
+                    continue
+                }
+                return .SlowOp { cid, pc: op_pc, bp, cur_env, fn_env, result_slot, ins, ic_hits, loop_backedge_hits }
+            }
+            72u8 => { // NewArrayR
+                if !heap.needs_safepoint_gc() {
+                    let len_u = d.c.to_u64()
+                    let aid = if len_u == 0u64 {
+                        heap.alloc_array()
+                    } else {
+                        let items: Vec<NanVal> = Vec.with_capacity(len_u)
+                        let base = bp + d.b.to_u64()
+                        for i in 0u64..len_u {
+                            items.push(regs[base + i])
+                        }
+                        heap.alloc_array_with_nan(move items)
+                    }
+                    regs[bp + d.a.to_u64()] = NanVal.from_arr(aid)
+                    continue
+                }
+                return .SlowOp { cid, pc: op_pc, bp, cur_env, fn_env, result_slot, ins, ic_hits, loop_backedge_hits }
+            }
             77u8 => { // CallR
                 if ins > max_ins { return .FuelExhausted(ins, ic_hits) }
                 let dst = d.a
@@ -3524,13 +3935,21 @@ priv fn exec_reg_lite(
                                     }
                                 }
                             }
-                            if reg_chunks[fn_cid].is_numeric_leaf {
+                            let lk = reg_chunks[fn_cid].leaf_kind
+                            if lk != 0u8 {
                                 let sb = bp + arg_base.to_u64()
                                 let a0 = if argc > 0u8 { regs[sb].raw } else { NAN_UNDEF.raw }
                                 let a1 = if argc > 1u8 { regs[sb + 1u64].raw } else { NAN_UNDEF.raw }
                                 let a2 = if argc > 2u8 { regs[sb + 2u64].raw } else { NAN_UNDEF.raw }
                                 let a3 = if argc > 3u8 { regs[sb + 3u64].raw } else { NAN_UNDEF.raw }
-                                if try_exec_numeric_leaf(reg_chunks[fn_cid], a0, a1, a2, a3, argc) is .Some(rv_raw) {
+                                let rv_opt = if lk == 1u8 {
+                                    try_exec_numeric_leaf(reg_chunks[fn_cid], a0, a1, a2, a3, argc)
+                                } else {
+                                    let fn_parent_env = heap.functions[fidx].env ?? global_env
+                                    let recv_raw = if reg_chunks[fn_cid].is_strict { NAN_UNDEF.raw } else { NanVal.from_obj(global_obj).raw }
+                                    try_exec_inline_leaf(reg_chunks[fn_cid], chunks[fn_cid], heap, fn_parent_env, recv_raw, a0, a1, a2, a3, argc, mut ic_hits)
+                                }
+                                if rv_opt is .Some(rv_raw) {
                                     regs[bp + dst.to_u64()] = NanVal.from_raw(rv_raw)
                                     ins += reg_chunks[fn_cid].op_tags.len()
                                     continue
@@ -3615,6 +4034,25 @@ priv fn exec_reg_lite(
                                                 ic_hits
                                                 loop_backedge_hits
                                             }
+                                        }
+                                    }
+                                    let lk = reg_chunks[fn_cid].leaf_kind
+                                    if lk != 0u8 {
+                                        let sb = bp + arg_base.to_u64()
+                                        let a0 = if argc > 0u8 { regs[sb].raw } else { NAN_UNDEF.raw }
+                                        let a1 = if argc > 1u8 { regs[sb + 1u64].raw } else { NAN_UNDEF.raw }
+                                        let a2 = if argc > 2u8 { regs[sb + 2u64].raw } else { NAN_UNDEF.raw }
+                                        let a3 = if argc > 3u8 { regs[sb + 3u64].raw } else { NAN_UNDEF.raw }
+                                        let rv_opt = if lk == 1u8 {
+                                            try_exec_numeric_leaf(reg_chunks[fn_cid], a0, a1, a2, a3, argc)
+                                        } else {
+                                            let fn_parent_env = heap.functions[fidx].env ?? global_env
+                                            try_exec_inline_leaf(reg_chunks[fn_cid], chunks[fn_cid], heap, fn_parent_env, recv.raw, a0, a1, a2, a3, argc, mut ic_hits)
+                                        }
+                                        if rv_opt is .Some(rv_raw) {
+                                            regs[bp + dst.to_u64()] = NanVal.from_raw(rv_raw)
+                                            ins += reg_chunks[fn_cid].op_tags.len()
+                                            continue
                                         }
                                     }
                                     let new_bp = bp + reg_chunks[cid].num_regs.to_u64()
@@ -3773,6 +4211,17 @@ priv fn exec_reg_lite(
                                     }
                                 }
                             }
+                        } else if (nid == NAT_REGEXP_EXEC || nid == NAT_REGEXP_TEST) && argc == 1u8 {
+                            let recv = regs[bp + recv_r.to_u64()]
+                            let a0 = regs[bp + arg_base.to_u64()]
+                            if recv.is_regexp() && a0.is_str() {
+                                let rid = RegExpId { raw: recv.raw.to_u32() }
+                                let sid = a0.as_str()
+                                if exec_regexp_ascii_fast_nan(mut heap, rid, sid, regexp_result_shape, nid == NAT_REGEXP_TEST) is .Some(rv) {
+                                    regs[bp + dst.to_u64()] = rv
+                                    continue
+                                }
+                            }
                         }
                     }
                 }
@@ -3908,13 +4357,21 @@ priv fn exec_reg_lite(
                                 }
                             }
                         }
-                        if reg_chunks[fn_cid].is_numeric_leaf {
+                        let lk = reg_chunks[fn_cid].leaf_kind
+                        if lk != 0u8 {
                             let sb = bp + arg_base.to_u64()
                             let a0 = if argc > 0u8 { regs[sb].raw } else { NAN_UNDEF.raw }
                             let a1 = if argc > 1u8 { regs[sb + 1u64].raw } else { NAN_UNDEF.raw }
                             let a2 = if argc > 2u8 { regs[sb + 2u64].raw } else { NAN_UNDEF.raw }
                             let a3 = if argc > 3u8 { regs[sb + 3u64].raw } else { NAN_UNDEF.raw }
-                            if try_exec_numeric_leaf(reg_chunks[fn_cid], a0, a1, a2, a3, argc) is .Some(rv_raw) {
+                            let rv_opt = if lk == 1u8 {
+                                try_exec_numeric_leaf(reg_chunks[fn_cid], a0, a1, a2, a3, argc)
+                            } else {
+                                let fn_parent_env = EnvId { raw: reg_chunks[cid].ics[ic_u].target1 }
+                                let recv_raw = if reg_chunks[fn_cid].is_strict { NAN_UNDEF.raw } else { NanVal.from_obj(global_obj).raw }
+                                try_exec_inline_leaf(reg_chunks[fn_cid], chunks[fn_cid], heap, fn_parent_env, recv_raw, a0, a1, a2, a3, argc, mut ic_hits)
+                            }
+                            if rv_opt is .Some(rv_raw) {
                                 regs[bp + dst.to_u64()] = NanVal.from_raw(rv_raw)
                                 ins += reg_chunks[fn_cid].op_tags.len()
                                 continue
@@ -4005,36 +4462,44 @@ priv fn exec_reg_lite(
                                             }
                                         }
                                     }
-                                    if reg_chunks[fn_cid].is_numeric_leaf {
-                                        let sb = bp + arg_base.to_u64()
-                                        let a0 = if argc > 0u8 { regs[sb].raw } else { NAN_UNDEF.raw }
-                                        let a1 = if argc > 1u8 { regs[sb + 1u64].raw } else { NAN_UNDEF.raw }
-                                        let a2 = if argc > 2u8 { regs[sb + 2u64].raw } else { NAN_UNDEF.raw }
-                                        let a3 = if argc > 3u8 { regs[sb + 3u64].raw } else { NAN_UNDEF.raw }
-                                        if try_exec_numeric_leaf(reg_chunks[fn_cid], a0, a1, a2, a3, argc) is .Some(rv_raw) {
-                                            regs[bp + dst.to_u64()] = NanVal.from_raw(rv_raw)
-                                            ins += reg_chunks[fn_cid].op_tags.len()
-                                            continue
-                                        }
-                                    }
-                                    let new_bp = bp + reg_chunks[cid].num_regs.to_u64()
-                                    let fn_regs = reg_chunks[fn_cid].num_regs.to_u64()
-                                    if new_bp + fn_regs > regs.len {
-                                        return .GrowRegs { need: new_bp + fn_regs, cid, pc: op_pc, bp, cur_env, fn_env, result_slot, ins, ic_hits, loop_backedge_hits }
-                                    }
-                                    let fn_params = reg_chunks[fn_cid].num_params.to_u64()
-                                    let argc_u = argc.to_u64()
-                                    let copy_n = if argc_u < fn_params { argc_u } else { fn_params }
-                                    let src_base = bp + arg_base.to_u64()
-                                    for i in 0..copy_n {
-                                        regs[new_bp + i] = regs[src_base + i]
-                                    }
-                                    for i in copy_n..reg_chunks[fn_cid].num_locals.to_u64() {
-                                        regs[new_bp + i] = NAN_UNDEF
-                                    }
-                                    if reg_chunks[fn_cid].this_slot is .Some(ts) {
-                                        regs[new_bp + ts.to_u64()] = if reg_chunks[fn_cid].is_strict { NAN_UNDEF } else { NanVal.from_obj(global_obj) }
-                                    }
+                                            let lk = reg_chunks[fn_cid].leaf_kind
+                                            if lk != 0u8 {
+                                                let sb = bp + arg_base.to_u64()
+                                                let a0 = if argc > 0u8 { regs[sb].raw } else { NAN_UNDEF.raw }
+                                                let a1 = if argc > 1u8 { regs[sb + 1u64].raw } else { NAN_UNDEF.raw }
+                                                let a2 = if argc > 2u8 { regs[sb + 2u64].raw } else { NAN_UNDEF.raw }
+                                                let a3 = if argc > 3u8 { regs[sb + 3u64].raw } else { NAN_UNDEF.raw }
+                                                let rv_opt = if lk == 1u8 {
+                                                    try_exec_numeric_leaf(reg_chunks[fn_cid], a0, a1, a2, a3, argc)
+                                                } else {
+                                                    let fn_parent_env = heap.functions[fidx].env ?? global_env
+                                                    let recv_raw = if reg_chunks[fn_cid].is_strict { NAN_UNDEF.raw } else { NanVal.from_obj(global_obj).raw }
+                                                    try_exec_inline_leaf(reg_chunks[fn_cid], chunks[fn_cid], heap, fn_parent_env, recv_raw, a0, a1, a2, a3, argc, mut ic_hits)
+                                                }
+                                                if rv_opt is .Some(rv_raw) {
+                                                    regs[bp + dst.to_u64()] = NanVal.from_raw(rv_raw)
+                                                    ins += reg_chunks[fn_cid].op_tags.len()
+                                                    continue
+                                                }
+                                            }
+                                            let new_bp = bp + reg_chunks[cid].num_regs.to_u64()
+                                            let fn_regs = reg_chunks[fn_cid].num_regs.to_u64()
+                                            if new_bp + fn_regs > regs.len {
+                                                return .GrowRegs { need: new_bp + fn_regs, cid, pc: op_pc, bp, cur_env, fn_env, result_slot, ins, ic_hits, loop_backedge_hits }
+                                            }
+                                            let fn_params = reg_chunks[fn_cid].num_params.to_u64()
+                                            let argc_u = argc.to_u64()
+                                            let copy_n = if argc_u < fn_params { argc_u } else { fn_params }
+                                            let src_base = bp + arg_base.to_u64()
+                                            for i in 0..copy_n {
+                                                regs[new_bp + i] = regs[src_base + i]
+                                            }
+                                            for i in copy_n..reg_chunks[fn_cid].num_locals.to_u64() {
+                                                regs[new_bp + i] = NAN_UNDEF
+                                            }
+                                            if reg_chunks[fn_cid].this_slot is .Some(ts) {
+                                                regs[new_bp + ts.to_u64()] = if reg_chunks[fn_cid].is_strict { NAN_UNDEF } else { NanVal.from_obj(global_obj) }
+                                            }
                                     frames.push(RegFrame { cid: cid.to_u32(), pc: pc.to_u32(), bp: bp.to_u32(), dst_reg: dst, cur_env, fn_env, result_slot, prev_realm_raw: 4294967295u32 })
                                     call_depth += 1u32
                                     let fn_parent_env = heap.functions[fidx].env ?? global_env
@@ -4077,23 +4542,23 @@ priv fn exec_reg_lite(
                             if reg_chunks[cid].ics[ic_u].shape0 == obj_shape && reg_chunks[cid].ics[ic_u].proto0 == poid.raw {
                                 let hidx = reg_chunks[cid].ics[ic_u].target0.to_u64()
                                 let hsu = reg_chunks[cid].ics[ic_u].slot0.to_u64()
-                                if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.objects[hidx].slots.len() {
+                                if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.obj_slot_len(hidx) {
                                     ic_hits += 1u64
-                                    .Some(heap.objects[hidx].slots[hsu])
+                                    .Some(heap.obj_slot_nan(hidx, hsu))
                                 } else { .None }
                             } else if ic_lookup_proto_prop(reg_chunks[cid].ics[ic_u], obj_shape, poid.raw, heap.proto_epoch) is .Some((h_raw, h_slot)) {
                                 let hidx = h_raw.to_u64()
                                 let hsu = h_slot.to_u64()
-                                if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.objects[hidx].slots.len() {
+                                if hidx < heap.objects.len() && heap.objects[hidx].alive && hsu < heap.obj_slot_len(hidx) {
                                     ic_hits += 1u64
-                                    .Some(heap.objects[hidx].slots[hsu])
+                                    .Some(heap.obj_slot_nan(hidx, hsu))
                                 } else { .None }
                             } else { .None }
                         } else if reg_chunks[cid].ics[ic_u].match_own_shape(obj_shape) is .Some(slot) {
                             let su = slot.to_u64()
-                            if su < heap.objects[oidx].slots.len() {
+                            if su < heap.obj_slot_len(oidx) {
                                 ic_hits += 1u64
-                                .Some(heap.objects[oidx].slots[su])
+                                .Some(heap.obj_slot_nan(oidx, su))
                             } else { .None }
                         } else {
                             .None
@@ -4134,6 +4599,25 @@ priv fn exec_reg_lite(
                                                     ic_hits
                                                     loop_backedge_hits
                                                 }
+                                            }
+                                        }
+                                        let lk = reg_chunks[fn_cid].leaf_kind
+                                        if lk != 0u8 {
+                                            let sb = bp + arg_base.to_u64()
+                                            let a0 = if argc > 0u8 { regs[sb].raw } else { NAN_UNDEF.raw }
+                                            let a1 = if argc > 1u8 { regs[sb + 1u64].raw } else { NAN_UNDEF.raw }
+                                            let a2 = if argc > 2u8 { regs[sb + 2u64].raw } else { NAN_UNDEF.raw }
+                                            let a3 = if argc > 3u8 { regs[sb + 3u64].raw } else { NAN_UNDEF.raw }
+                                            let rv_opt = if lk == 1u8 {
+                                                try_exec_numeric_leaf(reg_chunks[fn_cid], a0, a1, a2, a3, argc)
+                                            } else {
+                                                let fn_parent_env = heap.functions[fidx].env ?? global_env
+                                                try_exec_inline_leaf(reg_chunks[fn_cid], chunks[fn_cid], heap, fn_parent_env, recv.raw, a0, a1, a2, a3, argc, mut ic_hits)
+                                            }
+                                            if rv_opt is .Some(rv_raw) {
+                                                regs[bp + dst.to_u64()] = NanVal.from_raw(rv_raw)
+                                                ins += reg_chunks[fn_cid].op_tags.len()
+                                                continue
                                             }
                                         }
                                         let new_bp = bp + reg_chunks[cid].num_regs.to_u64()
@@ -4247,6 +4731,18 @@ priv fn exec_reg_lite(
                             continue
                         }
                     }
+                } else if recv.is_regexp() && argc == 1u8 && reg_chunks[cid].ics[ic_u].kind == IC_KIND_NATIVE_CALL && reg_chunks[cid].ics[ic_u].shape0 == regexp_proto.raw && reg_chunks[cid].ics[ic_u].epoch == heap.proto_epoch {
+                    let a0 = regs[bp + arg_base.to_u64()]
+                    let rslot = reg_chunks[cid].ics[ic_u].slot0
+                    if a0.is_str() && (rslot == NAT_REGEXP_EXEC || rslot == NAT_REGEXP_TEST) {
+                        let rid = RegExpId { raw: recv.raw.to_u32() }
+                        let sid = a0.as_str()
+                        if exec_regexp_ascii_fast_nan(mut heap, rid, sid, regexp_result_shape, rslot == NAT_REGEXP_TEST) is .Some(rv) {
+                            ic_hits += 1u64
+                            regs[bp + dst.to_u64()] = rv
+                            continue
+                        }
+                    }
                 }
                 return .SlowOp { cid, pc: op_pc, bp, cur_env, fn_env, result_slot, ins, ic_hits, loop_backedge_hits }
             }
@@ -4323,7 +4819,7 @@ priv fn exec_reg_lite(
             // Explicit exhaustive arms covering every remaining u8 value (0..255, NO `_` wildcard!)
             39u8 | 40u8
             | 57u8 | 58u8 | 59u8 | 60u8 | 61u8 | 64u8 | 65u8
-            | 71u8 | 72u8 | 73u8 | 74u8 | 75u8 | 76u8 | 82u8
+            | 73u8 | 74u8 | 75u8 | 76u8 | 82u8
             | 86u8 | 87u8 | 88u8 | 89u8 | 90u8 | 91u8 | 92u8 | 93u8 | 94u8 | 95u8
             | 96u8 | 97u8 | 98u8 | 99u8 | 100u8 | 101u8 | 102u8 | 103u8 | 104u8 | 105u8
             | 106u8 | 107u8 | 108u8 | 109u8 | 110u8 | 111u8 | 112u8 | 113u8 | 114u8 | 115u8
@@ -4642,12 +5138,23 @@ pub fn exec_reg_chunk_1arg(
     has_dom: bool,
 ) -> Value needs { Fetch } fails { ExecError } {
     let cid = chunk_id.to_u64()
-    if cid < vm.reg_chunks.len() && vm.reg_chunks[cid].is_numeric_leaf {
-        let rc_ops = vm.reg_chunks[cid].op_tags.len()
-        if vm.instructions + rc_ops <= vm.max_instructions {
-            if try_exec_numeric_leaf(vm.reg_chunks[cid], arg0.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, 1u8) is .Some(rv_raw) {
-                vm.instructions += rc_ops
-                return NanVal.from_raw(rv_raw).to_value()
+    if cid < vm.reg_chunks.len() {
+        if vm.reg_chunks[cid].is_numeric_leaf {
+            let rc_ops = vm.reg_chunks[cid].op_tags.len()
+            if vm.instructions + rc_ops <= vm.max_instructions {
+                if try_exec_numeric_leaf(vm.reg_chunks[cid], arg0.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, 1u8) is .Some(rv_raw) {
+                    vm.instructions += rc_ops
+                    return NanVal.from_raw(rv_raw).to_value()
+                }
+            }
+        } else if vm.reg_chunks[cid].is_inline_leaf {
+            let rc_ops = vm.reg_chunks[cid].op_tags.len()
+            if vm.instructions + rc_ops <= vm.max_instructions {
+                let recv_raw = if vm.reg_chunks[cid].is_strict { NAN_UNDEF.raw } else { NanVal.from_obj(vm.global_obj).raw }
+                if try_exec_inline_leaf(vm.reg_chunks[cid], vm.chunks[cid], vm.heap, start_env, recv_raw, arg0.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, 1u8, mut vm.ic_hits) is .Some(rv_raw) {
+                    vm.instructions += rc_ops
+                    return NanVal.from_raw(rv_raw).to_value()
+                }
             }
         }
     }
@@ -5221,10 +5728,10 @@ priv fn exec_reg_slow_op(
                     let patom = vm.chunks[cid].name_atoms[ni.to_u64()]
                     if vm.heap.shape_slot_atom(ShapeId { raw: obj_shape }, patom) is .Some(slot) {
                         let su = slot.to_u64()
-                        if su < vm.heap.objects[oidx].slots.len() {
+                        if su < vm.heap.obj_slot_len(oidx) {
                             ic_record_own_prop(mut vm.reg_chunks[cid].ics[ic_i.to_u64()], obj_shape, slot)
                             vm.ic_misses += 1u64
-                            regs[bp + dst.to_u64()] = vm.heap.objects[oidx].slots[su]
+                            regs[bp + dst.to_u64()] = vm.heap.obj_slot_nan(oidx, su)
                             return
                         }
                     }
@@ -5285,7 +5792,7 @@ priv fn exec_reg_slow_op(
                             .None => false
                         }
                         let psu = pslot.to_u64()
-                        if !is_acc && psu < vm.heap.objects[pidx].slots.len() {
+                        if !is_acc && psu < vm.heap.obj_slot_len(pidx) {
                             let ic_u = ic_i.to_u64()
                             vm.reg_chunks[cid].ics[ic_u].kind = IC_KIND_BUILTIN_PROTO_PROP
                             vm.reg_chunks[cid].ics[ic_u].shape0 = bproto.raw
@@ -5293,7 +5800,7 @@ priv fn exec_reg_slow_op(
                             vm.reg_chunks[cid].ics[ic_u].slot0 = pslot
                             vm.reg_chunks[cid].ics[ic_u].epoch = vm.heap.proto_epoch
                             vm.ic_misses += 1u64
-                            regs[bp + dst.to_u64()] = vm.heap.objects[pidx].slots[psu]
+                            regs[bp + dst.to_u64()] = vm.heap.obj_slot_nan(pidx, psu)
                             return
                         }
                     }
@@ -5319,9 +5826,9 @@ priv fn exec_reg_slow_op(
                     let patom = vm.chunks[cid].name_atoms[ni.to_u64()]
                     if vm.heap.shape_slot_atom(ShapeId { raw: obj_shape }, patom) is .Some(slot) {
                         let su = slot.to_u64()
-                        if su < vm.heap.objects[oidx].slots.len() {
+                        if su < vm.heap.obj_slot_len(oidx) {
                             vm.heap.write_barrier_obj_nan(oidx, nval)
-                            vm.heap.objects[oidx].slots[su] = nval
+                            vm.heap.obj_set_slot_nan(oidx, su, nval)
                             if vm.heap.obj_is_proto(oidx) {
                                 vm.heap.proto_epoch = vm.heap.proto_epoch.wrapping_add(1u32)
                             }
@@ -5337,11 +5844,7 @@ priv fn exec_reg_slow_op(
                     {
                         let (next_sid, new_slot) = vm.heap.set_prop_atom_with_slot_nan(oid, patom, nval)
                         let ic_u = ic_i.to_u64()
-                        vm.reg_chunks[cid].ics[ic_u].kind = IC_KIND_SET_TRANS
-                        vm.reg_chunks[cid].ics[ic_u].shape0 = obj_shape
-                        vm.reg_chunks[cid].ics[ic_u].target0 = next_sid.raw
-                        vm.reg_chunks[cid].ics[ic_u].slot0 = new_slot
-                        vm.reg_chunks[cid].ics[ic_u].epoch = vm.heap.proto_epoch
+                        vm.reg_chunks[cid].ics[ic_u].cache_transition(obj_shape, next_sid.raw, new_slot, vm.heap.proto_epoch)
                         vm.ic_misses += 1u64
                         return
                     }
@@ -5377,9 +5880,7 @@ priv fn exec_reg_slow_op(
                     let patom = vm.chunks[cid].name_atoms[ni.to_u64()]
                     let (next_sid, new_slot) = vm.heap.set_prop_atom_with_slot_nan(oid, patom, nval)
                     let ic_u = ic_i.to_u64()
-                    vm.reg_chunks[cid].ics[ic_u].shape0 = obj_shape
-                    vm.reg_chunks[cid].ics[ic_u].target0 = next_sid.raw
-                    vm.reg_chunks[cid].ics[ic_u].slot0 = new_slot
+                    vm.reg_chunks[cid].ics[ic_u].cache_transition(obj_shape, next_sid.raw, new_slot, 0u32)
                     vm.ic_misses += 1u64
                     return
                 }
@@ -5402,7 +5903,6 @@ priv fn exec_reg_slow_op(
                 run_reg_safepoint_gc(mut vm, regs, live_top, frames, cur_env, fn_env, result_slot)
             }
             let oid = vm.heap.alloc_object()
-            vm.heap.objects[oid.raw.to_u64()].slots.reserve(4)
             if vm.current_realm_global is .Some(rg) {
                 vm.heap.set_prop(oid, "\0realm_global", .Object(rg))
             }
@@ -5714,6 +6214,34 @@ priv fn exec_reg_slow_op(
                         }
                     }
                 }
+            } else if recv.is_regexp() && argc == 1u8 && (matom == ATOM_EXEC || mname == "test") {
+                if vm.heap.get_own_prop(vm.regexp_proto, mname) is .Some(.Function(rfid)) {
+                    let rfidx = rfid.raw.to_u64()
+                    let is_acc = match vm.heap.get_prop_meta(vm.regexp_proto, mname) {
+                        .Some(m) => m.is_accessor
+                        .None => false
+                    }
+                    if !is_acc && rfidx < vm.heap.functions.len() {
+                        let nid = vm.heap.functions[rfidx].native_id
+                        if nid == NAT_REGEXP_EXEC || nid == NAT_REGEXP_TEST {
+                            let ic_u = ic_i.to_u64()
+                            vm.reg_chunks[cid].ics[ic_u].kind = IC_KIND_NATIVE_CALL
+                            vm.reg_chunks[cid].ics[ic_u].shape0 = vm.regexp_proto.raw
+                            vm.reg_chunks[cid].ics[ic_u].slot0 = nid
+                            vm.reg_chunks[cid].ics[ic_u].epoch = vm.heap.proto_epoch
+                            let a0 = regs[bp + arg_base.to_u64()]
+                            if a0.is_str() {
+                                let rid = RegExpId { raw: recv.raw.to_u32() }
+                                let sid = a0.as_str()
+                                if exec_regexp_ascii_fast_nan(mut vm.heap, rid, sid, vm.regexp_result_shape, nid == NAT_REGEXP_TEST) is .Some(rv) {
+                                    vm.ic_misses += 1u64
+                                    regs[bp + dst.to_u64()] = rv
+                                    return
+                                }
+                            }
+                        }
+                    }
+                }
             } else if recv.is_obj() && !mname.starts_with("\0priv:") {
                 let oid = recv.as_obj()
                 let oidx = oid.raw.to_u64()
@@ -5994,7 +6522,7 @@ pub fn Vm.object_shape_raw(vm: Vm, oid: ObjId) -> u32 {
 pub fn Vm.object_slot_count(vm: Vm, oid: ObjId) -> u64 {
     let oidx = oid.raw.to_u64()
     if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive {
-        vm.heap.objects[oidx].slots.len()
+        vm.heap.obj_slot_len(oidx)
     } else {
         0u64
     }
@@ -6003,8 +6531,8 @@ pub fn Vm.object_slot_count(vm: Vm, oid: ObjId) -> u64 {
 @inline(always)
 pub fn Vm.object_slot_raw(vm: Vm, oid: ObjId, slot: u64) -> u64 {
     let oidx = oid.raw.to_u64()
-    if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive && slot < vm.heap.objects[oidx].slots.len() {
-        vm.heap.objects[oidx].slots[slot].raw
+    if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive && slot < vm.heap.obj_slot_len(oidx) {
+        vm.heap.obj_slot_nan(oidx, slot).raw
     } else {
         NAN_UNDEF.raw
     }
@@ -6013,14 +6541,19 @@ pub fn Vm.object_slot_raw(vm: Vm, oid: ObjId, slot: u64) -> u64 {
 @inline(always)
 pub fn Vm.object_set_slot_raw(mut vm: Vm, oid: ObjId, slot: u64, nan_raw: u64) {
     let oidx = oid.raw.to_u64()
-    if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive && slot < vm.heap.objects[oidx].slots.len() {
+    if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive && slot < vm.heap.obj_slot_len(oidx) {
         let nv = NanVal.from_raw(nan_raw)
         vm.heap.write_barrier_obj_nan(oidx, nv)
-        vm.heap.objects[oidx].slots[slot] = nv
+        vm.heap.obj_set_slot_nan(oidx, slot, nv)
         if vm.heap.obj_is_proto(oidx) {
             vm.heap.proto_epoch = vm.heap.proto_epoch.wrapping_add(1u32)
         }
     }
+}
+
+@inline(always)
+pub fn Vm.object_dense_slots_slice(vm: Vm, oid: ObjId) -> Option<[NanVal]> from { vm } {
+    vm.heap.obj_dense_slots_slice(oid.raw.to_u64())
 }
 
 @inline(always)

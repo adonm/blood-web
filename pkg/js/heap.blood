@@ -263,12 +263,86 @@ pub struct GcStats {
     pub reclaimed_regexps: u64 = 0
 }
 
+priv fn default_heap_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x73u8, 0x6fu8, 0x6du8, 0x65u8, 0x70u8, 0x73u8, 0x65u8, 0x75u8,
+        0x64u8, 0x6fu8, 0x72u8, 0x61u8, 0x6eu8, 0x64u8, 0x6fu8, 0x6du8,
+    ])
+}
+
+priv const SHAPE_NO_TRANS: u32 = 4294967295u32
+
 pub struct Shape {
-    pub prop_indices: Map<u32, u32> = Map.new()
+    pub prop_indices: Option<std.SecureMap<u32, u32>> = .None
     pub prop_atoms: Vec<u32> = []
     pub prop_names: Vec<str> = []
+    /// Lazily cached ES2025 enumerable own string keys (non-internal `\0` keys in canonical order).
+    pub enum_keys: Vec<str> = []
+    pub enum_keys_built: bool = false
+    /// True iff no key is `"toJSON"`, internal (`\0...`), or a canonical array index.
+    pub json_plain_ok: bool = true
+    /// True iff all keys are printable ASCII without `"` or `\` (no JSON escaping needed).
+    pub json_keys_ascii_safe: bool = true
+    /// Inline 2-edge transition cache (eliminates Map lookup/allocation for 95%+ of shape transitions).
+    pub trans_atom0: u32 = 4294967295u32
+    pub trans_next0: u32 = 4294967295u32
+    pub trans_atom1: u32 = 4294967295u32
+    pub trans_next1: u32 = 4294967295u32
     pub transitions: Map<u32, ShapeId> = Map.new()
     pub owned_shape: bool = false
+}
+
+@inline(always)
+pub fn Shape.lookup_transition(s: Shape, atom: u32) -> Option<ShapeId> {
+    if s.trans_atom0 == atom {
+        return .Some(ShapeId { raw: s.trans_next0 })
+    }
+    if s.trans_atom1 == atom {
+        return .Some(ShapeId { raw: s.trans_next1 })
+    }
+    if !s.transitions.is_empty() {
+        return s.transitions.lookup(atom)
+    }
+    .None
+}
+
+pub fn Shape.cache_transition(mut s: Shape, atom: u32, next: ShapeId) {
+    if s.trans_atom0 == SHAPE_NO_TRANS || s.trans_atom0 == atom {
+        s.trans_atom0 = atom
+        s.trans_next0 = next.raw
+        return
+    }
+    if s.trans_atom1 == SHAPE_NO_TRANS || s.trans_atom1 == atom {
+        s.trans_atom1 = atom
+        s.trans_next1 = next.raw
+        return
+    }
+    s.transitions.insert(atom, next)
+}
+
+priv fn key_is_json_ascii_safe(k: str) -> bool {
+    let n = k.len()
+    for i in 0..n {
+        let b = k.byte(i)
+        if b < 32u8 || b == '"' || b == '\\' || b >= 0x80u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn shape_key_flags(k: str) -> (bool, bool, bool) {
+    if k.starts_with("\0") {
+        return (false, false, false)
+    }
+    let is_idx = if !k.is_empty() && k.byte(0) >= '0' && k.byte(0) <= '9' {
+        parse_canonical_array_index(k).is_some()
+    } else {
+        false
+    }
+    let json_ok = !is_idx && k != "toJSON"
+    let ascii_safe = if json_ok { key_is_json_ascii_safe(k) } else { false }
+    (true, json_ok, ascii_safe)
 }
 
 pub struct SymbolData {
@@ -324,10 +398,16 @@ priv const OBJ_FLAG_REMEMBERED: u8 = 8u8
 priv const OBJ_FLAG_HAS_PROP_META: u8 = 16u8
 priv const OBJ_FLAG_HAS_SLOT_FLAGS: u8 = 32u8
 priv const OBJ_FLAG_NURSERY_MARK: u8 = 64u8
+priv const OBJ_FLAG_OLD_MARK: u8 = 128u8
 
 priv const ARR_FLAG_IN_NURSERY: u8 = 1u8
 priv const ARR_FLAG_REMEMBERED: u8 = 2u8
 priv const ARR_FLAG_NURSERY_MARK: u8 = 4u8
+priv const ARR_FLAG_OLD_MARK: u8 = 8u8
+
+/// Fixed inline slot stride in `Heap.inline_slots` (8 slots = 64 bytes per object; covers 95%+ of JS objects with zero per-object malloc).
+pub const OBJ_INLINE_CAP: u64 = 8u64
+pub const OBJ_INLINE_SHIFT: u64 = 3u64
 
 priv const ENV_FLAG_IS_VAR: u8 = 1u8
 priv const ENV_FLAG_HAS_WITH: u8 = 2u8
@@ -347,7 +427,8 @@ pub struct Object {
     pub proto_arr: Option<ArrId> = .None
     pub proto_val: Option<Value> = .None
     pub shape: ShapeId = ShapeId { raw: 0 }
-    pub slots: Vec<NanVal> = []
+    pub slot_len: u32 = 0u32
+    pub overflow_slots: Vec<NanVal> = []
     pub url_params: Option<UrlParamsId> = .None
     pub date_ms: Option<f64> = .None
     pub headers_id: Option<HeadersId> = .None
@@ -463,7 +544,7 @@ pub struct RegExpFlags {
 
 @derive(Copy, Eq)
 pub struct AsciiReStep {
-    pub kind: u8 = 0 // 0=char_mask, 1=cap_open, 2=cap_close
+    pub kind: u8 = 0 // 0=char_mask, 1=cap_open, 2=cap_close, 3=literal(lit_off=min_rep,lit_len=max_rep), 4=ascii_digit
     pub group: u8 = 0
     pub lo_mask: u64 = 0
     pub hi_mask: u64 = 0
@@ -479,6 +560,10 @@ pub struct AsciiFastRe {
     pub first_lo: u64 = 0
     pub first_hi: u64 = 0
     pub steps: Vec<AsciiReStep> = []
+    pub compiled_steps: Vec<AsciiReStep> = []
+    pub lit_pool: Vec<u8> = []
+    pub prefix_len: u32 = 0u32
+    pub post_prefix_step: u32 = 0u32
 }
 
 pub struct RegExp {
@@ -509,7 +594,7 @@ pub struct ValueMap {
     pub entries: Vec<MapEntry> = []
     pub live_count: u64 = 0
     pub custom_proto: Option<ObjId> = .None
-    pub key_index: Map<u64, u32> = Map.new()
+    pub key_index: std.SecureMap<u64, u32> = std.SecureMap.with_key(default_heap_sip_key())
     pub index_built: bool = false
     pub has_collision: bool = false
 }
@@ -519,7 +604,7 @@ pub struct ValueSet {
     pub items: Vec<Value> = []
     pub live_count: u64 = 0
     pub custom_proto: Option<ObjId> = .None
-    pub key_index: Map<u64, u32> = Map.new()
+    pub key_index: std.SecureMap<u64, u32> = std.SecureMap.with_key(default_heap_sip_key())
     pub index_built: bool = false
     pub has_collision: bool = false
 }
@@ -625,6 +710,9 @@ pub struct Heap {
     pub strings: Vec<str> = []
     pub shapes: Vec<Shape> = []
     pub objects: Vec<Object> = []
+    /// Flat contiguous inline-slot pool: object `oidx` owns `inline_slots[(oidx << 3) .. (oidx << 3) + 8]`
+    /// for slots `0..8`, eliminating per-object `Vec<NanVal>` heap allocations for 95%+ of JS objects.
+    pub inline_slots: Vec<NanVal> = []
     pub arrays: Vec<Array> = []
     pub envs: Vec<Env> = []
     pub functions: Vec<Function> = []
@@ -661,12 +749,14 @@ pub struct Heap {
     pub next_class_id: u32 = 1
     pub building_builtins: bool = false
     pub array_proto_has_indices: bool = false
-    priv str_index: Map<str, StrId> = Map.new()
+    priv hash_key: std.crypto.SipKey = default_heap_sip_key()
+    priv str_index: std.SecureMap<str, StrId> = std.SecureMap.with_key(default_heap_sip_key())
     pub str_real_unicode: Set<u32> = Set.new()
     pub atom_to_str: Vec<str> = []
-    priv str_to_atom: Map<str, AtomId> = Map.new()
+    priv str_to_atom: std.SecureMap<str, AtomId> = std.SecureMap.with_key(default_heap_sip_key())
     pub small_int_strs: Vec<StrId> = []
-    priv sym_registry: Map<str, SymId> = Map.new()
+    priv sym_registry: std.SecureMap<str, SymId> = std.SecureMap.with_key(default_heap_sip_key())
+    priv str_hashes: Vec<u64> = []
     priv free_objects: Vec<u32> = []
     priv free_arrays: Vec<u32> = []
     priv free_envs: Vec<u32> = []
@@ -686,7 +776,7 @@ pub struct Heap {
     priv free_bigints: Vec<u32> = []
     priv free_proxies: Vec<u32> = []
     // Side-tables for cold Object & Env fields (keeps hot Object/Env structs compact).
-    priv obj_prop_meta: Map<u32, Map<str, PropMeta>> = Map.new()
+    priv obj_prop_meta: Map<u32, std.SecureMap<str, PropMeta>> = Map.new()
     priv obj_slot_flags: Map<u32, Vec<u8>> = Map.new()
     priv env_const_bindings: Map<u32, Set<str>> = Map.new()
     priv env_sloppy_immut: Map<u32, Set<str>> = Map.new()
@@ -704,6 +794,7 @@ pub struct Heap {
     priv remembered_objects: Vec<u32> = []
     priv remembered_arrays: Vec<u32> = []
     priv dirty_envs: Vec<u32> = []
+    priv minor_gc_work: Vec<NanVal> = []
     pub nursery_dirty: bool = false
     pub allocs_since_gc: u32 = 0u32
     priv next_full_gc_allocs: u32 = 32768u32
@@ -726,21 +817,32 @@ priv fn seed_well_known_atoms(mut h: Heap) {
     }
 }
 
-pub fn Heap.new() -> Heap {
+pub fn Heap.new_with_hash_key(key: std.crypto.SipKey) -> Heap {
     let shapes: Vec<Shape> = Vec.with_capacity(512)
     shapes.push(Shape {})
     let h = Heap {
         strings: Vec.with_capacity(512)
         shapes: move shapes
-        objects: Vec.with_capacity(768)
+        objects: Vec.with_capacity(512)
+        inline_slots: Vec.with_capacity(384u64 * OBJ_INLINE_CAP)
         envs: Vec.with_capacity(16)
         functions: Vec.with_capacity(1800)
-        str_index: Map.with_capacity(512)
+        hash_key: key
+        str_index: std.SecureMap.with_key_and_capacity(key, 512)
         atom_to_str: Vec.with_capacity(512)
-        str_to_atom: Map.with_capacity(512)
+        str_to_atom: std.SecureMap.with_key_and_capacity(key, 512)
+        sym_registry: std.SecureMap.with_key(key)
     }
     seed_well_known_atoms(mut h)
     h
+}
+
+pub fn Heap.new() -> Heap {
+    Heap.new_with_hash_key(default_heap_sip_key())
+}
+
+pub fn Heap.new_prop_meta_map(h: Heap, cap: u64) -> std.SecureMap<str, PropMeta> {
+    std.SecureMap.with_key_and_capacity(h.hash_key, cap)
 }
 
 pub fn Heap.intern_atom(mut h: Heap, name: str) -> AtomId {
@@ -786,20 +888,37 @@ pub fn Heap.alloc_env_with_cap(mut h: Heap, parent: Option<EnvId>, cap: u64) -> 
 pub fn Heap.alloc_shared_shape(mut h: Heap, keys: Vec<str>) -> ShapeId {
     h.ensure_root_shape()
     let use_map = keys.len() > 8u64
-    let indices: Map<u32, u32> = if use_map { Map.with_capacity(keys.len() + 2) } else { Map.new() }
     let atoms: Vec<u32> = Vec.with_capacity(keys.len())
-    for i in 0..keys.len() {
-        let a = h.intern_atom(keys[i])
-        atoms.push(a.raw)
-        if use_map {
-            indices.insert(a.raw, i.to_u32())
+    let json_ok = true
+    let ascii_safe = true
+    let indices: Option<std.SecureMap<u32, u32>> = if use_map {
+        let m: std.SecureMap<u32, u32> = std.SecureMap.with_key_and_capacity(h.hash_key, keys.len() + 2)
+        for i in 0..keys.len() {
+            let a = h.intern_atom(keys[i])
+            atoms.push(a.raw)
+            m.insert(a.raw, i.to_u32())
+            let (_, k_json, k_ascii) = shape_key_flags(keys[i])
+            if !k_json { json_ok = false }
+            if !k_ascii { ascii_safe = false }
         }
+        .Some(move m)
+    } else {
+        for i in 0..keys.len() {
+            let a = h.intern_atom(keys[i])
+            atoms.push(a.raw)
+            let (_, k_json, k_ascii) = shape_key_flags(keys[i])
+            if !k_json { json_ok = false }
+            if !k_ascii { ascii_safe = false }
+        }
+        .None
     }
     let id = ShapeId { raw: h.shapes.len().to_u32() }
     h.shapes.push(Shape {
         prop_indices: move indices
         prop_atoms: move atoms
         prop_names: keys.clone()
+        json_plain_ok: json_ok
+        json_keys_ascii_safe: ascii_safe
         transitions: Map.new()
         owned_shape: false
     })
@@ -819,7 +938,7 @@ pub fn Heap.obj_set_exotic_proto(mut h: Heap, obj: ObjId) {
     }
 }
 
-pub fn Heap.set_obj_prop_meta_map(mut h: Heap, obj: ObjId, move pm: Map<str, PropMeta>) {
+pub fn Heap.set_obj_prop_meta_map(mut h: Heap, obj: ObjId, move pm: std.SecureMap<str, PropMeta>) {
     let idx = obj.raw.to_u64()
     if idx < h.objects.len() && h.objects[idx].alive {
         h.obj_prop_meta.insert(obj.raw, move pm)
@@ -828,7 +947,7 @@ pub fn Heap.set_obj_prop_meta_map(mut h: Heap, obj: ObjId, move pm: Map<str, Pro
     }
 }
 
-pub fn Heap.take_obj_prop_meta_map(mut h: Heap, obj: ObjId) -> Option<Map<str, PropMeta>> {
+pub fn Heap.take_obj_prop_meta_map(mut h: Heap, obj: ObjId) -> Option<std.SecureMap<str, PropMeta>> {
     let idx = obj.raw.to_u64()
     if idx < h.objects.len() && (h.objects[idx].obj_flags & OBJ_FLAG_HAS_PROP_META) != 0u8 {
         h.objects[idx].obj_flags &= ~OBJ_FLAG_HAS_PROP_META
@@ -854,12 +973,74 @@ pub fn Heap.alloc_object_with_shape_nan(
             if (h.objects[pidx].obj_flags & OBJ_FLAG_EXOTIC_PROTO) != 0u8 { inherit_exotic = true }
         }
     }
+    let track_young = !h.building_builtins && !h.nursery_dirty
+    if !h.building_builtins {
+        h.allocs_since_gc = h.allocs_since_gc.wrapping_add(1u32)
+    }
+    let slen = slots.len()
+    let inline_n = if slen < OBJ_INLINE_CAP { slen } else { OBJ_INLINE_CAP }
+    let overflow: Vec<NanVal> = if slen > OBJ_INLINE_CAP {
+        let ov: Vec<NanVal> = Vec.with_capacity(slen - OBJ_INLINE_CAP)
+        for j in OBJ_INLINE_CAP..slen { ov.push(slots[j]) }
+        move ov
+    } else {
+        []
+    }
+    let base_flags: u8 = if track_young { OBJ_FLAG_IN_NURSERY } else { OBJ_FLAG_OLD_MARK }
+    if h.free_objects.try_pop() is .Some(raw) {
+        let i = raw.to_u64()
+        let prev_flags = h.objects[i].obj_flags
+        if (prev_flags & OBJ_FLAG_HAS_PROP_META) != 0u8 {
+            let _ = h.obj_prop_meta.remove(raw)
+        }
+        if (prev_flags & OBJ_FLAG_HAS_SLOT_FLAGS) != 0u8 {
+            let _ = h.obj_slot_flags.remove(raw)
+        }
+        let flags: u8 = if !slot_flags.is_empty() {
+            h.obj_slot_flags.insert(raw, move slot_flags)
+            base_flags | OBJ_FLAG_HAS_SLOT_FLAGS
+        } else {
+            base_flags
+        }
+        let ibase = i << OBJ_INLINE_SHIFT
+        for j in 0u64..inline_n {
+            h.inline_slots[ibase + j] = slots[j]
+        }
+        h.objects[i].alive = true
+        h.objects[i].extensible = true
+        h.objects[i].is_exotic = inherit_exotic
+        h.objects[i].has_meta = has_meta
+        h.objects[i].is_raw_json = false
+        h.objects[i].obj_flags = flags
+        h.objects[i].proto = proto
+        h.objects[i].proto_proxy = .None
+        h.objects[i].proto_arr = .None
+        h.objects[i].proto_val = .None
+        h.objects[i].shape = shape
+        h.objects[i].slot_len = slen.to_u32()
+        h.objects[i].overflow_slots = move overflow
+        h.objects[i].url_params = .None
+        h.objects[i].date_ms = .None
+        h.objects[i].headers_id = .None
+        h.objects[i].data_view = .None
+        if track_young {
+            h.nursery_objects.push(raw)
+        }
+        return ObjId { raw }
+    }
     let id = ObjId { raw: h.objects.len().to_u32() }
     let flags: u8 = if !slot_flags.is_empty() {
         h.obj_slot_flags.insert(id.raw, move slot_flags)
-        OBJ_FLAG_HAS_SLOT_FLAGS
+        base_flags | OBJ_FLAG_HAS_SLOT_FLAGS
     } else {
-        0u8
+        base_flags
+    }
+    h.inline_slots.reserve(OBJ_INLINE_CAP)
+    for j in 0u64..inline_n {
+        h.inline_slots.push(slots[j])
+    }
+    for _ in inline_n..OBJ_INLINE_CAP {
+        h.inline_slots.push(NAN_UNDEF)
     }
     h.objects.push(Object {
         is_exotic: inherit_exotic
@@ -867,9 +1048,103 @@ pub fn Heap.alloc_object_with_shape_nan(
         obj_flags: flags
         proto
         shape
-        slots: move slots
+        slot_len: slen.to_u32()
+        overflow_slots: move overflow
     })
+    if track_young {
+        h.nursery_objects.push(id.raw)
+    }
     id
+}
+
+/// Zero-Vec-allocation shaped object creation for <= 8 inline slots (used by JSON.parse fast path).
+pub fn Heap.alloc_object_with_shape_inline_arr(
+    mut h: Heap,
+    proto: Option<ObjId>,
+    shape: ShapeId,
+    vals: [NanVal; 8],
+    count: u64,
+) -> ObjId {
+    let inherit_exotic = false
+    if proto is .Some(poid) {
+        let pidx = poid.raw.to_u64()
+        if pidx < h.objects.len() {
+            h.objects[pidx].obj_flags |= OBJ_FLAG_IS_PROTO
+            if (h.objects[pidx].obj_flags & OBJ_FLAG_EXOTIC_PROTO) != 0u8 { inherit_exotic = true }
+        }
+    }
+    let track_young = !h.building_builtins && !h.nursery_dirty
+    if !h.building_builtins {
+        h.allocs_since_gc = h.allocs_since_gc.wrapping_add(1u32)
+    }
+    let init_flags: u8 = if track_young { OBJ_FLAG_IN_NURSERY } else { OBJ_FLAG_OLD_MARK }
+    let n = if count < OBJ_INLINE_CAP { count } else { OBJ_INLINE_CAP }
+    if h.free_objects.try_pop() is .Some(raw) {
+        let i = raw.to_u64()
+        let prev_flags = h.objects[i].obj_flags
+        if (prev_flags & OBJ_FLAG_HAS_PROP_META) != 0u8 {
+            let _ = h.obj_prop_meta.remove(raw)
+        }
+        if (prev_flags & OBJ_FLAG_HAS_SLOT_FLAGS) != 0u8 {
+            let _ = h.obj_slot_flags.remove(raw)
+        }
+        let ibase = i << OBJ_INLINE_SHIFT
+        for j in 0u64..n {
+            h.inline_slots[ibase + j] = vals[j]
+        }
+        h.objects[i].alive = true
+        h.objects[i].extensible = true
+        h.objects[i].is_exotic = inherit_exotic
+        h.objects[i].has_meta = false
+        h.objects[i].is_raw_json = false
+        h.objects[i].obj_flags = init_flags
+        h.objects[i].proto = proto
+        h.objects[i].proto_proxy = .None
+        h.objects[i].proto_arr = .None
+        h.objects[i].proto_val = .None
+        h.objects[i].shape = shape
+        h.objects[i].slot_len = n.to_u32()
+        if !h.objects[i].overflow_slots.is_empty() { h.objects[i].overflow_slots.clear() }
+        h.objects[i].url_params = .None
+        h.objects[i].date_ms = .None
+        h.objects[i].headers_id = .None
+        h.objects[i].data_view = .None
+        if track_young {
+            h.nursery_objects.push(raw)
+        }
+        return ObjId { raw }
+    }
+    let id = ObjId { raw: h.objects.len().to_u32() }
+    h.inline_slots.reserve(OBJ_INLINE_CAP)
+    for j in 0u64..n {
+        h.inline_slots.push(vals[j])
+    }
+    for _ in n..OBJ_INLINE_CAP {
+        h.inline_slots.push(NAN_UNDEF)
+    }
+    h.objects.push(Object {
+        is_exotic: inherit_exotic
+        obj_flags: init_flags
+        proto
+        shape
+        slot_len: n.to_u32()
+    })
+    if track_young {
+        h.nursery_objects.push(id.raw)
+    }
+    id
+}
+
+/// Zero-Vec-allocation 3-slot shaped object creation (used by RegExp result extra_props).
+pub fn Heap.alloc_object_with_shape_inline3(
+    mut h: Heap,
+    proto: Option<ObjId>,
+    shape: ShapeId,
+    v0: NanVal,
+    v1: NanVal,
+    v2: NanVal,
+) -> ObjId {
+    h.alloc_object_with_shape_inline_arr(proto, shape, [v0, v1, v2, NAN_UNDEF, NAN_UNDEF, NAN_UNDEF, NAN_UNDEF, NAN_UNDEF], 3u64)
 }
 
 pub fn Heap.alloc_object_with_shape(
@@ -895,31 +1170,36 @@ pub fn Heap.transition_shape_atom(mut h: Heap, from: ShapeId, atom: AtomId) -> S
     h.ensure_root_shape()
     let fidx = from.raw.to_u64()
     if fidx >= h.shapes.len() { return ROOT_SHAPE }
-    if h.shapes[fidx].transitions.lookup(atom.raw) is .Some(next_id) {
+    if h.shapes[fidx].lookup_transition(atom.raw) is .Some(next_id) {
         return next_id
     }
     let next_names = h.shapes[fidx].prop_names.clone()
     let next_atoms = h.shapes[fidx].prop_atoms.clone()
     let key_str = h.atom_to_str[atom.raw.to_u64()].clone()
+    let (_, k_json, k_ascii) = shape_key_flags(key_str)
+    let next_json_ok = h.shapes[fidx].json_plain_ok && k_json
+    let next_ascii_safe = h.shapes[fidx].json_keys_ascii_safe && k_ascii
     next_names.push(move key_str)
     next_atoms.push(atom.raw)
-    let next_indices: Map<u32, u32> = if next_atoms.len() > 8u64 {
-        let m: Map<u32, u32> = Map.with_capacity(next_atoms.len() + 2)
+    let next_indices: Option<std.SecureMap<u32, u32>> = if next_atoms.len() > 8u64 {
+        let m: std.SecureMap<u32, u32> = std.SecureMap.with_key_and_capacity(h.hash_key, next_atoms.len() + 2)
         for i in 0..next_atoms.len() {
             m.insert(next_atoms[i], i.to_u32())
         }
-        move m
+        .Some(move m)
     } else {
-        Map.new()
+        .None
     }
     let next_id = ShapeId { raw: h.shapes.len().to_u32() }
     h.shapes.push(Shape {
         prop_indices: move next_indices
         prop_atoms: move next_atoms
         prop_names: move next_names
+        json_plain_ok: next_json_ok
+        json_keys_ascii_safe: next_ascii_safe
         transitions: Map.new()
     })
-    h.shapes[fidx].transitions.insert(atom.raw, next_id)
+    h.shapes[fidx].cache_transition(atom.raw, next_id)
     next_id
 }
 
@@ -942,7 +1222,10 @@ pub fn Heap.shape_slot_atom(h: Heap, sid: ShapeId, atom: AtomId) -> Option<u32> 
             }
             return .None
         }
-        h.shapes[sidx].prop_indices.lookup(atom.raw)
+        match h.shapes[sidx].prop_indices {
+            .Some(pm) => pm.get_cloned(atom.raw)
+            .None => .None
+        }
     } else {
         .None
     }
@@ -964,15 +1247,88 @@ pub fn Heap.object_shape(h: Heap, obj: ObjId) -> ShapeId {
 }
 
 @inline(always)
+pub fn Heap.obj_slot_len(h: Heap, oidx: u64) -> u64 {
+    h.objects[oidx].slot_len.to_u64()
+}
+
+@cold
+priv fn Heap.obj_slot_overflow(h: Heap, oidx: u64, slot: u64) -> NanVal {
+    h.objects[oidx].overflow_slots[slot - OBJ_INLINE_CAP]
+}
+
+@inline(always)
+pub fn Heap.obj_slot_nan(h: Heap, oidx: u64, slot: u64) -> NanVal {
+    if slot < OBJ_INLINE_CAP {
+        h.inline_slots[(oidx << OBJ_INLINE_SHIFT) + slot]
+    } else {
+        h.obj_slot_overflow(oidx, slot)
+    }
+}
+
+@cold
+priv fn Heap.obj_set_slot_overflow(mut h: Heap, oidx: u64, slot: u64, val: NanVal) {
+    h.objects[oidx].overflow_slots[slot - OBJ_INLINE_CAP] = val
+}
+
+@inline(always)
+pub fn Heap.obj_set_slot_nan(mut h: Heap, oidx: u64, slot: u64, val: NanVal) {
+    if slot < OBJ_INLINE_CAP {
+        h.inline_slots[(oidx << OBJ_INLINE_SHIFT) + slot] = val
+    } else {
+        h.obj_set_slot_overflow(oidx, slot, val)
+    }
+}
+
+@cold
+priv fn Heap.obj_push_slot_overflow(mut h: Heap, oidx: u64, val: NanVal) {
+    h.objects[oidx].overflow_slots.push(val)
+}
+
+@inline(always)
+pub fn Heap.obj_push_slot_nan(mut h: Heap, oidx: u64, val: NanVal) -> u32 {
+    let slot = h.objects[oidx].slot_len
+    let su = slot.to_u64()
+    if su < OBJ_INLINE_CAP {
+        h.inline_slots[(oidx << OBJ_INLINE_SHIFT) + su] = val
+    } else {
+        h.obj_push_slot_overflow(oidx, val)
+    }
+    h.objects[oidx].slot_len = slot + 1u32
+    slot
+}
+
+@inline(always)
+pub fn Heap.obj_clear_slots(mut h: Heap, oidx: u64) {
+    if h.objects[oidx].slot_len > 8u32 {
+        h.objects[oidx].overflow_slots.clear()
+    }
+    h.objects[oidx].slot_len = 0u32
+}
+
+/// Fast contiguous slice view over an object's inline slots when `slot_len <= 8` (zero-copy Tier-2 bridge).
+@inline(always)
+pub fn Heap.obj_dense_slots_slice(h: Heap, oidx: u64) -> Option<[NanVal]> from { h } {
+    if oidx < h.objects.len() && h.objects[oidx].alive {
+        let slen = h.objects[oidx].slot_len.to_u64()
+        if slen <= OBJ_INLINE_CAP {
+            let base = oidx << OBJ_INLINE_SHIFT
+            let view_all: [NanVal] = h.inline_slots
+            return .Some(view_all[base..(base + slen)])
+        }
+    }
+    .None
+}
+
+@inline(always)
 pub fn Heap.obj_slot_raw(h: Heap, oidx: u64, slot: u64) -> u64 {
-    h.objects[oidx].slots[slot].raw
+    h.obj_slot_nan(oidx, slot).raw
 }
 
 @inline(always)
 pub fn Heap.obj_set_slot_raw(mut h: Heap, oidx: u64, slot: u64, raw: u64) {
     let nv = NanVal { raw }
     h.write_barrier_obj_nan(oidx, nv)
-    h.objects[oidx].slots[slot] = nv
+    h.obj_set_slot_nan(oidx, slot, nv)
 }
 
 priv fn bytes_are_ascii(s: str) -> bool {
@@ -1386,13 +1742,13 @@ pub fn Heap.alloc_object_with_proto(mut h: Heap, proto: Option<ObjId>) -> ObjId 
         h.objects[i].is_exotic = inherit_exotic
         h.objects[i].has_meta = false
         h.objects[i].is_raw_json = false
-        h.objects[i].obj_flags = if track_young { OBJ_FLAG_IN_NURSERY } else { 0u8 }
+        h.objects[i].obj_flags = if track_young { OBJ_FLAG_IN_NURSERY } else { OBJ_FLAG_OLD_MARK }
         h.objects[i].proto = proto
         h.objects[i].proto_proxy = .None
         h.objects[i].proto_arr = .None
         h.objects[i].proto_val = .None
         h.objects[i].shape = ROOT_SHAPE
-        h.objects[i].slots.clear()
+        h.obj_clear_slots(i)
         h.objects[i].url_params = .None
         h.objects[i].date_ms = .None
         h.objects[i].headers_id = .None
@@ -1403,7 +1759,11 @@ pub fn Heap.alloc_object_with_proto(mut h: Heap, proto: Option<ObjId>) -> ObjId 
         return ObjId { raw }
     }
     let id = ObjId { raw: h.objects.len().to_u32() }
-    let init_flags: u8 = if track_young { OBJ_FLAG_IN_NURSERY } else { 0u8 }
+    let init_flags: u8 = if track_young { OBJ_FLAG_IN_NURSERY } else { OBJ_FLAG_OLD_MARK }
+    h.inline_slots.reserve(OBJ_INLINE_CAP)
+    for _ in 0u64..OBJ_INLINE_CAP {
+        h.inline_slots.push(NAN_UNDEF)
+    }
     h.objects.push(Object { is_exotic: inherit_exotic, obj_flags: init_flags, proto, shape: ROOT_SHAPE })
     if track_young {
         h.nursery_objects.push(id.raw)
@@ -1463,78 +1823,95 @@ pub fn Heap.set_prop_atom_with_slot_nan(mut h: Heap, obj: ObjId, atom: AtomId, v
         let next_atoms: Vec<u32> = Vec.with_capacity(init_cap)
         next_atoms.push(atom.raw)
         let next_names: Vec<str> = Vec.with_capacity(init_cap)
-        next_names.push(key.to_owned())
+        let key_owned = key.to_owned()
+        let (_, k_json, k_ascii) = shape_key_flags(key_owned)
+        next_names.push(move key_owned)
         let next_id = ShapeId { raw: h.shapes.len().to_u32() }
         h.shapes.push(Shape {
-            prop_indices: Map.new()
+            prop_indices: .None
             prop_atoms: move next_atoms
             prop_names: move next_names
+            json_plain_ok: k_json
+            json_keys_ascii_safe: k_ascii
             transitions: Map.new()
             owned_shape: true
         })
         h.objects[idx].shape = next_id
-        h.objects[idx].slots.push(val)
+        let _ = h.obj_push_slot_nan(idx, val)
         return (next_id, 0u32)
     }
     if sidx < h.shapes.len() {
         if h.shape_slot_atom(sid, atom) is .Some(slot) {
             let su = slot.to_u64()
-            if su < h.objects[idx].slots.len() {
-                h.objects[idx].slots[su] = val
+            if su < h.obj_slot_len(idx) {
+                h.obj_set_slot_nan(idx, su, val)
                 return (sid, slot)
             }
         }
         if h.building_builtins {
             if h.shapes[sidx].owned_shape {
-                let slot = h.objects[idx].slots.len().to_u32()
-                h.shapes[sidx].prop_names.push(key.to_owned())
+                let slot = h.objects[idx].slot_len
+                let key_owned = key.to_owned()
+                let (_, k_json, k_ascii) = shape_key_flags(key_owned)
+                if !k_json { h.shapes[sidx].json_plain_ok = false }
+                if !k_ascii { h.shapes[sidx].json_keys_ascii_safe = false }
+                h.shapes[sidx].enum_keys_built = false
+                h.shapes[sidx].prop_names.push(move key_owned)
                 h.shapes[sidx].prop_atoms.push(atom.raw)
                 let new_len = h.shapes[sidx].prop_atoms.len()
                 if new_len == 9u64 {
-                    let m: Map<u32, u32> = Map.with_capacity(16u64)
+                    let m: std.SecureMap<u32, u32> = std.SecureMap.with_key_and_capacity(h.hash_key, 16u64)
                     for i in 0..new_len {
                         m.insert(h.shapes[sidx].prop_atoms[i], i.to_u32())
                     }
-                    h.shapes[sidx].prop_indices = move m
+                    h.shapes[sidx].prop_indices = .Some(move m)
                 } else if new_len > 9u64 {
-                    h.shapes[sidx].prop_indices.insert(atom.raw, slot)
+                    if std.mem.take(mut h.shapes[sidx].prop_indices) is .Some(pm) {
+                        pm.insert(atom.raw, slot)
+                        h.shapes[sidx].prop_indices = .Some(move pm)
+                    }
                 }
-                h.objects[idx].slots.push(val)
+                let _ = h.obj_push_slot_nan(idx, val)
                 return (sid, slot)
             }
             let next_names = h.shapes[sidx].prop_names.clone()
             let next_atoms = h.shapes[sidx].prop_atoms.clone()
+            let key_owned = key.to_owned()
+            let (_, k_json, k_ascii) = shape_key_flags(key_owned)
+            let next_json_ok = h.shapes[sidx].json_plain_ok && k_json
+            let next_ascii_safe = h.shapes[sidx].json_keys_ascii_safe && k_ascii
             let slot = next_atoms.len().to_u32()
-            next_names.push(key.to_owned())
+            next_names.push(move key_owned)
             next_atoms.push(atom.raw)
-            let next_indices: Map<u32, u32> = if next_atoms.len() > 8u64 {
+            let next_indices: Option<std.SecureMap<u32, u32>> = if next_atoms.len() > 8u64 {
                 let init_cap = if is_proto_obj { 16u64 } else { 4u64 }
                 let cap = if next_atoms.len() + 4 > init_cap { next_atoms.len() + 4 } else { init_cap }
-                let m: Map<u32, u32> = Map.with_capacity(cap)
+                let m: std.SecureMap<u32, u32> = std.SecureMap.with_key_and_capacity(h.hash_key, cap)
                 for i in 0..next_atoms.len() {
                     m.insert(next_atoms[i], i.to_u32())
                 }
-                move m
+                .Some(move m)
             } else {
-                Map.new()
+                .None
             }
             let next_id = ShapeId { raw: h.shapes.len().to_u32() }
             h.shapes.push(Shape {
                 prop_indices: move next_indices
                 prop_atoms: move next_atoms
                 prop_names: move next_names
+                json_plain_ok: next_json_ok
+                json_keys_ascii_safe: next_ascii_safe
                 transitions: Map.new()
                 owned_shape: true
             })
             h.objects[idx].shape = next_id
-            h.objects[idx].slots.push(val)
+            let _ = h.obj_push_slot_nan(idx, val)
             return (next_id, slot)
         }
     }
     let next_sid = h.transition_shape_atom(sid, atom)
-    let slot = h.objects[idx].slots.len().to_u32()
+    let slot = h.obj_push_slot_nan(idx, val)
     h.objects[idx].shape = next_sid
-    h.objects[idx].slots.push(val)
     (next_sid, slot)
 }
 
@@ -1558,8 +1935,8 @@ pub fn Heap.get_own_prop_atom_nan(h: Heap, obj: ObjId, atom: AtomId) -> Option<N
     if idx >= h.objects.len() || !h.objects[idx].alive { return .None }
     if h.shape_slot_atom(h.objects[idx].shape, atom) is .Some(slot) {
         let su = slot.to_u64()
-        if su < h.objects[idx].slots.len() {
-            return .Some(h.objects[idx].slots[su])
+        if su < h.obj_slot_len(idx) {
+            return .Some(h.obj_slot_nan(idx, su))
         }
     }
     .None
@@ -1587,8 +1964,8 @@ pub fn Heap.get_prop(h: Heap, obj: ObjId, key: str) -> Value {
         if idx >= h.objects.len() || !h.objects[idx].alive { return .Undefined }
         if h.shape_slot_atom(h.objects[idx].shape, atom) is .Some(slot) {
             let su = slot.to_u64()
-            if su < h.objects[idx].slots.len() {
-                return h.objects[idx].slots[su].to_value()
+            if su < h.obj_slot_len(idx) {
+                return h.obj_slot_nan(idx, su).to_value()
             }
         }
         cur = h.objects[idx].proto
@@ -1628,8 +2005,8 @@ pub fn Heap.get_proto_prop_atom_ic_nan(h: Heap, obj: ObjId, atom: AtomId) -> Opt
                 }
             }
             let su = slot.to_u64()
-            if su < h.objects[idx].slots.len() {
-                return .Some((oid, slot, h.objects[idx].slots[su]))
+            if su < h.obj_slot_len(idx) {
+                return .Some((oid, slot, h.obj_slot_nan(idx, su)))
             }
         }
         cur = h.objects[idx].proto
@@ -1680,7 +2057,11 @@ pub fn Heap.delete_prop(mut h: Heap, obj: ObjId, key: str) -> bool {
         return false
     }
     let old_names = h.shapes[sidx].prop_names.clone()
-    let old_slots = h.objects[idx].slots.clone()
+    let old_slen = h.obj_slot_len(idx)
+    let old_slots: Vec<NanVal> = Vec.with_capacity(old_slen)
+    for oi in 0..old_slen {
+        old_slots.push(h.obj_slot_nan(idx, oi))
+    }
     let has_flags = (h.objects[idx].obj_flags & OBJ_FLAG_HAS_SLOT_FLAGS) != 0u8
     let old_flags: Vec<u8> = if has_flags {
         h.obj_slot_flags.remove(obj.raw) ?? []
@@ -1688,19 +2069,18 @@ pub fn Heap.delete_prop(mut h: Heap, obj: ObjId, key: str) -> bool {
         []
     }
     let new_sid = ROOT_SHAPE
-    let new_slots: Vec<NanVal> = Vec.with_capacity(old_slots.len())
+    h.obj_clear_slots(idx)
     let new_flags: Vec<u8> = if has_flags && !old_flags.is_empty() { Vec.with_capacity(old_flags.len()) } else { [] }
     for i in 0..old_names.len() {
         if old_names[i] != key && i < old_slots.len() {
             new_sid = h.transition_shape(new_sid, old_names[i])
-            new_slots.push(old_slots[i])
+            let _ = h.obj_push_slot_nan(idx, old_slots[i])
             if has_flags && !old_flags.is_empty() {
                 new_flags.push(if i < old_flags.len() { old_flags[i] } else { 0u8 })
             }
         }
     }
     h.objects[idx].shape = new_sid
-    h.objects[idx].slots = move new_slots
     if !new_flags.is_empty() {
         h.obj_slot_flags.insert(obj.raw, move new_flags)
         h.objects[idx].obj_flags |= OBJ_FLAG_HAS_SLOT_FLAGS
@@ -1722,9 +2102,9 @@ pub fn Heap.bind_builtin_getter(mut h: Heap, obj: ObjId, key: str, getter: Value
     if idx >= h.objects.len() || !h.objects[idx].alive { return }
     let _ = h.set_prop_with_slot(obj, key, .Undefined)
     let pm = if (h.objects[idx].obj_flags & OBJ_FLAG_HAS_PROP_META) != 0u8 {
-        h.obj_prop_meta.remove(obj.raw) ?? Map.with_capacity(8)
+        h.obj_prop_meta.remove(obj.raw) ?? std.SecureMap.with_key_and_capacity(h.hash_key, 8)
     } else {
-        Map.with_capacity(8)
+        std.SecureMap.with_key_and_capacity(h.hash_key, 8)
     }
     let meta = match pm.get_view_str(key) {
         .Some(existing) if existing.is_accessor => PropMeta {
@@ -1759,21 +2139,27 @@ pub fn Heap.bind_builtin_prop(mut h: Heap, obj: ObjId, key: str, val: Value, fla
         let sid = h.objects[idx].shape
         let sidx = sid.raw.to_u64()
         if sidx < h.shapes.len() && h.shapes[sidx].owned_shape && h.shape_slot_atom(sid, atom).is_none() {
-            let slot = h.objects[idx].slots.len().to_u32()
+            let slot = h.objects[idx].slot_len
             let su = slot.to_u64()
+            h.shapes[sidx].json_plain_ok = false
+            h.shapes[sidx].json_keys_ascii_safe = false
+            h.shapes[sidx].enum_keys_built = false
             h.shapes[sidx].prop_names.push(key.clone())
             h.shapes[sidx].prop_atoms.push(atom.raw)
             let new_len = h.shapes[sidx].prop_atoms.len()
             if new_len == 9u64 {
-                let m: Map<u32, u32> = Map.with_capacity(16u64)
+                let m: std.SecureMap<u32, u32> = std.SecureMap.with_key_and_capacity(h.hash_key, 16u64)
                 for i in 0..new_len {
                     m.insert(h.shapes[sidx].prop_atoms[i], i.to_u32())
                 }
-                h.shapes[sidx].prop_indices = move m
+                h.shapes[sidx].prop_indices = .Some(move m)
             } else if new_len > 9u64 {
-                h.shapes[sidx].prop_indices.insert(atom.raw, slot)
+                if std.mem.take(mut h.shapes[sidx].prop_indices) is .Some(pm) {
+                    pm.insert(atom.raw, slot)
+                    h.shapes[sidx].prop_indices = .Some(move pm)
+                }
             }
-            h.objects[idx].slots.push(val.to_nan())
+            let _ = h.obj_push_slot_nan(idx, val.to_nan())
             let sf: Vec<u8> = if (h.objects[idx].obj_flags & OBJ_FLAG_HAS_SLOT_FLAGS) != 0u8 {
                 h.obj_slot_flags.remove(obj.raw) ?? []
             } else {
@@ -1875,9 +2261,9 @@ pub fn Heap.set_prop_meta(mut h: Heap, obj: ObjId, key: str, meta: PropMeta) {
         }
     }
     let pm = if (h.objects[idx].obj_flags & OBJ_FLAG_HAS_PROP_META) != 0u8 {
-        h.obj_prop_meta.remove(obj.raw) ?? Map.new()
+        h.obj_prop_meta.remove(obj.raw) ?? std.SecureMap.with_key(h.hash_key)
     } else {
-        Map.new()
+        std.SecureMap.with_key(h.hash_key)
     }
     pm.insert(key.clone(), meta)
     h.obj_prop_meta.insert(obj.raw, move pm)
@@ -2006,57 +2392,90 @@ priv fn sort_own_string_keys(raw_keys: Vec<str>) -> Vec<str> {
     out
 }
 
+/// Lazily compute and cache canonical ES2025 enumerable own string keys on `Shape`.
+pub fn Heap.ensure_shape_enum_keys(mut h: Heap, sid: ShapeId) {
+    let sidx = sid.raw.to_u64()
+    if sidx >= h.shapes.len() || h.shapes[sidx].enum_keys_built { return }
+    let raw: Vec<str> = Vec.with_capacity(h.shapes[sidx].prop_names.len())
+    for k in h.shapes[sidx].prop_names {
+        if !k.starts_with("\0") {
+            raw.push(k.clone())
+        }
+    }
+    h.shapes[sidx].enum_keys = sort_own_string_keys(raw)
+    h.shapes[sidx].enum_keys_built = true
+}
+
 pub fn Heap.object_keys(h: Heap, obj: ObjId) -> Vec<str> {
     let idx = obj.raw.to_u64()
+    if idx >= h.objects.len() || !h.objects[idx].alive { return [] }
+    let sidx = h.objects[idx].shape.raw.to_u64()
+    if sidx >= h.shapes.len() { return [] }
+    let has_meta = h.objects[idx].has_meta
+    if !has_meta {
+        if h.shapes[sidx].enum_keys_built {
+            return h.shapes[sidx].enum_keys.clone()
+        }
+        let raw: Vec<str> = Vec.with_capacity(h.shapes[sidx].prop_names.len())
+        for k in h.shapes[sidx].prop_names {
+            if !k.starts_with("\0") {
+                raw.push(k.clone())
+            }
+        }
+        return sort_own_string_keys(raw)
+    }
     let raw: Vec<str> = []
-    if idx < h.objects.len() && h.objects[idx].alive {
-        let sidx = h.objects[idx].shape.raw.to_u64()
-        if sidx < h.shapes.len() {
-            let has_meta = h.objects[idx].has_meta
-            let oflags = h.objects[idx].obj_flags
-            let has_pm = has_meta && (oflags & OBJ_FLAG_HAS_PROP_META) != 0u8
-            let has_sf = has_meta && (oflags & OBJ_FLAG_HAS_SLOT_FLAGS) != 0u8
-            for si in 0..h.shapes[sidx].prop_names.len() {
-                let k = h.shapes[sidx].prop_names[si]
-                if k.starts_with("\0") { continue }
-                let is_enum = if !has_meta {
-                    true
-                } else {
-                    let from_pm: Option<bool> = if has_pm {
-                        match h.obj_prop_meta.get_view(obj.raw) {
-                            .Some(pm) => match pm.get_view_str(k) {
-                                .Some(m) => .Some(m.enumerable)
-                                .None => .None
-                            }
-                            .None => .None
-                        }
-                    } else {
-                        .None
-                    }
-                    match from_pm {
-                        .Some(b) => b
-                        .None => {
-                            if has_sf {
-                                match h.obj_slot_flags.get_view(obj.raw) {
-                                    .Some(sf) if si < sf.len() => {
-                                        let f = sf[si]
-                                        if (f & 8u8) != 0u8 { (f & 2u8) != 0u8 } else { true }
-                                    }
-                                    _ => true
-                                }
-                            } else {
-                                true
-                            }
-                        }
-                    }
+    let oflags = h.objects[idx].obj_flags
+    let has_pm = (oflags & OBJ_FLAG_HAS_PROP_META) != 0u8
+    let has_sf = (oflags & OBJ_FLAG_HAS_SLOT_FLAGS) != 0u8
+    for si in 0..h.shapes[sidx].prop_names.len() {
+        let k = h.shapes[sidx].prop_names[si]
+        if k.starts_with("\0") { continue }
+        let from_pm: Option<bool> = if has_pm {
+            match h.obj_prop_meta.get_view(obj.raw) {
+                .Some(pm) => match pm.get_view_str(k) {
+                    .Some(m) => .Some(m.enumerable)
+                    .None => .None
                 }
-                if is_enum {
-                    raw.push(k.clone())
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        let is_enum = match from_pm {
+            .Some(b) => b
+            .None => {
+                if has_sf {
+                    match h.obj_slot_flags.get_view(obj.raw) {
+                        .Some(sf) if si < sf.len() => {
+                            let f = sf[si]
+                            if (f & 8u8) != 0u8 { (f & 2u8) != 0u8 } else { true }
+                        }
+                        _ => true
+                    }
+                } else {
+                    true
                 }
             }
         }
+        if is_enum {
+            raw.push(k.clone())
+        }
     }
     sort_own_string_keys(raw)
+}
+
+/// Fast borrowed view over cached enumerable keys when `obj` has no custom property descriptors.
+@inline(always)
+pub fn Heap.object_enum_keys_view(h: Heap, obj: ObjId) -> Option<[str]> from { h } {
+    let idx = obj.raw.to_u64()
+    if idx < h.objects.len() && h.objects[idx].alive && !h.objects[idx].has_meta {
+        let sidx = h.objects[idx].shape.raw.to_u64()
+        if sidx < h.shapes.len() && h.shapes[sidx].enum_keys_built {
+            return .Some(h.shapes[sidx].enum_keys)
+        }
+    }
+    .None
 }
 
 pub fn Heap.object_own_prop_names(h: Heap, obj: ObjId) -> Vec<str> {
@@ -2284,7 +2703,34 @@ pub fn Heap.uint8_set(mut h: Heap, uid: Uint8ArrayId, pos: u64, byte: u8) {
 }
 
 pub fn Heap.alloc_array(mut h: Heap) -> ArrId {
-    h.alloc_array_with_nan([])
+    let track_young = !h.building_builtins && !h.nursery_dirty
+    if !h.building_builtins {
+        h.allocs_since_gc = h.allocs_since_gc.wrapping_add(1u32)
+    }
+    if h.free_arrays.try_pop() is .Some(raw) {
+        let i = raw.to_u64()
+        h.arrays[i].alive = true
+        h.arrays[i].items.clear()
+        h.arrays[i].virtual_len = .None
+        h.arrays[i].sparse = .None
+        h.arrays[i].extra_props = .None
+        h.arrays[i].custom_proto = .None
+        h.arrays[i].proto_proxy = .None
+        h.arrays[i].proto_val = .None
+        h.arrays[i].proto_is_null = false
+        h.arrays[i].arr_flags = if track_young { ARR_FLAG_IN_NURSERY } else { ARR_FLAG_OLD_MARK }
+        if track_young {
+            h.nursery_arrays.push(raw)
+        }
+        return ArrId { raw }
+    }
+    let id = ArrId { raw: h.arrays.len().to_u32() }
+    let init_flags: u8 = if track_young { ARR_FLAG_IN_NURSERY } else { ARR_FLAG_OLD_MARK }
+    h.arrays.push(Array { items: [], arr_flags: init_flags })
+    if track_young {
+        h.nursery_arrays.push(id.raw)
+    }
+    id
 }
 
 pub fn Heap.alloc_array_with_nan(mut h: Heap, move items: Vec<NanVal>) -> ArrId {
@@ -2303,14 +2749,14 @@ pub fn Heap.alloc_array_with_nan(mut h: Heap, move items: Vec<NanVal>) -> ArrId 
         h.arrays[i].proto_proxy = .None
         h.arrays[i].proto_val = .None
         h.arrays[i].proto_is_null = false
-        h.arrays[i].arr_flags = if track_young { ARR_FLAG_IN_NURSERY } else { 0u8 }
+        h.arrays[i].arr_flags = if track_young { ARR_FLAG_IN_NURSERY } else { ARR_FLAG_OLD_MARK }
         if track_young {
             h.nursery_arrays.push(raw)
         }
         return ArrId { raw }
     }
     let id = ArrId { raw: h.arrays.len().to_u32() }
-    let init_flags: u8 = if track_young { ARR_FLAG_IN_NURSERY } else { 0u8 }
+    let init_flags: u8 = if track_young { ARR_FLAG_IN_NURSERY } else { ARR_FLAG_OLD_MARK }
     h.arrays.push(Array { items: move items, arr_flags: init_flags })
     if track_young {
         h.nursery_arrays.push(id.raw)
@@ -3065,13 +3511,13 @@ pub fn Heap.alloc_map(mut h: Heap) -> MapId {
         h.maps[i].entries = []
         h.maps[i].live_count = 0
         h.maps[i].custom_proto = .None
-        h.maps[i].key_index = Map.new()
+        h.maps[i].key_index = std.SecureMap.with_key(h.hash_key)
         h.maps[i].index_built = false
         h.maps[i].has_collision = false
         return MapId { raw }
     }
     let id = MapId { raw: h.maps.len().to_u32() }
-    h.maps.push(ValueMap {})
+    h.maps.push(ValueMap { key_index: std.SecureMap.with_key(h.hash_key) })
     id
 }
 
@@ -3082,25 +3528,14 @@ pub fn Heap.alloc_set(mut h: Heap) -> SetId {
         h.sets[i].items = []
         h.sets[i].live_count = 0
         h.sets[i].custom_proto = .None
-        h.sets[i].key_index = Map.new()
+        h.sets[i].key_index = std.SecureMap.with_key(h.hash_key)
         h.sets[i].index_built = false
         h.sets[i].has_collision = false
         return SetId { raw }
     }
     let id = SetId { raw: h.sets.len().to_u32() }
-    h.sets.push(ValueSet {})
+    h.sets.push(ValueSet { key_index: std.SecureMap.with_key(h.hash_key) })
     id
-}
-
-@overflow(wrap)
-priv fn fnv1a_bytes(s: str) -> u64 {
-    let h: u64 = 14695981039346656037u64
-    let b: [u8] = s
-    let n = b.len()
-    for i in 0..n {
-        h = (h ^ b[i].to_u64()) * 1099511628211u64
-    }
-    h
 }
 
 @overflow(wrap)
@@ -3120,15 +3555,23 @@ pub fn Heap.value_svz_hash(h: Heap, v: Value) -> u64 {
             (bits ^ 0x0400000000000000u64) * 11400714819323198485u64
         }
         .Str(sid) => {
+            let idx = sid.raw.to_u64()
+            if idx < h.str_hashes.len() {
+                let cached = h.str_hashes[idx]
+                if cached != 0u64 { return cached }
+            }
             if h.has_ropes {
-                let idx = sid.raw.to_u64()
                 if idx < h.str_flags.len() && h.str_flags[idx] >= STR_FLAG_ROPE_ASCII {
-                    return fnv1a_bytes(h.flatten_rope_readonly(sid)) ^ 0x0500000000000000u64
+                    let flat = h.flatten_rope_readonly(sid)
+                    let fb: [u8] = flat
+                    let hh = h.hash_key.hash13(fb) ^ 0x0500000000000000u64
+                    return if hh == 0u64 { 1u64 } else { hh }
                 }
             }
-            let idx = sid.raw.to_u64()
-            let s = if idx < h.strings.len() { h.strings[idx] } else { "" }
-            fnv1a_bytes(s) ^ 0x0500000000000000u64
+            let s: view str = if idx < h.strings.len() { h.strings[idx] } else { "" }
+            let sb: [u8] = s
+            let hh = h.hash_key.hash13(sb) ^ 0x0500000000000000u64
+            if hh == 0u64 { 1u64 } else { hh }
         }
         .BigInt(bid) => {
             let idx = bid.raw.to_u64()
@@ -3139,7 +3582,7 @@ pub fn Heap.value_svz_hash(h: Heap, v: Value) -> u64 {
                     acc = (acc ^ limb.to_u64()) * 1099511628211u64
                 }
             }
-            acc
+            h.hash_key.hash13_le(acc, 8u64)
         }
         .Object(id) => (0x07u64 << 48u64) | id.raw.to_u64()
         .Array(id) => (0x08u64 << 48u64) | id.raw.to_u64()
@@ -3163,16 +3606,35 @@ pub fn Heap.value_svz_hash(h: Heap, v: Value) -> u64 {
     }
 }
 
+@inline(always)
+priv fn Heap.value_svz_hash_cached(mut h: Heap, v: Value) -> u64 {
+    if v is .Str(sid) {
+        let idx = sid.raw.to_u64()
+        if idx < h.str_hashes.len() {
+            let cached = h.str_hashes[idx]
+            if cached != 0u64 { return cached }
+        }
+        let hh = h.value_svz_hash(v)
+        if idx >= h.str_hashes.len() {
+            h.str_hashes.reserve(idx + 1u64 - h.str_hashes.len())
+            while h.str_hashes.len() <= idx { h.str_hashes.push(0u64) }
+        }
+        h.str_hashes[idx] = hh
+        return hh
+    }
+    h.value_svz_hash(v)
+}
+
 priv fn Heap.ensure_map_index(mut h: Heap, midx: u64) {
     if h.maps[midx].index_built { return }
     let n = h.maps[midx].entries.len()
     if n < 16 { return }
-    let idx_map: Map<u64, u32> = Map.with_capacity(n * 2)
+    let idx_map: std.SecureMap<u64, u32> = std.SecureMap.with_key_and_capacity(h.hash_key, n * 2)
     let coll = false
     for i in 0..n {
         let k = h.maps[midx].entries[i].key
         if k is .Uninitialized { continue }
-        let kh = h.value_svz_hash(k)
+        let kh = h.value_svz_hash_cached(k)
         if idx_map.contains(kh) {
             coll = true
         } else {
@@ -3209,8 +3671,8 @@ priv fn Heap.map_find_index(mut h: Heap, midx: u64, key: Value) -> Option<u64> {
         h.ensure_map_index(midx)
     }
     if h.maps[midx].index_built {
-        let kh = h.value_svz_hash(key)
-        if h.maps[midx].key_index.lookup(kh) is .Some(pos_u32) {
+        let kh = h.value_svz_hash_cached(key)
+        if h.maps[midx].key_index.get_cloned(kh) is .Some(pos_u32) {
             let pos = pos_u32.to_u64()
             if pos < n && !(h.maps[midx].entries[pos].key is .Uninitialized) && h.maps[midx].entries[pos].key.same_value_zero(key, h) {
                 return .Some(pos)
@@ -3254,21 +3716,51 @@ pub fn Heap.map_set(mut h: Heap, mid: MapId, raw_key: Value, val: Value) {
         .Number(n) if n == 0.0 => Value.Number(0.0)
         _ => raw_key
     }
-    if h.map_find_index(midx, key) is .Some(pos) {
-        h.maps[midx].entries[pos].value = val
-        return
+    let n = h.maps[midx].entries.len()
+    if !h.maps[midx].index_built && n >= 16 {
+        h.ensure_map_index(midx)
     }
-    let pos = h.maps[midx].entries.len()
-    h.maps[midx].entries.push(MapEntry { key, value: val })
-    h.maps[midx].live_count += 1
     if h.maps[midx].index_built {
-        let kh = h.value_svz_hash(key)
-        if h.maps[midx].key_index.contains(kh) {
+        let kh = h.value_svz_hash_cached(key)
+        let had_kh = false
+        if h.maps[midx].key_index.get_cloned(kh) is .Some(pos_u32) {
+            had_kh = true
+            let pos = pos_u32.to_u64()
+            if pos < n && !(h.maps[midx].entries[pos].key is .Uninitialized) && h.maps[midx].entries[pos].key.same_value_zero(key, h) {
+                h.maps[midx].entries[pos].value = val
+                return
+            }
+        }
+        if h.maps[midx].has_collision {
+            for i in 0..n {
+                let ek = h.maps[midx].entries[i].key
+                if !(ek is .Uninitialized) && ek.same_value_zero(key, h) {
+                    h.maps[midx].entries[i].value = val
+                    return
+                }
+            }
+        }
+        let pos = h.maps[midx].entries.len()
+        h.maps[midx].entries.push(MapEntry { key, value: val })
+        h.maps[midx].live_count += 1
+        if had_kh {
             h.maps[midx].has_collision = true
         } else {
             h.maps[midx].key_index.insert(kh, pos.to_u32())
         }
-    } else if pos + 1 >= 16 {
+        return
+    }
+    for i in 0..n {
+        let ek = h.maps[midx].entries[i].key
+        if !(ek is .Uninitialized) && ek.same_value_zero(key, h) {
+            h.maps[midx].entries[i].value = val
+            return
+        }
+    }
+    let pos = h.maps[midx].entries.len()
+    h.maps[midx].entries.push(MapEntry { key, value: val })
+    h.maps[midx].live_count += 1
+    if pos + 1 >= 16 {
         h.ensure_map_index(midx)
     }
 }
@@ -3276,22 +3768,50 @@ pub fn Heap.map_set(mut h: Heap, mid: MapId, raw_key: Value, val: Value) {
 pub fn Heap.map_delete(mut h: Heap, mid: MapId, key: Value) -> bool {
     let midx = mid.raw.to_u64()
     if midx >= h.maps.len() || !h.maps[midx].alive { return false }
+    let n = h.maps[midx].entries.len()
+    if n == 0 || h.maps[midx].live_count == 0 { return false }
+    if h.maps[midx].index_built {
+        let kh = h.value_svz_hash_cached(key)
+        let found: Option<u64> = .None
+        let direct_hit = false
+        if h.maps[midx].key_index.get_cloned(kh) is .Some(pos_u32) {
+            let pos = pos_u32.to_u64()
+            if pos < n && !(h.maps[midx].entries[pos].key is .Uninitialized) && h.maps[midx].entries[pos].key.same_value_zero(key, h) {
+                found = .Some(pos)
+                direct_hit = true
+            }
+        }
+        if found.is_none() {
+            if !h.maps[midx].has_collision { return false }
+            for i in 0..n {
+                let ek = h.maps[midx].entries[i].key
+                if !(ek is .Uninitialized) && ek.same_value_zero(key, h) {
+                    found = .Some(i)
+                    break
+                }
+            }
+        }
+        let .Some(pos) = found else { return false }
+        h.maps[midx].live_count -= 1
+        if pos + 1 == n {
+            let _ = h.maps[midx].entries.try_pop()
+        } else {
+            h.maps[midx].entries[pos] = MapEntry { key: .Uninitialized, value: .Undefined }
+        }
+        if direct_hit {
+            let _ = h.maps[midx].key_index.remove(kh)
+        }
+        if h.maps[midx].entries.len() > 64 && h.maps[midx].entries.len() > h.maps[midx].live_count * 2 {
+            h.compact_map_entries(midx)
+        }
+        return true
+    }
     let .Some(pos) = h.map_find_index(midx, key) else { return false }
     h.maps[midx].live_count -= 1
-    let n = h.maps[midx].entries.len()
     if pos + 1 == n {
         let _ = h.maps[midx].entries.try_pop()
     } else {
         h.maps[midx].entries[pos] = MapEntry { key: .Uninitialized, value: .Undefined }
-    }
-    if h.maps[midx].index_built {
-        let kh = h.value_svz_hash(key)
-        if h.maps[midx].key_index.lookup(kh) is .Some(idx_u32) && idx_u32.to_u64() == pos {
-            let _ = h.maps[midx].key_index.remove(kh)
-        }
-    }
-    if h.maps[midx].entries.len() > 64 && h.maps[midx].entries.len() > h.maps[midx].live_count * 2 {
-        h.compact_map_entries(midx)
     }
     true
 }
@@ -3310,12 +3830,12 @@ priv fn Heap.ensure_set_index(mut h: Heap, sidx: u64) {
     if h.sets[sidx].index_built { return }
     let n = h.sets[sidx].items.len()
     if n < 16 { return }
-    let idx_map: Map<u64, u32> = Map.with_capacity(n * 2)
+    let idx_map: std.SecureMap<u64, u32> = std.SecureMap.with_key_and_capacity(h.hash_key, n * 2)
     let coll = false
     for i in 0..n {
         let it = h.sets[sidx].items[i]
         if it is .Uninitialized { continue }
-        let kh = h.value_svz_hash(it)
+        let kh = h.value_svz_hash_cached(it)
         if idx_map.contains(kh) {
             coll = true
         } else {
@@ -3353,8 +3873,8 @@ priv fn Heap.set_find_index(mut h: Heap, sidx: u64, item: Value) -> Option<u64> 
         h.ensure_set_index(sidx)
     }
     if h.sets[sidx].index_built {
-        let kh = h.value_svz_hash(item)
-        if h.sets[sidx].key_index.lookup(kh) is .Some(pos_u32) {
+        let kh = h.value_svz_hash_cached(item)
+        if h.sets[sidx].key_index.get_cloned(kh) is .Some(pos_u32) {
             let pos = pos_u32.to_u64()
             if pos < n && !(h.sets[sidx].items[pos] is .Uninitialized) && h.sets[sidx].items[pos].same_value_zero(item, h) {
                 return .Some(pos)
@@ -3389,18 +3909,48 @@ pub fn Heap.set_add(mut h: Heap, sid: SetId, raw_item: Value) {
         .Number(n) if n == 0.0 => Value.Number(0.0)
         _ => raw_item
     }
-    if h.set_find_index(sidx, item).is_some() { return }
-    let pos = h.sets[sidx].items.len()
-    h.sets[sidx].items.push(item)
-    h.sets[sidx].live_count += 1
+    let n = h.sets[sidx].items.len()
+    if !h.sets[sidx].index_built && n >= 16 {
+        h.ensure_set_index(sidx)
+    }
     if h.sets[sidx].index_built {
-        let kh = h.value_svz_hash(item)
-        if h.sets[sidx].key_index.contains(kh) {
+        let kh = h.value_svz_hash_cached(item)
+        let had_kh = false
+        if h.sets[sidx].key_index.get_cloned(kh) is .Some(pos_u32) {
+            had_kh = true
+            let pos = pos_u32.to_u64()
+            if pos < n && !(h.sets[sidx].items[pos] is .Uninitialized) && h.sets[sidx].items[pos].same_value_zero(item, h) {
+                return
+            }
+        }
+        if h.sets[sidx].has_collision {
+            for i in 0..n {
+                let it = h.sets[sidx].items[i]
+                if !(it is .Uninitialized) && it.same_value_zero(item, h) {
+                    return
+                }
+            }
+        }
+        let pos = h.sets[sidx].items.len()
+        h.sets[sidx].items.push(item)
+        h.sets[sidx].live_count += 1
+        if had_kh {
             h.sets[sidx].has_collision = true
         } else {
             h.sets[sidx].key_index.insert(kh, pos.to_u32())
         }
-    } else if pos + 1 >= 16 {
+        return
+    }
+    for i in 0..n {
+        let it = h.sets[sidx].items[i]
+        if !(it is .Uninitialized) && it.same_value_zero(item, h) {
+            return
+        }
+    }
+    let pos = h.sets[sidx].items.len()
+    h.sets[sidx].items.push(item)
+    h.sets[sidx].live_count += 1
+    if pos + 1 >= 16 {
         h.ensure_set_index(sidx)
     }
 }
@@ -3408,22 +3958,50 @@ pub fn Heap.set_add(mut h: Heap, sid: SetId, raw_item: Value) {
 pub fn Heap.set_delete(mut h: Heap, sid: SetId, item: Value) -> bool {
     let sidx = sid.raw.to_u64()
     if sidx >= h.sets.len() || !h.sets[sidx].alive { return false }
+    let n = h.sets[sidx].items.len()
+    if n == 0 || h.sets[sidx].live_count == 0 { return false }
+    if h.sets[sidx].index_built {
+        let kh = h.value_svz_hash_cached(item)
+        let found: Option<u64> = .None
+        let direct_hit = false
+        if h.sets[sidx].key_index.get_cloned(kh) is .Some(pos_u32) {
+            let pos = pos_u32.to_u64()
+            if pos < n && !(h.sets[sidx].items[pos] is .Uninitialized) && h.sets[sidx].items[pos].same_value_zero(item, h) {
+                found = .Some(pos)
+                direct_hit = true
+            }
+        }
+        if found.is_none() {
+            if !h.sets[sidx].has_collision { return false }
+            for i in 0..n {
+                let it = h.sets[sidx].items[i]
+                if !(it is .Uninitialized) && it.same_value_zero(item, h) {
+                    found = .Some(i)
+                    break
+                }
+            }
+        }
+        let .Some(pos) = found else { return false }
+        h.sets[sidx].live_count -= 1
+        if pos + 1 == n {
+            let _ = h.sets[sidx].items.try_pop()
+        } else {
+            h.sets[sidx].items[pos] = .Uninitialized
+        }
+        if direct_hit {
+            let _ = h.sets[sidx].key_index.remove(kh)
+        }
+        if h.sets[sidx].items.len() > 64 && h.sets[sidx].items.len() > h.sets[sidx].live_count * 2 {
+            h.compact_set_items(sidx)
+        }
+        return true
+    }
     let .Some(pos) = h.set_find_index(sidx, item) else { return false }
     h.sets[sidx].live_count -= 1
-    let n = h.sets[sidx].items.len()
     if pos + 1 == n {
         let _ = h.sets[sidx].items.try_pop()
     } else {
         h.sets[sidx].items[pos] = .Uninitialized
-    }
-    if h.sets[sidx].index_built {
-        let kh = h.value_svz_hash(item)
-        if h.sets[sidx].key_index.lookup(kh) is .Some(idx_u32) && idx_u32.to_u64() == pos {
-            let _ = h.sets[sidx].key_index.remove(kh)
-        }
-    }
-    if h.sets[sidx].items.len() > 64 && h.sets[sidx].items.len() > h.sets[sidx].live_count * 2 {
-        h.compact_set_items(sidx)
     }
     true
 }
@@ -3795,8 +4373,17 @@ pub fn Heap.collect_garbage_with_envs(
                                 } }
                             }
                         }
-                        for child in h.objects[idx].slots {
+                        let slen = h.obj_slot_len(idx)
+                        let in_n = if slen < OBJ_INLINE_CAP { slen } else { OBJ_INLINE_CAP }
+                        let ibase = idx << OBJ_INLINE_SHIFT
+                        for si in 0u64..in_n {
+                            let child = h.inline_slots[ibase + si]
                             if child.is_gc_ref() { val_work.push(child.to_value()) }
+                        }
+                        if slen > OBJ_INLINE_CAP {
+                            for child in h.objects[idx].overflow_slots {
+                                if child.is_gc_ref() { val_work.push(child.to_value()) }
+                            }
                         }
                     }
                 }
@@ -4030,7 +4617,7 @@ pub fn Heap.collect_garbage_with_envs(
     for i in 0..h.objects.len() {
         if h.objects[i].alive {
             if marked_objs[i] {
-                h.objects[i].obj_flags &= ~(OBJ_FLAG_IN_NURSERY | OBJ_FLAG_REMEMBERED | OBJ_FLAG_NURSERY_MARK)
+                h.objects[i].obj_flags = (h.objects[i].obj_flags | OBJ_FLAG_OLD_MARK) & ~(OBJ_FLAG_IN_NURSERY | OBJ_FLAG_REMEMBERED | OBJ_FLAG_NURSERY_MARK)
                 live_objs += 1
             } else {
                 let raw_i = i.to_u32()
@@ -4052,7 +4639,7 @@ pub fn Heap.collect_garbage_with_envs(
                 h.objects[i].proto_arr = .None
                 h.objects[i].proto_val = .None
                 h.objects[i].shape = ROOT_SHAPE
-                h.objects[i].slots.clear()
+                h.obj_clear_slots(i)
                 h.objects[i].url_params = .None
                 h.objects[i].date_ms = .None
                 h.objects[i].headers_id = .None
@@ -4071,10 +4658,11 @@ pub fn Heap.collect_garbage_with_envs(
     for i in 0..h.arrays.len() {
         if h.arrays[i].alive {
             if marked_arrs[i] {
-                h.arrays[i].arr_flags &= ~(ARR_FLAG_IN_NURSERY | ARR_FLAG_REMEMBERED | ARR_FLAG_NURSERY_MARK)
+                h.arrays[i].arr_flags = (h.arrays[i].arr_flags | ARR_FLAG_OLD_MARK) & ~(ARR_FLAG_IN_NURSERY | ARR_FLAG_REMEMBERED | ARR_FLAG_NURSERY_MARK)
                 live_arrs += 1
             } else {
                 h.arrays[i].alive = false
+                h.arrays[i].arr_flags = 0u8
                 h.arrays[i].items = []
                 h.arrays[i].virtual_len = .None
                 h.arrays[i].sparse = .None
@@ -4198,7 +4786,7 @@ pub fn Heap.collect_garbage_with_envs(
                 h.maps[i].alive = false
                 h.maps[i].entries = []
                 h.maps[i].live_count = 0
-                h.maps[i].key_index = Map.new()
+                h.maps[i].key_index = std.SecureMap.with_key(h.hash_key)
                 h.maps[i].index_built = false
                 h.maps[i].has_collision = false
                 h.free_maps.push(i.to_u32())
@@ -4220,7 +4808,7 @@ pub fn Heap.collect_garbage_with_envs(
                 h.sets[i].alive = false
                 h.sets[i].items = []
                 h.sets[i].live_count = 0
-                h.sets[i].key_index = Map.new()
+                h.sets[i].key_index = std.SecureMap.with_key(h.hash_key)
                 h.sets[i].index_built = false
                 h.sets[i].has_collision = false
                 h.free_sets.push(i.to_u32())
@@ -4451,27 +5039,31 @@ pub fn Heap.collect_garbage_with_envs(
     }
 }
 
-/// Fast generational minor GC: traces ONLY nursery objects & arrays from active roots and remembered sets
-/// without touching immortal builtins, reclaiming short-lived objects onto free lists in microseconds.
+/// Fast sticky-mark-bit generational minor GC: old-gen objects/arrays keep `OLD_MARK` sticky,
+/// so minor GC traces ONLY young objects & arrays reachable from active roots and remembered sets
+/// with zero old-gen scan, zero object movement, and zero scratch worklist allocation.
 @cold
 pub fn Heap.collect_minor_nursery(mut h: Heap, roots: Vec<Value>, env_roots: Vec<EnvId>) -> u64 {
     if h.nursery_objects.is_empty() && h.nursery_arrays.is_empty() {
         h.allocs_since_gc = 0u32
         return 0
     }
-    let work: Vec<Value> = Vec.with_capacity(64)
+    let work = std.mem.take(mut h.minor_gc_work)
+    work.clear()
     for r in roots {
-        if h.val_is_young(r) { work.push(r) }
+        let nv = r.to_nan()
+        if h.val_is_young_nan(nv) { work.push(nv) }
     }
     for eid in env_roots {
         let eidx = eid.raw.to_u64()
         if eidx < h.envs.len() && h.envs[eidx].alive {
             for v in h.envs[eidx].bindings.values_view() {
-                if h.val_is_young_nan(v) { work.push(v.to_value()) }
+                if h.val_is_young_nan(v) { work.push(v) }
             }
             if (h.envs[eidx].env_flags & ENV_FLAG_HAS_WITH) != 0u8 {
-                if h.env_with_vals.lookup(eid.raw) is .Some(wv) && h.val_is_young(wv) {
-                    work.push(wv)
+                if h.env_with_vals.lookup(eid.raw) is .Some(wv) {
+                    let nv = wv.to_nan()
+                    if h.val_is_young_nan(nv) { work.push(nv) }
                 }
             }
         }
@@ -4480,7 +5072,7 @@ pub fn Heap.collect_minor_nursery(mut h: Heap, roots: Vec<Value>, env_roots: Vec
         let eidx = raw_e.to_u64()
         if eidx < h.envs.len() && h.envs[eidx].alive {
             for v in h.envs[eidx].bindings.values_view() {
-                if h.val_is_young_nan(v) { work.push(v.to_value()) }
+                if h.val_is_young_nan(v) { work.push(v) }
             }
         }
     }
@@ -4491,11 +5083,21 @@ pub fn Heap.collect_minor_nursery(mut h: Heap, roots: Vec<Value>, env_roots: Vec
         if oidx < h.objects.len() {
             h.objects[oidx].obj_flags &= ~OBJ_FLAG_REMEMBERED
             if h.objects[oidx].alive {
-                for sv in h.objects[oidx].slots {
-                    if h.val_is_young_nan(sv) { work.push(sv.to_value()) }
+                let slen = h.obj_slot_len(oidx)
+                let in_n = if slen < OBJ_INLINE_CAP { slen } else { OBJ_INLINE_CAP }
+                let ibase = oidx << OBJ_INLINE_SHIFT
+                for si in 0u64..in_n {
+                    let sv = h.inline_slots[ibase + si]
+                    if h.val_is_young_nan(sv) { work.push(sv) }
                 }
-                if h.objects[oidx].proto is .Some(poid) && h.val_is_young(.Object(poid)) {
-                    work.push(.Object(poid))
+                if slen > OBJ_INLINE_CAP {
+                    for sv in h.objects[oidx].overflow_slots {
+                        if h.val_is_young_nan(sv) { work.push(sv) }
+                    }
+                }
+                if h.objects[oidx].proto is .Some(poid) {
+                    let pnv = NanVal.from_obj(poid)
+                    if h.val_is_young_nan(pnv) { work.push(pnv) }
                 }
             }
         }
@@ -4508,11 +5110,12 @@ pub fn Heap.collect_minor_nursery(mut h: Heap, roots: Vec<Value>, env_roots: Vec
             h.arrays[aidx].arr_flags &= ~ARR_FLAG_REMEMBERED
             if h.arrays[aidx].alive {
                 for iv in h.arrays[aidx].items {
-                    if h.val_is_young_nan(iv) { work.push(iv.to_value()) }
+                    if h.val_is_young_nan(iv) { work.push(iv) }
                 }
                 if h.arrays[aidx].sparse is .Some(sp) {
                     for sv in sp.values_view() {
-                        if h.val_is_young(sv) { work.push(sv) }
+                        let nv = sv.to_nan()
+                        if h.val_is_young_nan(nv) { work.push(nv) }
                     }
                 }
             }
@@ -4520,68 +5123,87 @@ pub fn Heap.collect_minor_nursery(mut h: Heap, roots: Vec<Value>, env_roots: Vec
     }
     h.remembered_arrays.clear()
 
-    while work.try_pop() is .Some(v) {
-        match v {
-            .Object(oid) => {
-                let idx = oid.raw.to_u64()
-                if idx < h.objects.len()
-                    && h.objects[idx].alive
-                    && (h.objects[idx].obj_flags & OBJ_FLAG_IN_NURSERY) != 0u8
-                    && (h.objects[idx].obj_flags & OBJ_FLAG_NURSERY_MARK) == 0u8
-                {
-                    h.objects[idx].obj_flags |= OBJ_FLAG_NURSERY_MARK
-                    if h.objects[idx].proto is .Some(pid) && h.val_is_young(.Object(pid)) {
-                        work.push(.Object(pid))
+    while work.try_pop() is .Some(nv) {
+        let hi = nv.raw >> 32
+        if hi == NAN_HI_OBJECT {
+            let idx = nv.raw.to_u32().to_u64()
+            if idx < h.objects.len()
+                && h.objects[idx].alive
+                && (h.objects[idx].obj_flags & OBJ_FLAG_OLD_MARK) == 0u8
+            {
+                // Sticky mark & in-place promotion to old-gen (zero movement, zero sweep write).
+                h.objects[idx].obj_flags = (h.objects[idx].obj_flags | OBJ_FLAG_OLD_MARK) & ~OBJ_FLAG_IN_NURSERY
+                if h.objects[idx].proto is .Some(pid) {
+                    let pnv = NanVal.from_obj(pid)
+                    if h.val_is_young_nan(pnv) { work.push(pnv) }
+                }
+                if h.objects[idx].proto_arr is .Some(pa) {
+                    let pnv = NanVal.from_arr(pa)
+                    if h.val_is_young_nan(pnv) { work.push(pnv) }
+                }
+                if h.objects[idx].proto_val is .Some(pv) {
+                    let pnv = pv.to_nan()
+                    if h.val_is_young_nan(pnv) { work.push(pnv) }
+                }
+                if (h.objects[idx].obj_flags & OBJ_FLAG_HAS_PROP_META) != 0u8 {
+                    if h.obj_prop_meta.get_view(nv.raw.to_u32()) is .Some(pm) {
+                        pm.for_each { _, meta => {
+                            if meta.getter is .Some(g) {
+                                let gnv = g.to_nan()
+                                if h.val_is_young_nan(gnv) { work.push(gnv) }
+                            }
+                            if meta.setter is .Some(s) {
+                                let snv = s.to_nan()
+                                if h.val_is_young_nan(snv) { work.push(snv) }
+                            }
+                        } }
                     }
-                    if h.objects[idx].proto_arr is .Some(pa) && h.val_is_young(.Array(pa)) {
-                        work.push(.Array(pa))
-                    }
-                    if h.objects[idx].proto_val is .Some(pv) && h.val_is_young(pv) {
-                        work.push(pv)
-                    }
-                    if (h.objects[idx].obj_flags & OBJ_FLAG_HAS_PROP_META) != 0u8 {
-                        if h.obj_prop_meta.get_view(oid.raw) is .Some(pm) {
-                            pm.for_each { _, meta => {
-                                if meta.getter is .Some(g) && h.val_is_young(g) { work.push(g) }
-                                if meta.setter is .Some(s) && h.val_is_young(s) { work.push(s) }
-                            } }
-                        }
-                    }
-                    for child in h.objects[idx].slots {
-                        if h.val_is_young_nan(child) { work.push(child.to_value()) }
+                }
+                let slen = h.obj_slot_len(idx)
+                let in_n = if slen < OBJ_INLINE_CAP { slen } else { OBJ_INLINE_CAP }
+                let ibase = idx << OBJ_INLINE_SHIFT
+                for si in 0u64..in_n {
+                    let child = h.inline_slots[ibase + si]
+                    if h.val_is_young_nan(child) { work.push(child) }
+                }
+                if slen > OBJ_INLINE_CAP {
+                    for child in h.objects[idx].overflow_slots {
+                        if h.val_is_young_nan(child) { work.push(child) }
                     }
                 }
             }
-            .Array(aid) => {
-                let idx = aid.raw.to_u64()
-                if idx < h.arrays.len()
-                    && h.arrays[idx].alive
-                    && (h.arrays[idx].arr_flags & ARR_FLAG_IN_NURSERY) != 0u8
-                    && (h.arrays[idx].arr_flags & ARR_FLAG_NURSERY_MARK) == 0u8
-                {
-                    h.arrays[idx].arr_flags |= ARR_FLAG_NURSERY_MARK
-                    if h.arrays[idx].extra_props is .Some(ep) && h.val_is_young(.Object(ep)) {
-                        work.push(.Object(ep))
-                    }
-                    if h.arrays[idx].custom_proto is .Some(cp) && h.val_is_young(.Object(cp)) {
-                        work.push(.Object(cp))
-                    }
-                    if h.arrays[idx].proto_val is .Some(pv) && h.val_is_young(pv) {
-                        work.push(pv)
-                    }
-                    for item in h.arrays[idx].items {
-                        if h.val_is_young_nan(item) { work.push(item.to_value()) }
-                    }
-                    if h.arrays[idx].sparse is .Some(sp) {
-                        for sv in sp.values_view() {
-                            if h.val_is_young(sv) { work.push(sv) }
-                        }
+        } else if hi == NAN_HI_ARRAY {
+            let idx = nv.raw.to_u32().to_u64()
+            if idx < h.arrays.len()
+                && h.arrays[idx].alive
+                && (h.arrays[idx].arr_flags & ARR_FLAG_OLD_MARK) == 0u8
+            {
+                h.arrays[idx].arr_flags = (h.arrays[idx].arr_flags | ARR_FLAG_OLD_MARK) & ~ARR_FLAG_IN_NURSERY
+                if h.arrays[idx].extra_props is .Some(ep) {
+                    let epnv = NanVal.from_obj(ep)
+                    if h.val_is_young_nan(epnv) { work.push(epnv) }
+                }
+                if h.arrays[idx].custom_proto is .Some(cp) {
+                    let cpnv = NanVal.from_obj(cp)
+                    if h.val_is_young_nan(cpnv) { work.push(cpnv) }
+                }
+                if h.arrays[idx].proto_val is .Some(pv) {
+                    let pnv = pv.to_nan()
+                    if h.val_is_young_nan(pnv) { work.push(pnv) }
+                }
+                for item in h.arrays[idx].items {
+                    if h.val_is_young_nan(item) { work.push(item) }
+                }
+                if h.arrays[idx].sparse is .Some(sp) {
+                    for sv in sp.values_view() {
+                        let snv = sv.to_nan()
+                        if h.val_is_young_nan(snv) { work.push(snv) }
                     }
                 }
             }
-            _ => {}
         }
     }
+    h.minor_gc_work = move work
 
     let reclaimed: u64 = 0
     let reclaimed_proto = false
@@ -4589,31 +5211,31 @@ pub fn Heap.collect_minor_nursery(mut h: Heap, roots: Vec<Value>, env_roots: Vec
         let i = raw_o.to_u64()
         if i >= h.objects.len() || !h.objects[i].alive { continue }
         let f = h.objects[i].obj_flags
-        if (f & OBJ_FLAG_NURSERY_MARK) != 0u8 {
-            h.objects[i].obj_flags = f & ~(OBJ_FLAG_IN_NURSERY | OBJ_FLAG_NURSERY_MARK)
-        } else {
-            if (f & OBJ_FLAG_IS_PROTO) != 0u8 { reclaimed_proto = true }
-            if (f & OBJ_FLAG_HAS_PROP_META) != 0u8 { let _ = h.obj_prop_meta.remove(raw_o) }
-            if (f & OBJ_FLAG_HAS_SLOT_FLAGS) != 0u8 { let _ = h.obj_slot_flags.remove(raw_o) }
-            h.objects[i].alive = false
-            h.objects[i].extensible = true
-            h.objects[i].is_exotic = false
-            h.objects[i].has_meta = false
-            h.objects[i].is_raw_json = false
-            h.objects[i].obj_flags = 0u8
-            h.objects[i].proto = .None
-            h.objects[i].proto_proxy = .None
-            h.objects[i].proto_arr = .None
-            h.objects[i].proto_val = .None
-            h.objects[i].shape = ROOT_SHAPE
-            h.objects[i].slots.clear()
-            h.objects[i].url_params = .None
-            h.objects[i].date_ms = .None
-            h.objects[i].headers_id = .None
-            h.objects[i].data_view = .None
-            h.free_objects.push(raw_o)
-            reclaimed += 1
+        if (f & OBJ_FLAG_OLD_MARK) != 0u8 {
+            // Sticky-marked survivor already promoted in-place during trace; nothing to write!
+            continue
         }
+        if (f & OBJ_FLAG_IS_PROTO) != 0u8 { reclaimed_proto = true }
+        if (f & OBJ_FLAG_HAS_PROP_META) != 0u8 { let _ = h.obj_prop_meta.remove(raw_o) }
+        if (f & OBJ_FLAG_HAS_SLOT_FLAGS) != 0u8 { let _ = h.obj_slot_flags.remove(raw_o) }
+        h.objects[i].alive = false
+        h.objects[i].extensible = true
+        h.objects[i].is_exotic = false
+        h.objects[i].has_meta = false
+        h.objects[i].is_raw_json = false
+        h.objects[i].obj_flags = 0u8
+        h.objects[i].proto = .None
+        h.objects[i].proto_proxy = .None
+        h.objects[i].proto_arr = .None
+        h.objects[i].proto_val = .None
+        h.objects[i].shape = ROOT_SHAPE
+        h.obj_clear_slots(i)
+        h.objects[i].url_params = .None
+        h.objects[i].date_ms = .None
+        h.objects[i].headers_id = .None
+        h.objects[i].data_view = .None
+        h.free_objects.push(raw_o)
+        reclaimed += 1
     }
     h.nursery_objects.clear()
 
@@ -4621,22 +5243,25 @@ pub fn Heap.collect_minor_nursery(mut h: Heap, roots: Vec<Value>, env_roots: Vec
         let i = raw_a.to_u64()
         if i >= h.arrays.len() || !h.arrays[i].alive { continue }
         let f = h.arrays[i].arr_flags
-        if (f & ARR_FLAG_NURSERY_MARK) != 0u8 {
-            h.arrays[i].arr_flags = f & ~(ARR_FLAG_IN_NURSERY | ARR_FLAG_NURSERY_MARK)
-        } else {
-            h.arrays[i].alive = false
-            h.arrays[i].arr_flags = 0u8
-            h.arrays[i].items.clear()
-            h.arrays[i].virtual_len = .None
-            h.arrays[i].sparse = .None
-            h.arrays[i].extra_props = .None
-            h.arrays[i].custom_proto = .None
-            h.arrays[i].proto_proxy = .None
-            h.arrays[i].proto_val = .None
-            h.arrays[i].proto_is_null = false
-            h.free_arrays.push(raw_a)
-            reclaimed += 1
+        if (f & ARR_FLAG_OLD_MARK) != 0u8 {
+            continue
         }
+        h.arrays[i].alive = false
+        h.arrays[i].arr_flags = 0u8
+        if h.arrays[i].items.len() > 16384u64 {
+            h.arrays[i].items = []
+        } else {
+            h.arrays[i].items.clear()
+        }
+        h.arrays[i].virtual_len = .None
+        h.arrays[i].sparse = .None
+        h.arrays[i].extra_props = .None
+        h.arrays[i].custom_proto = .None
+        h.arrays[i].proto_proxy = .None
+        h.arrays[i].proto_val = .None
+        h.arrays[i].proto_is_null = false
+        h.free_arrays.push(raw_a)
+        reclaimed += 1
     }
     h.nursery_arrays.clear()
 
