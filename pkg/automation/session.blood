@@ -43,7 +43,7 @@ pub struct LayoutMetrics {
 }
 
 /// Isolated headless browser page handle (`HeadlessNoPaint` mode, console buffer,
-/// navigation history, and `@eN -> NodeId` lookup table).
+/// navigation history, monotonic `@eN -> NodeId` lookup table, and diff snapshot baseline).
 pub struct PageSession {
     pub session_id: str
     pub state: browser.State
@@ -55,6 +55,13 @@ pub struct PageSession {
     pub nav_history: Vec<str> = []
     pub ref_map: Map<str, html.NodeId> = Map.new()
     pub focused_node: Option<html.NodeId> = .None
+    pub next_ref_id: u64 = 1
+    pub last_snapshot: Vec<A11yNode> = []
+    pub last_console_cursor: u64 = 0
+    priv ref_registry: RefRegistry = RefRegistry {}
+    priv has_snapshot: bool = false
+    priv last_error_cursor: u64 = 0
+    priv last_focused_node: Option<html.NodeId> = .None
     priv last_dom_hash: u64 = 0
     priv dom_hash_dirty: bool = false
     priv ref_map_dirty: bool = false
@@ -205,7 +212,9 @@ pub fn SessionPool.create_page_with_viewport(
     }
     let dom_h = hash_dom_quick(state.tabs[0].dom)
     let logs = state.tabs[0].metrics.js_logs.clone()
-    let snap = build_a11y_snapshot(state.tabs[0].dom, state.tabs[0].styles, state.tabs[0])
+    let reg = RefRegistry {}
+    let snap = build_a11y_snapshot_monotonic(state.tabs[0].dom, state.tabs[0].styles, state.tabs[0], mut reg)
+    let next_ref = reg.next_ref_id
     let page = PageSession {
         session_id: sid.clone()
         state: move state
@@ -215,6 +224,8 @@ pub fn SessionPool.create_page_with_viewport(
         nav_history: [parsed_url.href()]
         ref_map: move snap.ref_to_node
         focused_node: .None
+        next_ref_id: next_ref
+        ref_registry: move reg
         last_dom_hash: dom_h
         last_mouse_down: .None
     }
@@ -261,11 +272,13 @@ pub fn SessionPool.load_html(
     let .Some(idx) = pool.find_page_index(session_id) else {
         return false
     }
+    let prev_url = pool.pages[idx].state.tabs[0].url.href()
     let target_url = if url.trim().is_empty() {
         pool.pages[idx].state.tabs[0].url.clone()
     } else {
         parse_or_blank_url(url)
     }
+    let same_url = prev_url == target_url.href()
     pool.pages[idx].state.commit_page(target_url, html_src.clone(), true, 0)
     let vw = pool.pages[idx].viewport_width.to_f64()
     let vh = pool.pages[idx].viewport_height.to_f64()
@@ -279,18 +292,23 @@ pub fn SessionPool.load_html(
         pool.pages[idx].console_logs.push(l.clone())
     }
     pool.pages[idx].focused_node = .None
+    pool.pages[idx].last_focused_node = .None
     pool.pages[idx].last_mouse_down = .None
     pool.pages[idx].scroll_x = 0.0
     pool.pages[idx].scroll_y = 0.0
     pool.pages[idx].last_dom_hash = hash_dom_quick(pool.pages[idx].state.tabs[0].dom)
     pool.pages[idx].dom_hash_dirty = false
-    let snap = build_a11y_snapshot(
-        pool.pages[idx].state.tabs[0].dom,
-        pool.pages[idx].state.tabs[0].styles,
-        pool.pages[idx].state.tabs[0],
-    )
-    pool.pages[idx].ref_map = move snap.ref_to_node
-    pool.pages[idx].ref_map_dirty = false
+    pool.pages[idx].has_snapshot = false
+    pool.pages[idx].last_snapshot = []
+    pool.pages[idx].last_console_cursor = 0
+    pool.pages[idx].last_error_cursor = 0
+    // New HTML arena invalidates raw NodeIds; keep next_ref_id strictly monotonic
+    pool.pages[idx].ref_registry.dom_to_ref = Map.new()
+    pool.pages[idx].ref_registry.dom_to_role = Map.new()
+    if !same_url {
+        pool.pages[idx].ref_registry.sig_to_ref = Map.new()
+    }
+    let _ = rebuild_session_a11y(mut pool.pages[idx])
     true
 }
 
@@ -308,17 +326,18 @@ pub fn SessionPool.reload_page(mut pool: SessionPool, session_id: str) -> bool {
         pool.pages[idx].state.tabs[0].vm = .Some(move vm)
     }
     pool.pages[idx].focused_node = .None
+    pool.pages[idx].last_focused_node = .None
     pool.pages[idx].scroll_x = 0.0
     pool.pages[idx].scroll_y = 0.0
     pool.pages[idx].last_dom_hash = hash_dom_quick(pool.pages[idx].state.tabs[0].dom)
     pool.pages[idx].dom_hash_dirty = false
-    let snap = build_a11y_snapshot(
-        pool.pages[idx].state.tabs[0].dom,
-        pool.pages[idx].state.tabs[0].styles,
-        pool.pages[idx].state.tabs[0],
-    )
-    pool.pages[idx].ref_map = move snap.ref_to_node
-    pool.pages[idx].ref_map_dirty = false
+    pool.pages[idx].has_snapshot = false
+    pool.pages[idx].last_snapshot = []
+    pool.pages[idx].last_console_cursor = 0
+    pool.pages[idx].last_error_cursor = 0
+    pool.pages[idx].ref_registry.dom_to_ref = Map.new()
+    pool.pages[idx].ref_registry.dom_to_role = Map.new()
+    let _ = rebuild_session_a11y(mut pool.pages[idx])
     true
 }
 
@@ -510,7 +529,149 @@ pub fn SessionPool.eval_js(
     .Some(move outcome)
 }
 
-/// Resolve either an `@eN` accessibility ref or a CSS selector from an optional root node.
+priv fn parse_text_locator(selector: str) -> Option<str> {
+    let trimmed = selector.trim()
+    if trimmed.len() < 5 {
+        return .None
+    }
+    let prefix: view str = trimmed[0..5]
+    if !web_cap.eq_ignore_ascii_case(prefix.to_owned(), "text=") {
+        return .None
+    }
+    let rest_v: view str = trimmed[5..trimmed.len()]
+    let inner = rest_v.to_owned().trim()
+    if inner.len() >= 2 {
+        let bs: [u8] = inner
+        let first = bs[0]
+        let last = bs[bs.len - 1]
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            let unq: view str = inner[1..(inner.len() - 1)]
+            return .Some(normalize_ws(unq.to_owned()))
+        }
+    }
+    let clean = normalize_ws(inner)
+    if clean.is_empty() {
+        return .None
+    }
+    .Some(clean)
+}
+
+priv fn score_text_match(candidate: str, needle: str, needle_lower: str) -> u32 {
+    if candidate.is_empty() { return 0 }
+    if candidate == needle { return 4 }
+    let cand_lower = html.ascii_lower(candidate)
+    if cand_lower == needle_lower { return 3 }
+    if candidate.contains(needle) { return 2 }
+    if cand_lower.contains(needle_lower) { return 1 }
+    0
+}
+
+priv fn element_text_score(
+    doc: html.Arena,
+    styles: css.Tree,
+    nid: html.NodeId,
+    el: html.ElementData,
+    needle: str,
+    needle_lower: str,
+) -> u32 {
+    let best: u32 = 0
+    let vis = visible_text_styled(doc, styles, nid)
+    let s1 = score_text_match(vis, needle, needle_lower)
+    if s1 > best { best = s1 }
+    if el.attr("aria-label") is .Some(lbl) {
+        let s2 = score_text_match(normalize_ws(lbl), needle, needle_lower)
+        if s2 > best { best = s2 }
+    }
+    if el.tag == "input" || el.tag == "textarea" || el.tag == "select" {
+        if el.attr("placeholder") is .Some(ph) {
+            let s3 = score_text_match(normalize_ws(ph), needle, needle_lower)
+            if s3 > best { best = s3 }
+        }
+        if el.attr("value") is .Some(val) {
+            let s4 = score_text_match(normalize_ws(val), needle, needle_lower)
+            if s4 > best { best = s4 }
+        }
+    }
+    if el.attr("title") is .Some(t) {
+        let s5 = score_text_match(normalize_ws(t), needle, needle_lower)
+        if s5 > best { best = s5 }
+    }
+    best
+}
+
+@derive(Copy)
+priv struct TextMatchCand {
+    nid: html.NodeId
+    tier: u32
+    interactive: bool
+    depth: u32
+}
+
+priv fn collect_text_matches_dfs(
+    doc: html.Arena,
+    styles: css.Tree,
+    nid: html.NodeId,
+    depth: u32,
+    needle: str,
+    needle_lower: str,
+    mut out: Vec<TextMatchCand>,
+) {
+    let idx = nid.index()
+    if idx >= doc.nodes.len() || is_subtree_skipped(doc, styles, nid) { return }
+    if doc.nodes[idx].kind is .Element(el) {
+        if !is_self_hidden(styles, nid) && el.tag != "html" && el.tag != "body" {
+            let tier = element_text_score(doc, styles, nid, el, needle, needle_lower)
+            if tier > 0 {
+                out.push(TextMatchCand {
+                    nid
+                    tier
+                    interactive: is_interactive_tag_el(el)
+                    depth
+                })
+            }
+        }
+    }
+    let ccur = doc.nodes[idx].first_child
+    while ccur is .Some(cid) {
+        collect_text_matches_dfs(doc, styles, cid, depth + 1, needle, needle_lower, mut out)
+        ccur = doc.nodes[cid.index()].next_sibling
+    }
+}
+
+priv fn resolve_text_locator_all(
+    doc: html.Arena,
+    styles: css.Tree,
+    root: html.NodeId,
+    needle: str,
+) -> Vec<html.NodeId> {
+    let cands: Vec<TextMatchCand> = []
+    let needle_lower = html.ascii_lower(needle)
+    let start = if root == html.ROOT_NODE { doc.body_or_root() } else { root }
+    collect_text_matches_dfs(doc, styles, start, 0, needle, needle_lower, mut cands)
+    if cands.is_empty() {
+        return []
+    }
+    // Sort best match first: higher tier > interactive > deeper (most specific)
+    cands.sort_by { a, b =>
+        if a.tier != b.tier {
+            if a.tier > b.tier { return .Less } else { return .Greater }
+        }
+        if a.interactive != b.interactive {
+            if a.interactive { return .Less } else { return .Greater }
+        }
+        if a.depth != b.depth {
+            if a.depth > b.depth { return .Less } else { return .Greater }
+        }
+        .Equal
+    }
+    let out: Vec<html.NodeId> = Vec.with_capacity(cands.len())
+    for c in cands {
+        out.push(c.nid)
+    }
+    out
+}
+
+/// Resolve an `@eN` accessibility ref, `"text=..."` visible-text locator, or CSS selector from `root`.
 pub fn SessionPool.query_selector_from(
     pool: SessionPool,
     session_id: str,
@@ -522,15 +683,23 @@ pub fn SessionPool.query_selector_from(
     }
     let trimmed = selector.trim()
     if trimmed.is_empty() { return .None }
+    let tab = pool.pages[idx].state.tabs[0]
     if trimmed.starts_with("@") {
         if pool.pages[idx].ref_map.get_cloned(trimmed) is .Some(nid) {
-            if nid.index() < pool.pages[idx].state.tabs[0].dom.nodes.len() {
+            if is_node_connected(tab.dom, nid) {
                 return .Some(nid)
             }
         }
         return .None
     }
-    match css.query_selector_all(pool.pages[idx].state.tabs[0].dom, root, trimmed) {
+    if parse_text_locator(trimmed) is .Some(needle) {
+        let hits = resolve_text_locator_all(tab.dom, tab.styles, root, needle)
+        if !hits.is_empty() {
+            return .Some(hits[0])
+        }
+        return .None
+    }
+    match css.query_selector_all(tab.dom, root, trimmed) {
         .Ok(hits) => {
             if !hits.is_empty() {
                 .Some(hits[0])
@@ -538,11 +707,11 @@ pub fn SessionPool.query_selector_from(
                 .None
             }
         }
-        .Err(_) => pool.pages[idx].state.tabs[0].dom.query_selector(trimmed)
+        .Err(_) => tab.dom.query_selector(trimmed)
     }
 }
 
-/// Find the first DOM node matching a CSS selector or `@eN` ref ID.
+/// Find the first DOM node matching a CSS selector, `@eN` ref ID, or `"text=..."` locator.
 pub fn SessionPool.query_selector(
     pool: SessionPool,
     session_id: str,
@@ -551,7 +720,23 @@ pub fn SessionPool.query_selector(
     pool.query_selector_from(session_id, html.ROOT_NODE, selector)
 }
 
-/// Find all DOM nodes matching a CSS selector (or single `@eN` ref) from `root`.
+/// Resolve a target element by `@eN` ref (refreshing monotonic refs if dirty), `"text=..."` locator,
+/// or CSS selector.
+pub fn SessionPool.resolve_target(
+    mut pool: SessionPool,
+    session_id: str,
+    selector_or_ref: str,
+) -> Option<html.NodeId> {
+    let .Some(idx) = pool.find_page_index(session_id) else {
+        return .None
+    }
+    if selector_or_ref.trim().starts_with("@") {
+        ensure_session_ref_map_fresh(mut pool, idx)
+    }
+    pool.query_selector(session_id, selector_or_ref)
+}
+
+/// Find all DOM nodes matching a CSS selector, `@eN` ref, or `"text=..."` locator from `root`.
 pub fn SessionPool.query_selector_all_from(
     pool: SessionPool,
     session_id: str,
@@ -563,21 +748,25 @@ pub fn SessionPool.query_selector_all_from(
     }
     let trimmed = selector.trim()
     if trimmed.is_empty() { return [] }
+    let tab = pool.pages[idx].state.tabs[0]
     if trimmed.starts_with("@") {
         if pool.pages[idx].ref_map.get_cloned(trimmed) is .Some(nid) {
-            if nid.index() < pool.pages[idx].state.tabs[0].dom.nodes.len() {
+            if is_node_connected(tab.dom, nid) {
                 return [nid]
             }
         }
         return []
     }
-    match css.query_selector_all(pool.pages[idx].state.tabs[0].dom, root, trimmed) {
+    if parse_text_locator(trimmed) is .Some(needle) {
+        return resolve_text_locator_all(tab.dom, tab.styles, root, needle)
+    }
+    match css.query_selector_all(tab.dom, root, trimmed) {
         .Ok(hits) => hits
-        .Err(_) => pool.pages[idx].state.tabs[0].dom.query_selector_all(trimmed)
+        .Err(_) => tab.dom.query_selector_all(trimmed)
     }
 }
 
-/// Find all DOM nodes matching a CSS selector (or single `@eN` ref) in the document.
+/// Find all DOM nodes matching a CSS selector, `@eN` ref, or `"text=..."` locator in the document.
 pub fn SessionPool.query_selector_all(
     pool: SessionPool,
     session_id: str,
@@ -586,15 +775,22 @@ pub fn SessionPool.query_selector_all(
     pool.query_selector_all_from(session_id, html.ROOT_NODE, selector)
 }
 
+priv fn rebuild_session_a11y(mut page: PageSession) -> A11ySnapshot {
+    let snap = build_a11y_snapshot_monotonic(
+        page.state.tabs[0].dom,
+        page.state.tabs[0].styles,
+        page.state.tabs[0],
+        mut page.ref_registry,
+    )
+    page.next_ref_id = page.ref_registry.next_ref_id
+    page.ref_map = snap.ref_to_node.clone()
+    page.ref_map_dirty = false
+    snap
+}
+
 priv fn ensure_session_ref_map_fresh(mut pool: SessionPool, idx: u64) {
     if !pool.pages[idx].ref_map_dirty { return }
-    let snap = build_a11y_snapshot(
-        pool.pages[idx].state.tabs[0].dom,
-        pool.pages[idx].state.tabs[0].styles,
-        pool.pages[idx].state.tabs[0],
-    )
-    pool.pages[idx].ref_map = move snap.ref_to_node
-    pool.pages[idx].ref_map_dirty = false
+    let _ = rebuild_session_a11y(mut pool.pages[idx])
 }
 
 /// Click the element matched by a CSS selector or `@eN` ref ID.
@@ -750,35 +946,7 @@ pub fn SessionPool.type_text(
     let .Some(nid) = target_opt else {
         return false
     }
-    let nidx = nid.index()
-    if nidx >= pool.pages[idx].state.tabs[0].dom.nodes.len() {
-        return false
-    }
-    pool.pages[idx].focused_node = .Some(nid)
-    pool.pages[idx].state.ensure_dom_snapshot()
-    let is_textarea = match pool.pages[idx].state.tabs[0].dom.nodes[nidx].kind {
-        .Element(el) => el.tag == "textarea"
-        _ => false
-    }
-    pool.pages[idx].state.tabs[0].dom.set_element_attr(nid, "value", text)
-    if is_textarea {
-        let _ = pool.pages[idx].state.apply_text_mutation(nid, text)
-    }
-    let prev_logs = pool.pages[idx].state.tabs[0].metrics.js_logs.len()
-    let d1 = pool.pages[idx].state.dispatch_dom_event_incremental(nid.raw, "input", "", text)
-    let d2 = pool.pages[idx].state.dispatch_dom_event_incremental(nid.raw, "change", "", text)
-    if !d1 && !d2 {
-        let _ = pool.pages[idx].state.sync_dom_mutations_incremental(false)
-    }
-    let cur_logs = pool.pages[idx].state.tabs[0].metrics.js_logs.len()
-    if cur_logs > prev_logs {
-        for li in prev_logs..cur_logs {
-            pool.pages[idx].console_logs.push(pool.pages[idx].state.tabs[0].metrics.js_logs[li].clone())
-        }
-    }
-    pool.pages[idx].dom_hash_dirty = true
-    pool.pages[idx].ref_map_dirty = true
-    true
+    pool.type_node_index(idx, nid, text)
 }
 
 /// Inline CSS property mutation passed to `SessionPool.set_style`.
@@ -1041,7 +1209,7 @@ pub fn SessionPool.extract_markdown(pool: SessionPool, session_id: str) -> Optio
     .Some(extract_markdown(tab.dom, tab.styles))
 }
 
-/// Build the structured `A11ySnapshot` for `session_id` and refresh its `@eN` ref table.
+/// Build the structured `A11ySnapshot` for `session_id` and refresh its monotonic `@eN` ref table.
 pub fn SessionPool.extract_a11y_snapshot_obj(
     mut pool: SessionPool,
     session_id: str,
@@ -1049,14 +1217,315 @@ pub fn SessionPool.extract_a11y_snapshot_obj(
     let .Some(idx) = pool.find_page_index(session_id) else {
         return .None
     }
-    let snap = build_a11y_snapshot(
+    let snap = rebuild_session_a11y(mut pool.pages[idx])
+    .Some(move snap)
+}
+
+/// Ensure a snapshot baseline is recorded for `session_id` before an action with `return_diff: true`.
+pub fn SessionPool.capture_diff_baseline(mut pool: SessionPool, session_id: str) {
+    let .Some(idx) = pool.find_page_index(session_id) else {
+        return
+    }
+    if pool.pages[idx].has_snapshot { return }
+    let snap = rebuild_session_a11y(mut pool.pages[idx])
+    pool.pages[idx].last_snapshot = move snap.nodes
+    pool.pages[idx].has_snapshot = true
+    pool.pages[idx].last_console_cursor = pool.pages[idx].console_logs.len()
+    pool.pages[idx].last_error_cursor = pool.pages[idx].state.tabs[0].metrics.js_errors.len()
+    pool.pages[idx].last_focused_node = pool.pages[idx].focused_node
+}
+
+/// Compute a token-minimal compact semantic diff (`+`/`-`/`~`/`!`) since the previous snapshot
+/// on `session_id`, or the full compact semantic tree on first call (or when `full` is `true`).
+pub fn SessionPool.diff_snapshot(
+    mut pool: SessionPool,
+    session_id: str,
+    full: bool,
+) -> Option<str> {
+    let .Some(idx) = pool.find_page_index(session_id) else {
+        return .None
+    }
+    let snap = rebuild_session_a11y(mut pool.pages[idx])
+
+    // Collect newly emitted JS errors since last cursor
+    let new_errors: Vec<str> = []
+    let err_len = pool.pages[idx].state.tabs[0].metrics.js_errors.len()
+    let err_cur = pool.pages[idx].last_error_cursor
+    if err_len > err_cur {
+        for ei in err_cur..err_len {
+            new_errors.push(pool.pages[idx].state.tabs[0].metrics.js_errors[ei].clone())
+        }
+    }
+
+    // Check horizontal overflow
+    let overflow_x = has_horizontal_overflow(
         pool.pages[idx].state.tabs[0].dom,
         pool.pages[idx].state.tabs[0].styles,
         pool.pages[idx].state.tabs[0],
+        pool.pages[idx].viewport_width,
     )
-    pool.pages[idx].ref_map = snap.ref_to_node.clone()
-    pool.pages[idx].ref_map_dirty = false
-    .Some(move snap)
+
+    // Detect lost focus (focused node cleared, removed from DOM, or hidden)
+    let focus_change: Option<str> = .None
+    if pool.pages[idx].last_focused_node is .Some(prev_fn) {
+        match pool.pages[idx].focused_node {
+            .None => {
+                let tag_s = describe_node_tag(pool.pages[idx].state.tabs[0].dom, prev_fn)
+                focus_change = .Some("lost (previously $tag_s)")
+            }
+            .Some(cur_fn) if cur_fn == prev_fn => {
+                let disconnected = !is_node_connected(pool.pages[idx].state.tabs[0].dom, cur_fn)
+                let hidden = element_hidden_reason(
+                    pool.pages[idx].state.tabs[0].dom,
+                    pool.pages[idx].state.tabs[0].styles,
+                    cur_fn,
+                ).is_some()
+                if disconnected || hidden {
+                    let tag_s = describe_node_tag(pool.pages[idx].state.tabs[0].dom, cur_fn)
+                    pool.pages[idx].focused_node = .None
+                    focus_change = .Some("lost ($tag_s removed or hidden)")
+                }
+            }
+            .Some(_) => ()
+        }
+    }
+
+    let result_text = if full || !pool.pages[idx].has_snapshot {
+        let base = render_compact_tree(snap.nodes)
+        let warn_lines: Vec<str> = []
+        if !base.is_empty() {
+            warn_lines.push(move base)
+        }
+        for e in new_errors {
+            let clean = normalize_ws(e)
+            if !clean.is_empty() {
+                warn_lines.push("! console error: $clean")
+            }
+        }
+        if overflow_x {
+            warn_lines.push("! horizontal overflow: page content exceeds viewport width")
+        }
+        if focus_change is .Some(fc) {
+            warn_lines.push("! focus: $fc")
+        }
+        std.text.join(warn_lines, "\n")
+    } else {
+        diff_snapshots(
+            pool.pages[idx].last_snapshot,
+            snap.nodes,
+            new_errors,
+            focus_change,
+            overflow_x,
+        )
+    }
+
+    pool.pages[idx].last_snapshot = move snap.nodes
+    pool.pages[idx].has_snapshot = true
+    pool.pages[idx].last_console_cursor = pool.pages[idx].console_logs.len()
+    pool.pages[idx].last_error_cursor = err_len
+    pool.pages[idx].last_focused_node = pool.pages[idx].focused_node
+    .Some(move result_text)
+}
+
+/// Options controlling checked interactive actions (`click_checked_with_diff` / `type_checked_with_diff`).
+@derive(Copy, Eq, Show)
+pub struct ActionOptions {
+    pub force: bool = false
+    pub return_diff: bool = false
+}
+
+/// Click an element matched by `@eN`, `"text=..."`, or CSS selector after verifying layout
+/// actionability (`!hidden`, `!disabled`, `!zero_size`, `!occluded`) unless `force` is `true`.
+pub fn SessionPool.click_checked(
+    mut pool: SessionPool,
+    session_id: str,
+    selector_or_ref: str,
+    force: bool,
+) -> ActionResult {
+    pool.click_checked_with_diff(session_id, selector_or_ref, ActionOptions { force, return_diff: false })
+}
+
+/// Layout-checked click with optional compact diff snapshot return (`options.return_diff`).
+pub fn SessionPool.click_checked_with_diff(
+    mut pool: SessionPool,
+    session_id: str,
+    selector_or_ref: str,
+    options: ActionOptions,
+) -> ActionResult {
+    let .Some(idx) = pool.find_page_index(session_id) else {
+        return .Refused(ActionRefused {
+            kind: .NotFound
+            target: selector_or_ref.clone()
+            reason: "page session not found: $session_id"
+        })
+    }
+    let .Some(nid) = pool.resolve_target(session_id, selector_or_ref) else {
+        return .Refused(ActionRefused {
+            kind: .NotFound
+            target: selector_or_ref.clone()
+            reason: "element not found: $selector_or_ref"
+        })
+    }
+    if !options.force {
+        if check_actionability(
+            pool.pages[idx].state.tabs[0].dom,
+            pool.pages[idx].state.tabs[0].styles,
+            pool.pages[idx].state.tabs[0],
+            nid,
+            selector_or_ref,
+        ) is .Some(refusal) {
+            return .Refused(move refusal)
+        }
+    }
+    if options.return_diff {
+        pool.capture_diff_baseline(session_id)
+    }
+    if !pool.click_node_index(idx, nid) {
+        return .Refused(ActionRefused {
+            kind: .NotFound
+            target: selector_or_ref.clone()
+            node_id: .Some(nid)
+            reason: "failed to dispatch click on node ${nid.raw}"
+        })
+    }
+    let diff = if options.return_diff {
+        pool.diff_snapshot(session_id, false) ?? ""
+    } else {
+        ""
+    }
+    .Ok { node_id: nid, diff }
+}
+
+priv fn SessionPool.type_node_index(
+    mut pool: SessionPool,
+    idx: u64,
+    nid: html.NodeId,
+    text: str,
+) -> bool {
+    let nidx = nid.index()
+    if nidx >= pool.pages[idx].state.tabs[0].dom.nodes.len() {
+        return false
+    }
+    pool.pages[idx].focused_node = .Some(nid)
+    pool.pages[idx].state.ensure_dom_snapshot()
+    let is_textarea = match pool.pages[idx].state.tabs[0].dom.nodes[nidx].kind {
+        .Element(el) => el.tag == "textarea"
+        _ => false
+    }
+    pool.pages[idx].state.tabs[0].dom.set_element_attr(nid, "value", text)
+    if is_textarea {
+        let _ = pool.pages[idx].state.apply_text_mutation(nid, text)
+    }
+    let prev_logs = pool.pages[idx].state.tabs[0].metrics.js_logs.len()
+    let d1 = pool.pages[idx].state.dispatch_dom_event_incremental(nid.raw, "input", "", text)
+    let d2 = pool.pages[idx].state.dispatch_dom_event_incremental(nid.raw, "change", "", text)
+    if !d1 && !d2 {
+        let _ = pool.pages[idx].state.sync_dom_mutations_incremental(false)
+    }
+    let cur_logs = pool.pages[idx].state.tabs[0].metrics.js_logs.len()
+    if cur_logs > prev_logs {
+        for li in prev_logs..cur_logs {
+            pool.pages[idx].console_logs.push(pool.pages[idx].state.tabs[0].metrics.js_logs[li].clone())
+        }
+    }
+    pool.pages[idx].dom_hash_dirty = true
+    pool.pages[idx].ref_map_dirty = true
+    true
+}
+
+/// Type text into an element matched by `@eN`, `"text=..."`, CSS selector, or focused element
+/// after verifying layout actionability (`!hidden`, `!disabled`, `!zero_size`, `!occluded`).
+pub fn SessionPool.type_checked(
+    mut pool: SessionPool,
+    session_id: str,
+    selector_or_ref: str,
+    text: str,
+    force: bool,
+) -> ActionResult {
+    pool.type_checked_with_diff(session_id, selector_or_ref, text, ActionOptions { force, return_diff: false })
+}
+
+/// Layout-checked typing with optional compact diff snapshot return (`options.return_diff`).
+pub fn SessionPool.type_checked_with_diff(
+    mut pool: SessionPool,
+    session_id: str,
+    selector_or_ref: str,
+    text: str,
+    options: ActionOptions,
+) -> ActionResult {
+    let .Some(idx) = pool.find_page_index(session_id) else {
+        return .Refused(ActionRefused {
+            kind: .NotFound
+            target: selector_or_ref.clone()
+            reason: "page session not found: $session_id"
+        })
+    }
+    let target_label = if selector_or_ref.trim().is_empty() {
+        "<focused>"
+    } else {
+        selector_or_ref.clone()
+    }
+    let target_opt: Option<html.NodeId> = if !selector_or_ref.trim().is_empty() {
+        pool.resolve_target(session_id, selector_or_ref)
+    } else {
+        match pool.pages[idx].focused_node {
+            .Some(nid) => .Some(nid)
+            .None => pool.query_selector(session_id, "input, textarea")
+        }
+    }
+    let .Some(nid) = target_opt else {
+        return .Refused(ActionRefused {
+            kind: .NotFound
+            target: target_label.clone()
+            reason: "target element not found for typing: $target_label"
+        })
+    }
+    if !options.force {
+        if check_actionability(
+            pool.pages[idx].state.tabs[0].dom,
+            pool.pages[idx].state.tabs[0].styles,
+            pool.pages[idx].state.tabs[0],
+            nid,
+            target_label,
+        ) is .Some(refusal) {
+            return .Refused(move refusal)
+        }
+    }
+    if options.return_diff {
+        pool.capture_diff_baseline(session_id)
+    }
+    if !pool.type_node_index(idx, nid, text) {
+        return .Refused(ActionRefused {
+            kind: .NotFound
+            target: target_label.clone()
+            node_id: .Some(nid)
+            reason: "failed to type into node ${nid.raw}"
+        })
+    }
+    let diff = if options.return_diff {
+        pool.diff_snapshot(session_id, false) ?? ""
+    } else {
+        ""
+    }
+    .Ok { node_id: nid, diff }
+}
+
+/// Run the pure-Blood visual/layout/a11y/occlusion/overflow audit on `session_id`.
+pub fn SessionPool.audit_page(mut pool: SessionPool, session_id: str) -> Option<AuditReport> {
+    let .Some(idx) = pool.find_page_index(session_id) else {
+        return .None
+    }
+    ensure_session_ref_map_fresh(mut pool, idx)
+    let page = pool.pages[idx]
+    let tab = page.state.tabs[0]
+    .Some(audit_page(
+        tab.dom,
+        tab.styles,
+        tab,
+        page.viewport_width,
+        page.viewport_height,
+        page.ref_map,
+    ))
 }
 
 /// Extract interactive Accessibility Tree JSON for `session_id` and refresh its `@eN` ref table.

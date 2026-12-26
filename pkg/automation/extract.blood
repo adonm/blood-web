@@ -22,6 +22,18 @@ pub struct A11yNode {
     pub tag: str = ""
     pub bbox: Option<A11yBox> = .None
     pub children: Vec<u64> = []
+    pub disabled: bool = false
+}
+
+/// Monotonic, never-reused `@eN` ref registry persisted per `PageSession`.
+/// Maps live DOM `NodeId` and stable `(role, tag, id, name, path)` signatures to
+/// their assigned `@eN` ref while strictly increasing `next_ref_id` so a deleted
+/// element's ref is never reassigned to a newly created element.
+pub struct RefRegistry {
+    pub next_ref_id: u64 = 1
+    pub dom_to_ref: Map<u32, str> = Map.new()
+    pub dom_to_role: Map<u32, str> = Map.new()
+    pub sig_to_ref: Map<str, str> = Map.new()
 }
 
 /// Snapshot of a page's interactive accessibility tree plus its `@eN -> NodeId` ref table.
@@ -67,6 +79,9 @@ priv fn write_a11y_node_json(mut w: std.json.Writer, nodes: Vec<A11yNode>, idx: 
     }
     if !n.href.is_empty() {
         w.field_str("href", n.href)
+    }
+    if n.disabled {
+        w.field_bool("disabled", true)
     }
     if n.bbox is .Some(b) {
         w.key("box")
@@ -967,6 +982,10 @@ priv fn infer_a11y_role(el: html.ElementData) -> Option<str> {
     if tag == "main" { return .Some("main") }
     if tag == "form" { return .Some("form") }
     if tag == "table" { return .Some("table") }
+    if tag == "tr" { return .Some("row") }
+    if tag == "th" { return .Some("columnheader") }
+    if tag == "td" { return .Some("cell") }
+    if tag == "p" { return .Some("text") }
     if tag == "section" || tag == "article" || tag == "aside" || tag == "header" || tag == "footer" {
         if el.attr("aria-label").is_some() || el.attr("id").is_some() || tag == "section" || tag == "article" || tag == "aside" {
             return .Some("region")
@@ -1036,6 +1055,12 @@ priv fn compute_accessible_name(
         || role == "listitem"
         || role == "checkbox"
         || role == "radio"
+        || role == "text"
+        || role == "paragraph"
+        || role == "status"
+        || role == "alert"
+        || role == "cell"
+        || role == "columnheader"
     {
         return visible_text_styled(doc, styles, nid)
     }
@@ -1092,31 +1117,82 @@ priv fn lookup_node_bbox(tab: browser.TabState, nid: html.NodeId) -> Option<A11y
     .None
 }
 
+priv fn is_element_disabled_attr(el: html.ElementData) -> bool {
+    if el.attr("disabled").is_some() { return true }
+    if el.attr("aria-disabled") is .Some(ad) {
+        if web_cap.eq_ignore_ascii_case(ad.trim(), "true") {
+            return true
+        }
+    }
+    false
+}
+
 /// Build the structured `A11ySnapshot` (with `@e1`, `@e2`, ... ref IDs and `FragmentTree` bounding boxes).
 pub fn build_a11y_snapshot(doc: html.Arena, styles: css.Tree, tab: browser.TabState) -> A11ySnapshot {
+    let reg = RefRegistry {}
+    build_a11y_snapshot_monotonic(doc, styles, tab, mut reg)
+}
+
+/// Build an `A11ySnapshot` using a monotonic, never-reused `RefRegistry`.
+/// Unchanged/re-rendered elements retain their `@eN` ref while deleted elements' refs
+/// are retired and newly created elements always receive strictly increasing `@eN` IDs.
+pub fn build_a11y_snapshot_monotonic(
+    doc: html.Arena,
+    styles: css.Tree,
+    tab: browser.TabState,
+    mut reg: RefRegistry,
+) -> A11ySnapshot {
     let title = doc.title() ?? tab.title.clone()
     let snap = A11ySnapshot {
         title: normalize_ws(title)
         url: tab.url.href()
     }
     if doc.nodes.is_empty() {
+        reg.dom_to_ref = Map.new()
+        reg.dom_to_role = Map.new()
+        reg.sig_to_ref = Map.new()
         return snap
     }
     let labels = collect_label_map(doc, styles)
-    let next_ref: u64 = 1
+    let used_refs: Map<str, bool> = Map.new()
+    let next_dom_to_ref: Map<u32, str> = Map.new()
+    let next_dom_to_role: Map<u32, str> = Map.new()
+    let next_sig_to_ref: Map<str, str> = Map.new()
     let root = doc.body_or_root()
-    walk_a11y(doc, styles, tab, labels, root, .None, mut next_ref, mut snap)
+    walk_a11y_monotonic(
+        doc,
+        styles,
+        tab,
+        labels,
+        root,
+        "",
+        .None,
+        mut reg,
+        mut used_refs,
+        mut next_dom_to_ref,
+        mut next_dom_to_role,
+        mut next_sig_to_ref,
+        mut snap,
+    )
+    reg.dom_to_ref = move next_dom_to_ref
+    reg.dom_to_role = move next_dom_to_role
+    reg.sig_to_ref = move next_sig_to_ref
     snap
 }
 
-priv fn walk_a11y(
+priv fn walk_a11y_monotonic(
     doc: html.Arena,
     styles: css.Tree,
     tab: browser.TabState,
     labels: Map<str, str>,
     nid: html.NodeId,
+    path_prefix: str,
     parent_a11y: Option<u64>,
-    mut next_ref: u64,
+    mut reg: RefRegistry,
+    mut used_refs: Map<str, bool>,
+    mut next_dom_to_ref: Map<u32, str>,
+    mut next_dom_to_role: Map<u32, str>,
+    mut next_sig_to_ref: Map<str, str>,
     mut snap: A11ySnapshot,
 ) {
     let idx = nid.index()
@@ -1124,42 +1200,105 @@ priv fn walk_a11y(
     if is_subtree_skipped(doc, styles, nid) { return }
 
     let next_parent = parent_a11y
+    let cur_path = path_prefix
     if doc.nodes[idx].kind is .Element(el) {
         if !is_self_hidden(styles, nid) {
             if infer_a11y_role(el) is .Some(role) {
-                let ref_id = "@e$next_ref"
-                next_ref += 1
                 let name = compute_accessible_name(doc, styles, nid, el, role, labels)
-                let value = compute_accessible_value(doc, styles, nid, el)
-                let level = heading_level(el.tag)
-                let href = if el.tag == "a" { (el.attr("href") ?? "").trim() } else { "" }
-                let bbox = lookup_node_bbox(tab, nid)
-                let my_idx = snap.nodes.len()
-                snap.ref_to_node.insert(ref_id.clone(), nid)
-                snap.nodes.push(A11yNode {
-                    ref_id: move ref_id
-                    node_id: nid
-                    role: move role
-                    name: move name
-                    value: move value
-                    level
-                    href: move href
-                    tag: el.tag.clone()
-                    bbox
-                    children: []
-                })
-                match parent_a11y {
-                    .Some(pi) => snap.nodes[pi].children.push(my_idx)
-                    .None => snap.root_indices.push(my_idx)
+                let skip_empty_text = role == "text" && name.is_empty()
+                if !skip_empty_text {
+                    let id_attr = el.id() ?? ""
+                    let sig = "$role|${el.tag}|$id_attr|$name|$cur_path"
+                    let assigned_ref = ""
+
+                    // 1. Prefer live DOM NodeId match (keeps exact @eN even if value/name mutated)
+                    if reg.dom_to_ref.get_cloned(nid.raw) is .Some(prev_ref) {
+                        if reg.dom_to_role.get_cloned(nid.raw) == .Some(role.clone()) {
+                            if !used_refs.contains(prev_ref) {
+                                assigned_ref = prev_ref
+                            }
+                        }
+                    }
+                    // 2. Fallback to stable signature match (preserves @eN across re-renders)
+                    if assigned_ref.is_empty() {
+                        if reg.sig_to_ref.get_cloned(sig) is .Some(prev_ref) {
+                            if !used_refs.contains(prev_ref) {
+                                assigned_ref = prev_ref
+                            }
+                        }
+                    }
+                    // 3. Allocate strictly monotonic never-reused @eN
+                    if assigned_ref.is_empty() {
+                        assigned_ref = "@e${reg.next_ref_id}"
+                        reg.next_ref_id += 1
+                    }
+
+                    used_refs.insert(assigned_ref.clone(), true)
+                    next_dom_to_ref.insert(nid.raw, assigned_ref.clone())
+                    next_dom_to_role.insert(nid.raw, role.clone())
+                    if !next_sig_to_ref.contains(sig) {
+                        next_sig_to_ref.insert(sig, assigned_ref.clone())
+                    }
+
+                    let value = compute_accessible_value(doc, styles, nid, el)
+                    let level = heading_level(el.tag)
+                    let href = if el.tag == "a" { (el.attr("href") ?? "").trim() } else { "" }
+                    let bbox = lookup_node_bbox(tab, nid)
+                    let disabled = is_element_disabled_attr(el)
+                    let my_idx = snap.nodes.len()
+                    snap.ref_to_node.insert(assigned_ref.clone(), nid)
+                    snap.nodes.push(A11yNode {
+                        ref_id: move assigned_ref
+                        node_id: nid
+                        role: move role
+                        name: move name
+                        value: move value
+                        level
+                        href: move href
+                        tag: el.tag.clone()
+                        bbox
+                        children: []
+                        disabled
+                    })
+                    match parent_a11y {
+                        .Some(pi) => snap.nodes[pi].children.push(my_idx)
+                        .None => snap.root_indices.push(my_idx)
+                    }
+                    next_parent = .Some(my_idx)
                 }
-                next_parent = .Some(my_idx)
             }
         }
     }
 
+    // Track per-tag sibling counts to construct stable structural paths
+    let tag_counts: Map<str, u64> = Map.new()
     let ccur = doc.nodes[idx].first_child
     while ccur is .Some(cid) {
-        walk_a11y(doc, styles, tab, labels, cid, next_parent, mut next_ref, mut snap)
+        let child_path = cur_path
+        if doc.nodes[cid.index()].kind is .Element(cel) {
+            let cnt = tag_counts.get_cloned(cel.tag) ?? 0
+            tag_counts.insert(cel.tag.clone(), cnt + 1)
+            child_path = if cur_path.is_empty() {
+                "${cel.tag}[$cnt]"
+            } else {
+                "$cur_path/${cel.tag}[$cnt]"
+            }
+        }
+        walk_a11y_monotonic(
+            doc,
+            styles,
+            tab,
+            labels,
+            cid,
+            child_path,
+            next_parent,
+            mut reg,
+            mut used_refs,
+            mut next_dom_to_ref,
+            mut next_dom_to_role,
+            mut next_sig_to_ref,
+            mut snap,
+        )
         ccur = doc.nodes[cid.index()].next_sibling
     }
 }

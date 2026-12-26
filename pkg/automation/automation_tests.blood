@@ -827,10 +827,10 @@ test "w4l CDP CSS, DOM, Accessibility.getFullAXTree, and Page.getLayoutMetrics i
     assert lm_s.contains("\"cssLayoutViewport\":")
 }
 
-test "w4l MCP exposes 11 built-in tools including browser_set_style, browser_query_selector, browser_get_layout_metrics" {
+test "w4l MCP exposes 13 built-in tools including browser_set_style, browser_query_selector, browser_get_layout_metrics, browser_diff_snapshot, browser_audit" {
     let pool = SessionPool.new()
 
-    // 1. tools/list has exactly 11 tools
+    // 1. tools/list has exactly 13 tools
     let r_list = parse_json_or_fail(handle_mcp_json(
         mut pool,
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}",
@@ -842,11 +842,13 @@ test "w4l MCP exposes 11 built-in tools including browser_set_style, browser_que
         }
         .None => 0
     }
-    assert tool_count == 11
+    assert tool_count == 13
     let list_s = r_list.encode()
     assert list_s.contains("browser_set_style")
     assert list_s.contains("browser_query_selector")
     assert list_s.contains("browser_get_layout_metrics")
+    assert list_s.contains("browser_diff_snapshot")
+    assert list_s.contains("browser_audit")
 
     // 2. Open page
     let html_lit = std.json.encode(sample_rich_html())
@@ -1008,6 +1010,505 @@ pub fn bench_automation_cdp_style_mutation_1000(mut b: std.perf.Bencher) -> u64 
             .None => 1u64
         }
         acc = acc.wrapping_add(h | 1u64)
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Wave 7A: Compact Diff Snapshots, Monotonic Refs, Actionability & Audit
+// ---------------------------------------------------------------------------
+
+priv fn sample_todo_app_html() -> str {
+    """
+    <!doctype html>
+    <html>
+      <head>
+        <title>Todo App</title>
+        <style>
+          body { margin: 0; padding: 16px; font-size: 16px; }
+          input { width: 220px; height: 32px; display: inline-block; }
+          button { width: 90px; height: 32px; display: inline-block; }
+        </style>
+      </head>
+      <body>
+        <main>
+          <h1>Todos</h1>
+          <input id="todo-input" type="text" placeholder="What needs doing?" value="" />
+          <button id="add-btn" type="button">Add</button>
+          <ul id="todo-list">
+            <li id="item-0">Walk dog</li>
+          </ul>
+          <table id="prices">
+            <tr><td>Tea</td><td>$2</td><td><button id="pay-btn" type="button">Pay</button></td></tr>
+          </table>
+          <p id="msg">Ready</p>
+        </main>
+        <script>
+          document.getElementById("add-btn").addEventListener("click", function() {
+            var inp = document.getElementById("todo-input");
+            var val = inp.getAttribute("value") || "Untitled";
+            var li = document.createElement("li");
+            li.textContent = val;
+            document.getElementById("todo-list").appendChild(li);
+            document.getElementById("msg").textContent = "Added: " + val;
+          });
+        </script>
+      </body>
+    </html>
+    """
+}
+
+test "w7a diff_snapshot compact tree, semantic diff, and 90%+ byte reduction on 1000-node page" {
+    let pool = SessionPool.new()
+    let sid = pool.create_page("https://todo.test/")
+    assert pool.load_html(sid, "https://todo.test/", sample_todo_app_html())
+
+    // Initial call emits compact semantic tree (headings, controls with @eN, compact table rows)
+    let initial = pool.diff_snapshot(sid, false) ?? ""
+    assert initial.contains("heading 1 \"Todos\"")
+    assert initial.contains("textbox \"What needs doing?\"")
+    assert initial.contains("button \"Add\" @e")
+    assert initial.contains("row: Tea | $2 | button \"Pay\" @e")
+
+    // Second call with no mutations returns (no changes)
+    let same = pool.diff_snapshot(sid, false) ?? ""
+    assert same == "(no changes)"
+
+    // Mutate input + click Add -> diff emits only added/changed lines
+    assert pool.type_text(sid, "#todo-input", "Buy milk")
+    let d_type = pool.diff_snapshot(sid, false) ?? ""
+    assert d_type.contains("~ textbox \"What needs doing?\" value=\"Buy milk\"")
+
+    assert pool.click_selector(sid, "#add-btn")
+    let d_add = pool.diff_snapshot(sid, false) ?? ""
+    assert d_add.contains("+ listitem \"Buy milk\"")
+    assert d_add.contains("~ text \"Added: Buy milk\"")
+    assert !d_add.contains("heading 1 \"Todos\"")
+
+    // JS error surfaces as `! console error:` in diff
+    let _ = pool.eval_js(sid, "throw new Error('boom-w7a')")
+    let d_err = pool.diff_snapshot(sid, false) ?? ""
+    assert d_err.contains("! console error:")
+    assert d_err.contains("boom-w7a")
+
+    // Measure >90% reduction on 1,000-node page after single-node mutation
+    let sid2 = pool.create_page("https://big.test/")
+    assert pool.load_html(sid2, "https://big.test/", make_1000_node_automation_html())
+    let full_a11y_json = pool.extract_a11y(sid2) ?? ""
+    let full_compact = pool.diff_snapshot(sid2, false) ?? ""
+    assert full_a11y_json.len() > 20000
+    assert full_compact.len() < full_a11y_json.len() / 3
+
+    let target = pool.query_selector(sid2, "#target-text") ?? html.ROOT_NODE
+    assert pool.set_node_value(sid2, target, "Updated target").is_some()
+    let delta = pool.diff_snapshot(sid2, false) ?? ""
+    assert delta.contains("~ text \"Updated target\"")
+    // Diff must be >90% smaller than full a11y JSON and full compact tree
+    assert delta.len() * 10 < full_a11y_json.len()
+    assert delta.len() * 10 < full_compact.len()
+}
+
+test "w7a monotonic @eN refs survive DOM mutations and never reuse deleted refs" {
+    let pool = SessionPool.new()
+    let sid = pool.create_page("https://refs.test/")
+    assert pool.load_html(
+        sid,
+        "https://refs.test/",
+        """
+        <!doctype html><html><body>
+          <div id="host">
+            <button id="btn-a" type="button">Alpha</button>
+            <button id="btn-b" type="button">Beta</button>
+          </div>
+          <p id="out">none</p>
+          <script>
+            document.getElementById("btn-b").addEventListener("click", function() {
+              document.getElementById("out").textContent = "beta-clicked";
+            });
+          </script>
+        </body></html>
+        """,
+    )
+
+    let .Some(s1) = pool.extract_a11y_snapshot_obj(sid) else { assert false; return }
+    let ref_a = ""
+    let ref_b = ""
+    for n in s1.nodes {
+        if n.name == "Alpha" { ref_a = n.ref_id.clone() }
+        if n.name == "Beta" { ref_b = n.ref_id.clone() }
+    }
+    assert !ref_a.is_empty()
+    assert !ref_b.is_empty()
+    assert ref_a != ref_b
+
+    // Delete #btn-a and append a brand new #btn-c
+    let _ = pool.eval_js(
+        sid,
+        "var h = document.getElementById('host'); var a = document.getElementById('btn-a'); h.removeChild(a); var c = document.createElement('button'); c.setAttribute('id', 'btn-c'); c.textContent = 'Gamma'; h.appendChild(c);",
+    )
+
+    let .Some(s2) = pool.extract_a11y_snapshot_obj(sid) else { assert false; return }
+    let ref_b_after = ""
+    let ref_c = ""
+    for n in s2.nodes {
+        if n.name == "Beta" { ref_b_after = n.ref_id.clone() }
+        if n.name == "Gamma" { ref_c = n.ref_id.clone() }
+    }
+    // Unchanged element keeps exact same @eN ref
+    assert ref_b_after == ref_b
+    // Newly created element gets strictly new @eN ref — never reuses retired ref_a
+    assert !ref_c.is_empty()
+    assert ref_c != ref_a
+    assert ref_c != ref_b
+
+    // Retired ref_a is refused with NotFound; preserved ref_b still clicks cleanly
+    match pool.click_checked(sid, ref_a, false) {
+        .Refused(r) => assert r.kind == .NotFound
+        .Ok { .. } => assert false
+    }
+    match pool.click_checked(sid, ref_b, false) {
+        .Ok { .. } => ()
+        .Refused(_) => assert false
+    }
+    let ev = pool.eval_js(sid, "document.getElementById('out').textContent")
+    assert ev.is_some()
+    if ev is .Some(o) {
+        assert o.description == "beta-clicked"
+    }
+}
+
+test "w7a text= locators resolve exact, case-insensitive, placeholder, and interactive targets" {
+    let pool = SessionPool.new()
+    let sid = pool.create_page("https://loc.test/")
+    assert pool.load_html(sid, "https://loc.test/", sample_todo_app_html())
+
+    // Exact & quoted text= match on button
+    let b1 = pool.resolve_target(sid, "text=Add")
+    let b2 = pool.resolve_target(sid, "text=\"add\"")
+    let b3 = pool.query_selector(sid, "#add-btn")
+    assert b1.is_some()
+    assert b1 == b3
+    assert b2 == b3
+
+    // Placeholder text= match on textbox
+    let inp1 = pool.resolve_target(sid, "text=What needs doing?")
+    let inp2 = pool.query_selector(sid, "#todo-input")
+    assert inp1.is_some()
+    assert inp1 == inp2
+
+    // Type + click via text= locators with return_diff
+    match pool.type_checked_with_diff(sid, "text=What needs doing?", "Write tests", ActionOptions { force: false, return_diff: true }) {
+        .Ok { diff, .. } => assert diff.contains("Write tests")
+        .Refused(_) => assert false
+    }
+    match pool.click_checked_with_diff(sid, "text=Add", ActionOptions { force: false, return_diff: true }) {
+        .Ok { diff, .. } => assert diff.contains("+ listitem \"Write tests\"")
+        .Refused(_) => assert false
+    }
+}
+
+test "w7a layout-backed click and type refusal for hidden, disabled, zero-size, occluded + force bypass" {
+    let pool = SessionPool.new()
+    let sid = pool.create_page_with_viewport("https://act.test/", 800.0, 600.0)
+    assert pool.load_html(
+        sid,
+        "https://act.test/",
+        """
+        <!doctype html>
+        <html>
+          <head>
+            <style>
+              body { margin: 0; padding: 0; }
+              #btn-ok { position: absolute; left: 20px; top: 20px; width: 120px; height: 40px; }
+              #btn-hidden { display: none; width: 100px; height: 30px; }
+              #btn-vis-hidden { visibility: hidden; position: absolute; left: 20px; top: 80px; width: 100px; height: 30px; }
+              #btn-disabled { position: absolute; left: 20px; top: 130px; width: 120px; height: 36px; }
+              #btn-zero { position: absolute; left: 20px; top: 180px; width: 0px; height: 0px; padding: 0; border: 0; font-size: 0; }
+              #btn-covered { position: absolute; left: 20px; top: 240px; width: 140px; height: 44px; z-index: 1; }
+              #modal-blocker { position: fixed; left: 10px; top: 230px; width: 220px; height: 80px; z-index: 20; background: #000; }
+              #inp-disabled { position: absolute; left: 300px; top: 20px; width: 160px; height: 30px; }
+            </style>
+          </head>
+          <body>
+            <button id="btn-ok" type="button">OK</button>
+            <button id="btn-hidden" type="button">Hidden</button>
+            <button id="btn-vis-hidden" type="button">VisHidden</button>
+            <button id="btn-disabled" type="button" disabled>Disabled</button>
+            <button id="btn-zero" type="button"></button>
+            <button id="btn-covered" type="button">Covered</button>
+            <div id="modal-blocker">Modal Backdrop</div>
+            <input id="inp-disabled" type="text" disabled value="" />
+            <p id="log">none</p>
+            <script>
+              document.getElementById("btn-covered").addEventListener("click", function() {
+                document.getElementById("log").textContent = "forced-click";
+              });
+              document.getElementById("btn-ok").addEventListener("click", function() {
+                document.getElementById("log").textContent = "ok-click";
+              });
+            </script>
+          </body>
+        </html>
+        """,
+    )
+
+    // Actionable button succeeds
+    match pool.click_checked(sid, "#btn-ok", false) {
+        .Ok { .. } => ()
+        .Refused(_) => assert false
+    }
+
+    // display:none -> Hidden
+    match pool.click_checked(sid, "#btn-hidden", false) {
+        .Refused(r) => assert r.kind == .Hidden
+        .Ok { .. } => assert false
+    }
+
+    // visibility:hidden -> Hidden
+    match pool.click_checked(sid, "#btn-vis-hidden", false) {
+        .Refused(r) => assert r.kind == .Hidden
+        .Ok { .. } => assert false
+    }
+
+    // disabled button & disabled input -> Disabled
+    match pool.click_checked(sid, "#btn-disabled", false) {
+        .Refused(r) => assert r.kind == .Disabled
+        .Ok { .. } => assert false
+    }
+    match pool.type_checked(sid, "#inp-disabled", "abc", false) {
+        .Refused(r) => assert r.kind == .Disabled
+        .Ok { .. } => assert false
+    }
+
+    // 0x0 button -> ZeroSize
+    match pool.click_checked(sid, "#btn-zero", false) {
+        .Refused(r) => assert r.kind == .ZeroSize
+        .Ok { .. } => assert false
+    }
+
+    // Occluded by fixed #modal-blocker -> Occluded with blocker details
+    match pool.click_checked(sid, "#btn-covered", false) {
+        .Refused(r) => {
+            assert r.kind == .Occluded
+            assert r.occluded_by.is_some()
+            assert r.occluded_by_tag.contains("modal-blocker")
+        }
+        .Ok { .. } => assert false
+    }
+
+    // force: true bypasses occlusion check and dispatches click
+    match pool.click_checked(sid, "#btn-covered", true) {
+        .Ok { .. } => ()
+        .Refused(_) => assert false
+    }
+    let ev = pool.eval_js(sid, "document.getElementById('log').textContent")
+    assert ev.is_some()
+    if ev is .Some(o) {
+        assert o.description == "forced-click"
+    }
+}
+
+test "w7a visual/layout audit detects all 5 issue kinds, passes clean page, and integrates with MCP and CDP" {
+    let pool = SessionPool.new()
+    let sid = pool.create_page_with_viewport("https://audit-bad.test/", 640.0, 480.0)
+    assert pool.load_html(
+        sid,
+        "https://audit-bad.test/",
+        """
+        <!doctype html>
+        <html>
+          <head>
+            <title>Broken Page</title>
+            <style>
+              body { margin: 0; padding: 0; }
+              #covered-btn { position: absolute; left: 20px; top: 20px; width: 140px; height: 40px; z-index: 1; }
+              #overlay { position: fixed; left: 10px; top: 10px; width: 200px; height: 80px; z-index: 10; background: #111; }
+              #wide-banner { width: 1400px; height: 30px; margin-top: 100px; }
+              #clip-box { width: 100px; height: 40px; overflow: hidden; }
+              #clipped-child { width: 320px; height: 24px; }
+              #zero-btn { width: 0px; height: 0px; padding: 0; border: 0; font-size: 0; display: block; }
+            </style>
+          </head>
+          <body>
+            <button id="covered-btn" type="button">Submit</button>
+            <div id="overlay">Overlay</div>
+            <div id="wide-banner">Too wide</div>
+            <div id="clip-box"><div id="clipped-child">Clipped content</div></div>
+            <img id="no-alt-img" src="logo.png" width="40" height="40" />
+            <button id="zero-btn" type="button"></button>
+          </body>
+        </html>
+        """,
+    )
+
+    let .Some(rep) = pool.audit_page(sid) else { assert false; return }
+    assert rep.has_horizontal_overflow
+    let saw_occluded = false
+    let saw_overflow = false
+    let saw_clipped = false
+    let saw_missing_name = false
+    let saw_zero = false
+    for iss in rep.issues {
+        match iss.kind {
+            .OccludedInteractive => saw_occluded = true
+            .HorizontalOverflow => saw_overflow = true
+            .ClippedContent => saw_clipped = true
+            .MissingAccessibleName => saw_missing_name = true
+            .ZeroSizeInteractive => saw_zero = true
+        }
+    }
+    assert saw_occluded
+    assert saw_overflow
+    assert saw_clipped
+    assert saw_missing_name
+    assert saw_zero
+    assert rep.summary.contains("! occluded_interactive:")
+    assert rep.summary.contains("! horizontal_overflow:")
+    assert rep.summary.contains("! clipped_content:")
+    assert rep.summary.contains("! missing_accessible_name:")
+    assert rep.summary.contains("! zero_size_interactive:")
+
+    // CDP Page.runAudit and Accessibility.getDiffSnapshot round-trip
+    let cdp_audit = handle_cdp_json(
+        mut pool,
+        "{\"id\":40,\"sessionId\":\"$sid\",\"method\":\"Page.runAudit\",\"params\":{}}",
+    )
+    assert cdp_audit.contains("\"occluded_interactive\"")
+    assert cdp_audit.contains("\"has_horizontal_overflow\":true")
+
+    let cdp_diff = handle_cdp_json(
+        mut pool,
+        "{\"id\":41,\"sessionId\":\"$sid\",\"method\":\"Accessibility.getDiffSnapshot\",\"params\":{}}",
+    )
+    assert cdp_diff.contains("\"isInitial\":true")
+    assert cdp_diff.contains("horizontal overflow")
+
+    // Clean page produces 0 issues
+    let clean_sid = pool.create_page_with_viewport("https://audit-clean.test/", 800.0, 600.0)
+    assert pool.load_html(
+        clean_sid,
+        "https://audit-clean.test/",
+        """
+        <!doctype html>
+        <html>
+          <head><title>Clean Page</title><style>body{margin:16px;}button{width:120px;height:36px;}</style></head>
+          <body>
+            <h1>Clean</h1>
+            <img src="ok.png" alt="Logo" width="32" height="32" />
+            <button id="ok" type="button">Continue</button>
+          </body>
+        </html>
+        """,
+    )
+    let .Some(clean_rep) = pool.audit_page(clean_sid) else { assert false; return }
+    assert clean_rep.issues.is_empty()
+    assert !clean_rep.has_horizontal_overflow
+    assert clean_rep.summary == "ok: 0 issues"
+
+    // MCP browser_audit + browser_diff_snapshot + browser_click return_diff + refused click
+    let mcp_audit = handle_mcp_json(
+        mut pool,
+        "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_audit\",\"arguments\":{\"session_id\":\"$sid\"}}}",
+    )
+    assert mcp_audit.contains("\"isError\":false")
+    assert mcp_audit.contains("occluded_interactive")
+
+    let mcp_refused = handle_mcp_json(
+        mut pool,
+        "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_click\",\"arguments\":{\"session_id\":\"$sid\",\"selector\":\"#covered-btn\"}}}",
+    )
+    assert mcp_refused.contains("\"isError\":true")
+    assert mcp_refused.contains("occluded")
+
+    let mcp_diff = handle_mcp_json(
+        mut pool,
+        "{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_diff_snapshot\",\"arguments\":{\"session_id\":\"$clean_sid\"}}}",
+    )
+    assert mcp_diff.contains("\"isError\":false")
+    assert mcp_diff.contains("button \\\"Continue\\\"")
+}
+
+test "w7a MCP interactive agent loop with return_diff across type, click, set_style, and eval_js" {
+    let pool = SessionPool.new()
+    let html_lit = std.json.encode(sample_todo_app_html())
+    let _ = handle_mcp_json(
+        mut pool,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_open_html\",\"arguments\":{\"url\":\"https://agent-loop.test/\",\"html\":$html_lit}}}",
+    )
+
+    // 1. Initial compact snapshot
+    let r_init = handle_mcp_json(
+        mut pool,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_diff_snapshot\",\"arguments\":{}}}",
+    )
+    assert r_init.contains("\"isError\":false")
+    assert r_init.contains("heading 1")
+    assert r_init.contains("button \\\"Add\\\"")
+
+    // 2. browser_type using text= locator with return_diff: true
+    let r_type = handle_mcp_json(
+        mut pool,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_type\",\"arguments\":{\"selector\":\"text=What needs doing?\",\"text\":\"Ship Wave 7A\",\"return_diff\":true}}}",
+    )
+    assert r_type.contains("\"isError\":false")
+    assert r_type.contains("Ship Wave 7A")
+    assert r_type.contains("diff")
+
+    // 3. browser_click using text= locator with return_diff: true
+    let r_click = handle_mcp_json(
+        mut pool,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_click\",\"arguments\":{\"selector\":\"text=Add\",\"return_diff\":true}}}",
+    )
+    assert r_click.contains("\"isError\":false")
+    assert r_click.contains("+ listitem")
+    assert r_click.contains("Ship Wave 7A")
+
+    // 4. browser_set_style with return_diff: true (hides #msg -> `- text ...`)
+    let r_style = handle_mcp_json(
+        mut pool,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_set_style\",\"arguments\":{\"selector\":\"#msg\",\"property\":\"display\",\"value\":\"none\",\"return_diff\":true}}}",
+    )
+    assert r_style.contains("\"isError\":false")
+    assert r_style.contains("- text")
+
+    // 5. browser_eval_js with return_diff: true (JS error surfaces as `! console error:`)
+    let r_eval = handle_mcp_json(
+        mut pool,
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_eval_js\",\"arguments\":{\"expression\":\"throw new Error('mcp-err')\",\"return_diff\":true}}}",
+    )
+    assert r_eval.contains("mcp-err")
+    assert r_eval.contains("! console error:")
+}
+
+pub fn bench_automation_diff_snapshot_1000(mut b: std.perf.Bencher) -> u64 {
+    let pool = SessionPool.new()
+    let sid = pool.create_page("https://bench.test/")
+    let _ = pool.load_html(sid, "https://bench.test/", make_1000_node_automation_html())
+    let _ = pool.diff_snapshot(sid, true)
+    let target = pool.query_selector(sid, "#target-text") ?? html.ROOT_NODE
+    let toggle = false
+    let acc: u64 = 0
+    while b.step() {
+        toggle = !toggle
+        let _ = pool.set_node_value(sid, target, if toggle { "Target A" } else { "Target B" })
+        let d = pool.diff_snapshot(sid, false) ?? ""
+        acc = acc.wrapping_add(d.len() | 1u64)
+    }
+    acc
+}
+
+pub fn bench_automation_audit_1000(mut b: std.perf.Bencher) -> u64 {
+    let pool = SessionPool.new()
+    let sid = pool.create_page("https://bench.test/")
+    let _ = pool.load_html(sid, "https://bench.test/", make_1000_node_automation_html())
+    let acc: u64 = 0
+    while b.step() {
+        let rep = pool.audit_page(sid)
+        let n = match rep {
+            .Some(r) => r.issues.len()
+            .None => 0u64
+        }
+        acc = acc.wrapping_add(n | 1u64)
     }
     acc
 }
