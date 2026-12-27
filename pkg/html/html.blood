@@ -934,6 +934,7 @@ priv enum Token {
     StartTag { name: str, attrs: Vec<Attr>, self_closing: bool }
     EndTag(str)
     Comment(str)
+    Pi { target: str, data: str }
     Chars { text: str, has_nul: bool }
     Eof
 }
@@ -956,6 +957,13 @@ priv fn take_comment(mut tok: Token) -> str {
     match std.mem.replace(mut tok, .Eof) {
         .Comment(data) => move data
         _ => ""
+    }
+}
+
+priv fn take_pi(mut tok: Token) -> (str, str) {
+    match std.mem.replace(mut tok, .Eof) {
+        .Pi { target, data } => (move target, move data)
+        _ => ("", "")
     }
 }
 
@@ -1333,6 +1341,94 @@ priv fn Tokenizer.scan_bogus_comment(mut tok: Tokenizer, input: str, b: [u8], st
         ""
     }
     .Comment(move data)
+}
+
+/// Scan a WHATWG HTML processing instruction starting at `<?` (HTML PR #12118).
+/// Implements PI open -> PI target -> after PI target -> PI data -> PI questionable states.
+/// Disallowed targets (`xml`, `xml-stylesheet`, ASCII case-insensitive) and invalid target chars
+/// fall back to bogus comment starting at `?`. EOF in PI open/target/data emits `.Eof`.
+@cold
+@overflow(wrap)
+priv fn Tokenizer.scan_pi_opt(mut tok: Tokenizer, input: str, b: [u8], eof: bool) -> Option<Token> {
+    let n = b.len
+    let i = tok.pos
+    let j = i + 2
+    // State 1: Processing instruction open state
+    if j >= n {
+        if !eof { return .None }
+        tok.pos = n
+        return .Some(.Eof)
+    }
+    let c0 = b[j]
+    if !is_ascii_alpha(c0) && c0 != '_' {
+        if !eof && find_byte_simd(b, i + 1, n, '>') >= n {
+            return .None
+        }
+        return .Some(tok.scan_bogus_comment(input, b, i + 1))
+    }
+
+    // State 2: Processing instruction target state
+    let k = j + 1
+    while k < n {
+        let ch = b[k]
+        if is_ascii_alnum(ch) || ch == '-' || ch == '_' {
+            k += 1
+        } else {
+            break
+        }
+    }
+    if k >= n {
+        if !eof { return .None }
+        tok.pos = n
+        return .Some(.Eof)
+    }
+    let term = b[k]
+    if term != ' ' && term != '\t' && term != '\n' && term != 12 && term != '?' && term != '>' {
+        if !eof && find_byte_simd(b, i + 1, n, '>') >= n {
+            return .None
+        }
+        return .Some(tok.scan_bogus_comment(input, b, i + 1))
+    }
+
+    let target = slice_lower_no_nul_slow(b, j, k)
+    if target == "xml" || target == "xml-stylesheet" {
+        if !eof && find_byte_simd(b, i + 1, n, '>') >= n {
+            return .None
+        }
+        return .Some(tok.scan_bogus_comment(input, b, i + 1))
+    }
+
+    // State 3: After processing instruction target state (skip HTML ASCII whitespace)
+    let m = k
+    while m < n && is_html_ws_byte(b[m]) {
+        m += 1
+    }
+    if m >= n {
+        if !eof { return .None }
+        tok.pos = n
+        return .Some(.Eof)
+    }
+
+    // States 4 & 5: PI data state and PI questionable state
+    let gt = find_byte_simd(b, m, n, '>')
+    if gt >= n {
+        if !eof { return .None }
+        tok.pos = n
+        return .Some(.Eof)
+    }
+    let d_end = if gt > m && b[gt - 1] == '?' { gt - 1 } else { gt }
+    tok.pos = gt + 1
+    let data = if d_end > m {
+        replace_nul_slice(input, b, m, d_end)
+    } else {
+        ""
+    }
+    .Some(.Pi { target: move target, data: move data })
+}
+
+@cold
+priv fn Tokenizer.scan_pi(mut tok: Tokenizer, input: str, b: [u8]) -> Token {
+    tok.scan_pi_opt(input, b, true) ?? .Eof
 }
 
 @overflow(wrap)
@@ -1723,7 +1819,7 @@ priv fn Tokenizer.next_token(mut tok: Tokenizer, input: str, b: [u8], in_foreign
                         return tok.scan_bogus_comment(input, b, i + 2)
                     }
                     if next_b == '?' {
-                        return tok.scan_bogus_comment(input, b, i + 1)
+                        return tok.scan_pi(input, b)
                     }
                     tok.pos = i + 1
                     return .Chars { text: "<", has_nul: false }
@@ -1866,25 +1962,13 @@ priv enum InsertLocation {
     Before { parent: NodeId, ref_child: NodeId }
 }
 
-@derive(Copy, Eq)
-priv struct DeclarativeShadow {
-    tpl_id: NodeId
-    host_id: NodeId
-    open: bool
-    delegates_focus: bool = false
-    clonable: bool = false
-    serializable: bool = false
-    slot_manual: bool = false
-    ce_registry_null: bool = false
-}
-
 priv struct Parser {
     arena: Arena
     tok: Tokenizer
+    doc_root: NodeId = ROOT_NODE
     open_stack: Vec<StackEntry> = []
     afe: Vec<AfeEntry> = []
     template_modes: Vec<Mode> = []
-    declarative_shadows: Vec<DeclarativeShadow> = []
     mode: Mode = .Initial
     original_mode: Mode = .Initial
     head_el: Option<NodeId> = .None
@@ -1898,10 +1982,86 @@ priv struct Parser {
     skip_next_lf: bool = false
     is_fragment: bool = false
     allow_declarative_shadow: bool = true
+    yield_custom_elements: bool = false
+    yield_scripts: bool = false
+    track_effects: bool = false
+    suppress_ce_yield: bool = false
+    in_inserted_input: bool = false
+    source_line: u32 = 1
+    effects: Vec<ParseEffect> = []
+    pending_token: Option<Token> = .None
+    pending_yield: Option<ParseStep> = .None
+    resolved_element: Option<ElementCreation> = .None
     fragment_root: Option<NodeId> = .None
     context_entry: Option<StackEntry> = .None
     pending_table_chars: std.bytes.Bytes
     pending_table_has_non_ws: bool = false
+}
+
+priv fn parser_new_session(doc_root: NodeId, is_fragment: bool, opts: ParseOptions) -> Parser {
+    Parser {
+        arena: Arena { nodes: [] },
+        tok: Tokenizer.new(),
+        doc_root,
+        open_stack: Vec.with_capacity(32),
+        afe: Vec.with_capacity(16),
+        mode: if is_fragment { .InBody } else { .Initial },
+        form_el: opts.form_pointer,
+        scripting: opts.scripting,
+        is_fragment,
+        allow_declarative_shadow: opts.allow_declarative_shadow,
+        yield_custom_elements: opts.yield_custom_elements,
+        yield_scripts: opts.yield_scripts,
+        track_effects: opts.track_effects,
+        source_line: opts.source_line,
+        pending_table_chars: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn parser_init_fragment_in_arena(mut p: Parser, ctx: FragmentContext) {
+    let root_html = p.arena.create_element("html")
+    let ctx_ns = match ctx.ns {
+        .Html => Ns.Html
+        .Svg => Ns.Svg
+        .MathMl => Ns.MathMl
+    }
+    let eff_ns_uri = ctx.ns.uri()
+    let norm_tag = match ctx_ns {
+        .Html => ascii_lower(ctx.tag)
+        .Svg | .MathMl => ctx.tag.clone()
+    }
+    let ctx_flags = compute_stack_flags(ctx_ns, norm_tag, [])
+    let ctx_id = match ctx.element {
+        .Some(eid) if eid.index() < p.arena.nodes.len() => eid
+        _ => p.arena.create_element_ns(eff_ns_uri, norm_tag)
+    }
+    let ctx_entry = StackEntry { id: ctx_id, ns: ctx_ns, flags: ctx_flags }
+    p.open_stack.clear()
+    p.open_stack.push(StackEntry {
+        id: root_html,
+        ns: .Html,
+        flags: SF_SPECIAL | SF_SCOPE_BOUNDARY | SF_TABLE_SCOPE,
+    })
+    if ctx_ns == .Html {
+        if norm_tag == "title" || norm_tag == "textarea" {
+            p.tok.state = .RcdataFragment
+        } else if norm_tag == "style" || norm_tag == "xmp" || norm_tag == "iframe"
+            || norm_tag == "noembed" || norm_tag == "noframes" || norm_tag == "script"
+        {
+            p.tok.state = .RawtextFragment
+        } else if norm_tag == "noscript" && p.scripting {
+            p.tok.state = .RawtextFragment
+        } else if norm_tag == "plaintext" {
+            p.tok.state = .Plaintext
+        }
+    }
+    p.template_modes.clear()
+    if ctx_ns == .Html && norm_tag == "template" {
+        p.template_modes.push(.InTemplate)
+    }
+    p.fragment_root = .Some(root_html)
+    p.context_entry = .Some(ctx_entry)
+    p.reset_insertion_mode()
 }
 
 priv fn ns_from_uri(ns_uri: str) -> Ns {
@@ -2018,7 +2178,7 @@ priv fn Parser.adjusted_current_entry(p: Parser) -> Option<StackEntry> {
 }
 
 priv fn Parser.current_node(p: Parser) -> NodeId {
-    if p.open_stack.is_empty() { return ROOT_NODE }
+    if p.open_stack.is_empty() { return p.doc_root }
     p.open_stack[p.open_stack.len() - 1].id
 }
 
@@ -2132,52 +2292,11 @@ priv fn parse_shadow_root_mode(attrs: Vec<Attr>) -> Option<bool> {
     .None
 }
 
-priv fn Parser.finalize_declarative_shadow(mut p: Parser, tpl_id: NodeId) {
-    let found_idx: Option<u64> = .None
-    let k = p.declarative_shadows.len()
-    while k > 0 {
-        k -= 1
-        if p.declarative_shadows[k].tpl_id == tpl_id {
-            found_idx = .Some(k)
-            break
-        }
-    }
-    let .Some(idx) = found_idx else { return }
-    let entry = p.declarative_shadows[idx]
-    let last = p.declarative_shadows.len() - 1
-    let i = idx
-    while i < last {
-        p.declarative_shadows[i] = p.declarative_shadows[i + 1]
-        i += 1
-    }
-    p.declarative_shadows.truncate(last)
-
-    let .Some(frag_id) = p.arena.nodes[tpl_id.index()].template_content else { return }
-    if attach_shadow_fragment(mut p.arena, entry.host_id, frag_id, entry.open) {
-        p.arena.nodes[frag_id.index()].shadow_delegates_focus = entry.delegates_focus
-        p.arena.nodes[frag_id.index()].shadow_clonable = entry.clonable
-        p.arena.nodes[frag_id.index()].shadow_serializable = entry.serializable
-        p.arena.nodes[frag_id.index()].shadow_declarative = true
-        p.arena.nodes[frag_id.index()].shadow_slot_manual = entry.slot_manual
-        p.arena.nodes[frag_id.index()].shadow_custom_element_registry_null = entry.ce_registry_null
-        p.arena.nodes[frag_id.index()].shadow_reference_target = p.arena.get_element_attr(tpl_id, "shadowrootreferencetarget")
-        if entry.ce_registry_null {
-            let mstack: Vec<NodeId> = p.arena.children_ids(frag_id)
-            while !mstack.is_empty() {
-                let mlast = mstack.len() - 1
-                let mc = mstack[mlast]
-                mstack.truncate(mlast)
-                if mc.index() < p.arena.nodes.len() {
-                    if p.arena.nodes[mc.index()].kind is .Element(_) {
-                        p.arena.nodes[mc.index()].parsed_ce_registry_null = true
-                    }
-                    for mk in p.arena.children_ids(mc) { mstack.push(mk) }
-                }
-            }
-        }
-        p.arena.nodes[tpl_id.index()].template_content = .None
-        if p.arena.nodes[tpl_id.index()].parent is .Some(parent_id) {
-            let _ = p.arena.remove_child(parent_id, tpl_id)
+priv fn Parser.detach_declarative_template_handle(mut p: Parser, tpl_id: NodeId) {
+    if tpl_id.index() >= p.arena.nodes.len() { return }
+    if p.arena.nodes[tpl_id.index()].template_content is .Some(frag_id) {
+        if frag_id.index() < p.arena.nodes.len() && p.arena.nodes[frag_id.index()].shadow_host.is_some() {
+            p.arena.nodes[tpl_id.index()].template_content = .None
         }
     }
 }
@@ -2193,7 +2312,7 @@ priv fn Parser.pop_template_and_finalize(mut p: Parser) {
         }
     }
     if popped_tpl is .Some(tpl_id) {
-        p.finalize_declarative_shadow(tpl_id)
+        p.detach_declarative_template_handle(tpl_id)
     }
 }
 
@@ -2299,7 +2418,7 @@ priv fn Parser.has_in_table_scope(p: Parser, target: str) -> bool {
         k -= 1
         let e = p.open_stack[k]
         if p.is_html_tag(e, target) { return true }
-        if (e.flags & SF_TABLE_SCOPE) != 0 || e.id == ROOT_NODE {
+        if (e.flags & SF_TABLE_SCOPE) != 0 || e.id == p.doc_root {
             return false
         }
     }
@@ -2345,7 +2464,7 @@ priv fn Parser.appropriate_insert_location(
             }
         }
         let .Some(tbl_i) = last_table_idx else {
-            let fallback = if p.open_stack.is_empty() { ROOT_NODE } else { p.open_stack[0].id }
+            let fallback = if p.open_stack.is_empty() { p.doc_root } else { p.open_stack[0].id }
             return .Append(p.resolve_template_parent(fallback))
         }
         let tbl_id = p.open_stack[tbl_i].id
@@ -2355,9 +2474,160 @@ priv fn Parser.appropriate_insert_location(
         if tbl_i > 0 {
             return .Append(p.resolve_template_parent(p.open_stack[tbl_i - 1].id))
         }
-        return .Append(ROOT_NODE)
+        return .Append(p.doc_root)
     }
     .Append(p.resolve_template_parent(target))
+}
+
+@inline
+priv fn insert_location_parent(loc: InsertLocation) -> NodeId {
+    match loc {
+        .Append(parent) => parent
+        .Before { parent, .. } => parent
+    }
+}
+
+priv fn find_attr_value(attrs: Vec<Attr>, wanted: str) -> Option<str> {
+    for a in attrs {
+        if a.name == wanted {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_custom_element_candidate(tag: str, attrs: Vec<Attr>) -> bool {
+    is_valid_custom_element_name(tag) || has_attr_name(attrs, "is")
+}
+
+priv fn is_inclusive_ancestor(dom: Arena, ancestor: NodeId, node: NodeId) -> bool {
+    let cur: Option<NodeId> = .Some(node)
+    let guard: u64 = 0
+    while cur is .Some(cid) && guard < 65536 {
+        if cid == ancestor { return true }
+        if cid.index() >= dom.nodes.len() { break }
+        cur = dom.nodes[cid.index()].parent
+        guard += 1
+    }
+    false
+}
+
+priv fn doc_has_element_child(dom: Arena, doc_root: NodeId) -> bool {
+    if doc_root.index() >= dom.nodes.len() { return false }
+    let cur = dom.nodes[doc_root.index()].first_child
+    while cur is .Some(cid) {
+        if dom.nodes[cid.index()].kind is .Element(_) { return true }
+        cur = dom.nodes[cid.index()].next_sibling
+    }
+    false
+}
+
+@inline
+priv fn Parser.emit_node_created(mut p: Parser, node: NodeId) {
+    if !p.track_effects || node.index() >= p.arena.nodes.len() { return }
+    let n = p.arena.nodes[node.index()]
+    p.effects.push(.NodeCreated {
+        node,
+        parent: n.parent,
+        prev: n.prev_sibling,
+        next: n.next_sibling,
+    })
+}
+
+@inline
+priv fn Parser.emit_text_inserted(mut p: Parser, node: NodeId, parent: NodeId, move data: str, merged: bool) {
+    if !p.track_effects || node.index() >= p.arena.nodes.len() { return }
+    let n = p.arena.nodes[node.index()]
+    p.effects.push(.TextInserted {
+        node,
+        parent,
+        prev: n.prev_sibling,
+        next: n.next_sibling,
+        data: move data,
+        merged,
+    })
+}
+
+priv fn Parser.dom_remove_child(mut p: Parser, parent: NodeId, child: NodeId) -> bool {
+    if child.index() >= p.arena.nodes.len() { return false }
+    let prev = p.arena.nodes[child.index()].prev_sibling
+    let next = p.arena.nodes[child.index()].next_sibling
+    let ok = p.arena.remove_child(parent, child)
+    if ok && p.track_effects {
+        p.effects.push(.NodeRemoved { parent, node: child, prev, next })
+    }
+    ok
+}
+
+priv fn Parser.dom_append_child(mut p: Parser, parent: NodeId, child: NodeId) {
+    if child.index() < p.arena.nodes.len() {
+        if p.arena.nodes[child.index()].parent is .Some(old_p) {
+            let _ = p.dom_remove_child(old_p, child)
+        }
+    }
+    p.arena.append_child(parent, child)
+    p.emit_node_created(child)
+}
+
+priv fn Parser.dom_insert_node_at(mut p: Parser, loc: InsertLocation, node_id: NodeId) {
+    if node_id.index() < p.arena.nodes.len() {
+        if p.arena.nodes[node_id.index()].parent is .Some(old_p) {
+            let _ = p.dom_remove_child(old_p, node_id)
+        }
+    }
+    insert_node_at(mut p.arena, loc, node_id)
+    p.emit_node_created(node_id)
+}
+
+priv fn Parser.dom_insert_fresh_node_at(mut p: Parser, loc: InsertLocation, node_id: NodeId) {
+    insert_fresh_node_at(mut p.arena, loc, node_id)
+    p.emit_node_created(node_id)
+}
+
+priv fn Parser.make_create_element_request(
+    p: Parser,
+    intended_parent: NodeId,
+    tag: str,
+    attrs: Vec<Attr>,
+) -> CreateElementRequest {
+    let is_script = tag == "script"
+    CreateElementRequest {
+        intended_parent,
+        ns: .Html,
+        local_name: tag.clone(),
+        attrs: attrs.clone(),
+        is_value: find_attr_value(attrs, "is"),
+        keep_registry_null: has_attr_name(attrs, "customelementregistry"),
+        parsing_template_contents: p.has_template_on_stack(),
+        fragment_context_present: p.is_fragment,
+        form_pointer: p.form_el,
+        scripting_disabled: !p.scripting,
+        is_script,
+        script_kind: if is_script { .Some(.Classic) } else { .None },
+        source_line: p.source_line,
+        will_execute_script_eligible: !p.is_fragment,
+    }
+}
+
+priv fn Parser.insert_handled_node(
+    mut p: Parser,
+    node: NodeId,
+    flags: u16,
+    push_stack: bool,
+) -> NodeId {
+    let loc = p.appropriate_insert_location(.None)
+    let target_parent = insert_location_parent(loc)
+    let skip_insert = node.index() >= p.arena.nodes.len()
+        || p.arena.nodes[node.index()].parent.is_some()
+        || is_inclusive_ancestor(p.arena, node, target_parent)
+        || (target_parent == p.doc_root && !p.is_fragment && doc_has_element_child(p.arena, p.doc_root))
+    if !skip_insert {
+        p.dom_insert_fresh_node_at(loc, node)
+    }
+    if push_stack && node.index() < p.arena.nodes.len() {
+        p.open_stack.push(StackEntry { id: node, ns: .Html, flags })
+    }
+    node
 }
 
 @inline
@@ -2379,48 +2649,53 @@ priv fn insert_node_at(mut arena: Arena, loc: InsertLocation, node_id: NodeId) {
     }
 }
 
-priv fn insert_text_at(mut arena: Arena, loc: InsertLocation, move text: str) {
+priv fn Parser.insert_text_at_loc(mut p: Parser, loc: InsertLocation, move text: str) {
     if text.is_empty() { return }
+    let effect_data = if p.track_effects { text.clone() } else { "" }
     match loc {
         .Append(parent) => {
-            if arena.nodes[parent.index()].last_child is .Some(last) {
+            if p.arena.nodes[parent.index()].last_child is .Some(last) {
                 let idx = last.index()
-                if arena.nodes[idx].kind is .Text(_) {
-                    let prev = std.mem.replace(mut arena.nodes[idx].kind, .Document)
+                if p.arena.nodes[idx].kind is .Text(_) {
+                    let prev = std.mem.replace(mut p.arena.nodes[idx].kind, .Document)
                     match move prev {
                         .Text(existing) => {
                             existing.push(text)
-                            arena.nodes[idx].kind = .Text(move existing)
+                            p.arena.nodes[idx].kind = .Text(move existing)
+                            p.emit_text_inserted(last, parent, move effect_data, true)
                             return
                         }
                         other => {
-                            arena.nodes[idx].kind = move other
+                            p.arena.nodes[idx].kind = move other
                         }
                     }
                 }
             }
-            let tid = arena.alloc(.Text(move text))
-            append_fresh_child(mut arena, parent, tid)
+            let tid = p.arena.alloc(.Text(move text))
+            append_fresh_child(mut p.arena, parent, tid)
+            p.emit_text_inserted(tid, parent, move effect_data, false)
         }
         .Before { parent, ref_child } => {
-            if arena.nodes[ref_child.index()].prev_sibling is .Some(prev_sib) {
+            if p.arena.nodes[ref_child.index()].prev_sibling is .Some(prev_sib) {
                 let idx = prev_sib.index()
-                if arena.nodes[idx].kind is .Text(_) {
-                    let prev = std.mem.replace(mut arena.nodes[idx].kind, .Document)
+                if p.arena.nodes[idx].kind is .Text(_) {
+                    let prev = std.mem.replace(mut p.arena.nodes[idx].kind, .Document)
                     match move prev {
                         .Text(existing) => {
                             existing.push(text)
-                            arena.nodes[idx].kind = .Text(move existing)
+                            p.arena.nodes[idx].kind = .Text(move existing)
+                            p.emit_text_inserted(prev_sib, parent, move effect_data, true)
                             return
                         }
                         other => {
-                            arena.nodes[idx].kind = move other
+                            p.arena.nodes[idx].kind = move other
                         }
                     }
                 }
             }
-            let tid = arena.alloc(.Text(move text))
-            let _ = arena.insert_before(parent, tid, ref_child)
+            let tid = p.arena.alloc(.Text(move text))
+            let _ = p.arena.insert_before(parent, tid, ref_child)
+            p.emit_text_inserted(tid, parent, move effect_data, false)
         }
     }
 }
@@ -2430,7 +2705,7 @@ priv fn Parser.insert_text(mut p: Parser, move text: str) {
     if text.is_empty() { return }
     if !p.foster_parenting {
         let parent = if p.open_stack.is_empty() {
-            ROOT_NODE
+            p.doc_root
         } else {
             let top = p.open_stack[p.open_stack.len() - 1]
             if (top.flags & SF_TEMPLATE) != 0 {
@@ -2439,6 +2714,7 @@ priv fn Parser.insert_text(mut p: Parser, move text: str) {
                 top.id
             }
         }
+        let effect_data = if p.track_effects { text.clone() } else { "" }
         let p_idx = parent.index()
         let prev_last = p.arena.nodes[p_idx].last_child
         if prev_last is .Some(last) {
@@ -2449,6 +2725,7 @@ priv fn Parser.insert_text(mut p: Parser, move text: str) {
                     .Text(existing) => {
                         existing.push(text)
                         p.arena.nodes[idx].kind = .Text(move existing)
+                        p.emit_text_inserted(last, parent, move effect_data, true)
                         return
                     }
                     other => {
@@ -2470,23 +2747,41 @@ priv fn Parser.insert_text(mut p: Parser, move text: str) {
             p.arena.nodes[p_idx].first_child = .Some(tid)
         }
         p.arena.nodes[p_idx].last_child = .Some(tid)
+        p.emit_text_inserted(tid, parent, move effect_data, false)
         return
     }
     let loc = p.appropriate_insert_location(.None)
-    insert_text_at(mut p.arena, loc, move text)
+    p.insert_text_at_loc(loc, move text)
 }
 
 @cold
 priv fn Parser.insert_comment(mut p: Parser, move data: str) {
     let loc = p.appropriate_insert_location(.None)
     let cid = p.arena.alloc(.Comment(move data))
-    insert_fresh_node_at(mut p.arena, loc, cid)
+    p.dom_insert_fresh_node_at(loc, cid)
 }
 
 @cold
 priv fn Parser.insert_comment_at(mut p: Parser, parent: NodeId, move data: str) {
     let cid = p.arena.alloc(.Comment(move data))
     append_fresh_child(mut p.arena, parent, cid)
+    p.emit_node_created(cid)
+}
+
+@cold
+priv fn Parser.insert_pi(mut p: Parser, move target: str, move data: str) {
+    let loc = p.appropriate_insert_location(.None)
+    let pid = p.arena.alloc(.Comment(move data))
+    p.arena.nodes[pid.index()].pi_target = .Some(move target)
+    p.dom_insert_fresh_node_at(loc, pid)
+}
+
+@cold
+priv fn Parser.insert_pi_at(mut p: Parser, parent: NodeId, move target: str, move data: str) {
+    let pid = p.arena.alloc(.Comment(move data))
+    p.arena.nodes[pid.index()].pi_target = .Some(move target)
+    append_fresh_child(mut p.arena, parent, pid)
+    p.emit_node_created(pid)
 }
 
 @inline(never)
@@ -2497,6 +2792,50 @@ priv fn Parser.insert_html_with_flags(
     flags: u16,
     push_stack: bool,
 ) -> NodeId {
+    if p.yield_custom_elements && !p.suppress_ce_yield && is_custom_element_candidate(tag, attrs) {
+        if p.resolved_element.is_none() {
+            let loc = p.appropriate_insert_location(.None)
+            let intended = insert_location_parent(loc)
+            p.pending_yield = .Some(.NeedElement(p.make_create_element_request(intended, tag, attrs)))
+            return p.doc_root
+        }
+        let res = std.mem.replace(mut p.resolved_element, .None)
+        match res {
+            .Some(.Handled { node, will_execute_script: _, ce_state }) => {
+                if node.index() < p.arena.nodes.len() {
+                    if ce_state != 0 {
+                        if p.arena.nodes[node.index()].kind is .Element(el) {
+                            if el.ce_state == 0 {
+                                let updated = el.clone()
+                                updated.ce_state = ce_state
+                                p.arena.nodes[node.index()].kind = .Element(move updated)
+                            }
+                        }
+                    }
+                    if has_attr_name(attrs, "customelementregistry") {
+                        p.arena.nodes[node.index()].parsed_ce_registry_null = true
+                        p.has_ce_registry_null = true
+                    }
+                }
+                let inserted = p.insert_handled_node(node, flags, push_stack)
+                if inserted.index() < p.arena.nodes.len() && p.has_ce_registry_null
+                    && !p.arena.nodes[inserted.index()].parsed_ce_registry_null
+                {
+                    if p.arena.nodes[inserted.index()].parent is .Some(pid)
+                        && p.arena.nodes[pid.index()].parsed_ce_registry_null
+                    {
+                        p.arena.nodes[inserted.index()].parsed_ce_registry_null = true
+                    }
+                }
+                return inserted
+            }
+            .Some(.Dropped) => {
+                return p.doc_root
+            }
+            _ => {}
+        }
+    }
+
     let has_cer = false
     if !attrs.is_empty() {
         for a in attrs {
@@ -2510,7 +2849,7 @@ priv fn Parser.insert_html_with_flags(
     let is_tpl = (flags & SF_TEMPLATE) != 0
     if !p.foster_parenting {
         let parent = if p.open_stack.is_empty() {
-            ROOT_NODE
+            p.doc_root
         } else {
             let top = p.open_stack[p.open_stack.len() - 1]
             if (top.flags & SF_TEMPLATE) != 0 {
@@ -2545,6 +2884,7 @@ priv fn Parser.insert_html_with_flags(
             let frag = p.arena.create_document_fragment()
             p.arena.nodes[nid.index()].template_content = .Some(frag)
         }
+        p.emit_node_created(nid)
         if push_stack {
             p.open_stack.push(StackEntry { id: nid, ns: .Html, flags })
         }
@@ -2561,7 +2901,7 @@ priv fn Parser.insert_html_with_flags(
         let frag = p.arena.create_document_fragment()
         p.arena.nodes[nid.index()].template_content = .Some(frag)
     }
-    insert_fresh_node_at(mut p.arena, loc, nid)
+    p.dom_insert_fresh_node_at(loc, nid)
     if has_cer {
         p.arena.nodes[nid.index()].parsed_ce_registry_null = true
     } else if p.has_ce_registry_null {
@@ -2626,7 +2966,7 @@ priv fn Parser.insert_element_ns(
         r#namespace: ns_uri.clone(),
         namespace_uri: move ns_uri,
     }))
-    insert_fresh_node_at(mut p.arena, loc, nid)
+    p.dom_insert_fresh_node_at(loc, nid)
     if p.has_ce_registry_null {
         if p.arena.nodes[nid.index()].parent is .Some(pid) && p.arena.nodes[pid.index()].parsed_ce_registry_null {
             p.arena.nodes[nid.index()].parsed_ce_registry_null = true
@@ -2710,6 +3050,7 @@ priv fn Parser.reconstruct_afe(mut p: Parser) {
                 let tag = el.tag.clone()
                 let attrs = el.attrs.clone()
                 let new_id = p.insert_html_element(move tag, move attrs)
+                if p.pending_yield.is_some() { return }
                 p.afe[idx] = .Element(new_id)
             }
         }
@@ -2931,6 +3272,14 @@ priv fn Parser.merge_missing_attrs(mut p: Parser, target: NodeId, attrs: Vec<Att
         for a in attrs {
             if !has_attr_name(updated.attrs, a.name) {
                 updated.attrs.push(a.clone())
+                if p.track_effects {
+                    p.effects.push(.AttrAppended {
+                        element: target,
+                        name: a.name.clone(),
+                        value: a.value.clone(),
+                        r#namespace: a.r#namespace.clone(),
+                    })
+                }
             }
         }
         p.arena.nodes[idx].kind = .Element(move updated)
@@ -3032,7 +3381,7 @@ priv fn Parser.run_adoption_agency(mut p: Parser, subject: str) {
         let common_ancestor = if fmt_stack_idx > 0 {
             p.open_stack[fmt_stack_idx - 1].id
         } else {
-            ROOT_NODE
+            p.doc_root
         }
 
         // Bookmark sits immediately after fmt_afe_idx in AFE
@@ -3075,16 +3424,13 @@ priv fn Parser.run_adoption_agency(mut p: Parser, subject: str) {
                 bookmark = n_afe_idx + 1
             }
 
-            if p.arena.nodes[last_node.index()].parent is .Some(old_p) {
-                let _ = p.arena.remove_child(old_p, last_node)
-            }
-            p.arena.append_child(new_node_id, last_node)
+            p.dom_append_child(new_node_id, last_node)
             last_node = new_node_id
         }
 
         // Step 4.14: insert last_node at appropriate place with override_target = common_ancestor
         let loc = p.appropriate_insert_location(.Some(common_ancestor))
-        insert_node_at(mut p.arena, loc, last_node)
+        p.dom_insert_node_at(loc, last_node)
 
         // Step 4.15: create new element for fmt_id, adopt children of fb_id, append to fb_id
         let new_fmt_id = match p.arena.nodes[fmt_id.index()].kind {
@@ -3093,9 +3439,9 @@ priv fn Parser.run_adoption_agency(mut p: Parser, subject: str) {
         }
         let fb_kids = p.arena.children_ids(fb_id)
         for kid in fb_kids {
-            p.arena.append_child(new_fmt_id, kid)
+            p.dom_append_child(new_fmt_id, kid)
         }
-        p.arena.append_child(fb_id, new_fmt_id)
+        p.dom_append_child(fb_id, new_fmt_id)
 
         // Step 4.16: remove fmt_id from AFE and insert new_fmt_id at bookmark
         remove_afe_at(mut p.afe, fmt_afe_idx)
@@ -3161,7 +3507,8 @@ priv fn Parser.dispatch_html_mode(mut p: Parser, mut tok: Token) {
     while steps < 32 {
         steps += 1
         let cur_mode = p.mode
-        if !p.process_in_mode(cur_mode, mut tok) { break }
+        let reprocess = p.process_in_mode(cur_mode, mut tok)
+        if p.pending_yield.is_some() || !reprocess { break }
     }
 }
 
@@ -3194,7 +3541,28 @@ priv fn Parser.process_foreign(mut p: Parser, mut tok: Token) -> bool {
             .Some(e) => e.ns
             .None => Ns.Html
         }
-        let _ = p.insert_element_ns(move name, move attrs, cur_ns, !self_closing)
+        let is_svg_script = cur_ns == .Svg && eq_ignore_ascii_case(name, "script")
+        let nid = p.insert_element_ns(move name, move attrs, cur_ns, !self_closing)
+        if is_svg_script {
+            if p.track_effects {
+                p.effects.push(.ScriptState {
+                    node: nid,
+                    parser_document: p.doc_root,
+                    intended_document: .None,
+                    already_started: p.is_fragment,
+                    force_async: false,
+                })
+            }
+            if self_closing && p.yield_scripts {
+                p.pending_yield = .Some(.RunScript(ScriptRequest {
+                    script_node: nid,
+                    kind: .Svg,
+                    in_template_contents: p.has_template_on_stack(),
+                    from_document_write: p.in_inserted_input,
+                    source_line: p.source_line,
+                }))
+            }
+        }
         return false
     }
     match tok {
@@ -3223,6 +3591,11 @@ priv fn Parser.process_foreign(mut p: Parser, mut tok: Token) -> bool {
             p.insert_comment(take_comment(mut tok))
             false
         }
+        .Pi { .. } => {
+            let (target, data) = take_pi(mut tok)
+            p.insert_pi(move target, move data)
+            false
+        }
         .Doctype { .. } | .Eof | .StartTag { .. } => false
         .EndTag(name) => {
             if name == "br" || name == "p" {
@@ -3241,7 +3614,18 @@ priv fn Parser.process_foreign(mut p: Parser, mut tok: Token) -> bool {
                 }
                 if p.arena.tag_of(e.id) is .Some(t) {
                     if eq_ignore_ascii_case(t, name) {
+                        let is_svg_script = e.ns == .Svg && eq_ignore_ascii_case(t, "script")
+                        let script_id = e.id
                         p.open_stack.truncate(k)
+                        if is_svg_script && p.yield_scripts {
+                            p.pending_yield = .Some(.RunScript(ScriptRequest {
+                                script_node: script_id,
+                                kind: .Svg,
+                                in_template_contents: p.has_template_on_stack(),
+                                from_document_write: p.in_inserted_input,
+                                source_line: p.source_line,
+                            }))
+                        }
                         return false
                     }
                 }
@@ -3256,7 +3640,12 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
         .Initial => match tok {
             .Chars { .. } if tok_is_all_ws(tok) => false
             .Comment(_) => {
-                p.insert_comment_at(ROOT_NODE, take_comment(mut tok))
+                p.insert_comment_at(p.doc_root, take_comment(mut tok))
+                false
+            }
+            .Pi { .. } => {
+                let (target, data) = take_pi(mut tok)
+                p.insert_pi_at(p.doc_root, move target, move data)
                 false
             }
             .Doctype { name, has_public, has_system, force_quirks } => {
@@ -3274,13 +3663,20 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
                 p.arena.quirks_mode = p.quirks_mode
                 let dt_name = name ?? ""
                 let dt_id = p.arena.create_doctype(dt_name, public_id, system_id)
-                append_fresh_child(mut p.arena, ROOT_NODE, dt_id)
+                append_fresh_child(mut p.arena, p.doc_root, dt_id)
+                p.emit_node_created(dt_id)
+                if p.track_effects {
+                    p.effects.push(.QuirksMode { quirks: p.quirks_mode })
+                }
                 p.mode = .BeforeHtml
                 false
             }
             _ => {
                 p.quirks_mode = true
                 p.arena.quirks_mode = true
+                if p.track_effects {
+                    p.effects.push(.QuirksMode { quirks: true })
+                }
                 p.mode = .BeforeHtml
                 true
             }
@@ -3289,12 +3685,18 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
         .BeforeHtml => match tok {
             .Doctype { .. } => false
             .Comment(_) => {
-                p.insert_comment_at(ROOT_NODE, take_comment(mut tok))
+                p.insert_comment_at(p.doc_root, take_comment(mut tok))
+                false
+            }
+            .Pi { .. } => {
+                let (target, data) = take_pi(mut tok)
+                p.insert_pi_at(p.doc_root, move target, move data)
                 false
             }
             .Chars { .. } if tok_is_all_ws(tok) => false
             .StartTag { name, .. } if name == "html" => {
                 let _ = p.insert_html_element("html", take_start_tag_attrs(mut tok))
+                if p.pending_yield.is_some() { return false }
                 p.mode = .BeforeHead
                 false
             }
@@ -3320,10 +3722,16 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
                 p.insert_comment(take_comment(mut tok))
                 false
             }
+            .Pi { .. } => {
+                let (target, data) = take_pi(mut tok)
+                p.insert_pi(move target, move data)
+                false
+            }
             .Doctype { .. } => false
             .StartTag { name, .. } if name == "html" => p.process_in_mode(.InBody, mut tok)
             .StartTag { name, .. } if name == "head" => {
                 let hid = p.insert_html_element("head", take_start_tag_attrs(mut tok))
+                if p.pending_yield.is_some() { return false }
                 p.head_el = .Some(hid)
                 p.mode = .InHead
                 false
@@ -3361,6 +3769,7 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
                 }
                 if name == "title" {
                     let _ = p.insert_html_element("title", move attrs)
+                    if p.pending_yield.is_some() { return false }
                     p.tok.state = .Rcdata("title")
                     p.original_mode = p.mode
                     p.mode = .Text
@@ -3369,6 +3778,7 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
                 if name == "noframes" || name == "style" {
                     let raw_tag = name.clone()
                     let _ = p.insert_html_element(move name, move attrs)
+                    if p.pending_yield.is_some() { return false }
                     p.tok.state = .Rawtext(move raw_tag)
                     p.original_mode = p.mode
                     p.mode = .Text
@@ -3376,6 +3786,7 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
                 }
                 if name == "noscript" {
                     let _ = p.insert_html_element("noscript", move attrs)
+                    if p.pending_yield.is_some() { return false }
                     if p.scripting {
                         p.tok.state = .Rawtext("noscript")
                         p.original_mode = p.mode
@@ -3386,7 +3797,17 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
                     return false
                 }
                 if name == "script" {
-                    let _ = p.insert_html_element("script", move attrs)
+                    let sid = p.insert_html_element("script", move attrs)
+                    if p.pending_yield.is_some() { return false }
+                    if p.track_effects {
+                        p.effects.push(.ScriptState {
+                            node: sid,
+                            parser_document: p.doc_root,
+                            intended_document: .None,
+                            already_started: p.is_fragment,
+                            force_async: false,
+                        })
+                    }
                     p.tok.state = .ScriptData
                     p.tok.script_substate = 0
                     p.original_mode = p.mode
@@ -3404,6 +3825,7 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
                     let serializable = false
                     let slot_manual = false
                     let ce_registry_null = false
+                    let ref_target: Option<str> = .None
                     if shadow_open.is_some() {
                         for a in attrs {
                             if a.name == "shadowrootdelegatesfocus" { delegates_focus = true }
@@ -3411,22 +3833,96 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
                             else if a.name == "shadowrootserializable" { serializable = true }
                             else if a.name == "shadowrootslotassignment" && eq_ignore_ascii_case(a.value, "manual") { slot_manual = true }
                             else if a.name == "shadowrootcustomelementregistry" { ce_registry_null = true }
+                            else if a.name == "shadowrootreferencetarget" { ref_target = .Some(a.value.clone()) }
                         }
                     }
-                    let tpl_id = p.insert_html_element("template", move attrs)
-                    if shadow_open is .Some(open) {
-                        if p.arena.nodes[tpl_id.index()].parent is .Some(host_id) {
-                            if can_attach_shadow(p.arena, host_id) {
-                                p.declarative_shadows.push(DeclarativeShadow {
-                                    tpl_id,
-                                    host_id,
-                                    open,
-                                    delegates_focus,
-                                    clonable,
-                                    serializable,
-                                    slot_manual,
-                                    ce_registry_null,
-                                })
+                    let host_is_root = p.open_stack.len() <= 1
+                    let tpl_from_host: Option<NodeId> = .None
+                    let tpl_dropped = false
+                    if p.yield_custom_elements && !p.suppress_ce_yield && has_attr_name(attrs, "is") {
+                        if p.resolved_element.is_none() {
+                            let loc = p.appropriate_insert_location(.None)
+                            let intended = insert_location_parent(loc)
+                            p.pending_yield = .Some(.NeedElement(p.make_create_element_request(intended, "template", attrs)))
+                            return false
+                        }
+                        let res = std.mem.replace(mut p.resolved_element, .None)
+                        match res {
+                            .Some(.Handled { node, .. }) => {
+                                tpl_from_host = .Some(node)
+                            }
+                            .Some(.Dropped) => {
+                                tpl_dropped = true
+                            }
+                            _ => {}
+                        }
+                    }
+                    if tpl_dropped {
+                        return false
+                    }
+                    let loc = p.appropriate_insert_location(.None)
+                    let target_parent = insert_location_parent(loc)
+                    let host_eligible = !host_is_root
+                        && !p.foster_parenting
+                        && can_attach_shadow(p.arena, target_parent)
+                        && (match tpl_from_host {
+                            .Some(nid) => nid.index() < p.arena.nodes.len() && p.arena.nodes[nid.index()].parent.is_none()
+                            .None => true
+                        })
+                    let tpl_flags = SF_SPECIAL | SF_SCOPE_BOUNDARY | SF_TABLE_SCOPE | SF_TEMPLATE
+                    if shadow_open is .Some(open) && host_eligible {
+                        // Start-tag DSD attachment: template is NOT inserted into the live DOM tree.
+                        let tpl_id = match tpl_from_host {
+                            .Some(nid) => nid
+                            .None => p.arena.alloc(.Element(ElementData {
+                                tag: "template",
+                                attrs: move attrs,
+                                r#namespace: "",
+                                namespace_uri: HTML_NS,
+                            }))
+                        }
+                        let sr = p.arena.create_document_fragment()
+                        let _ = attach_shadow_fragment(mut p.arena, target_parent, sr, open)
+                        p.arena.nodes[sr.index()].shadow_delegates_focus = delegates_focus
+                        p.arena.nodes[sr.index()].shadow_clonable = clonable
+                        p.arena.nodes[sr.index()].shadow_serializable = serializable
+                        p.arena.nodes[sr.index()].shadow_declarative = true
+                        p.arena.nodes[sr.index()].shadow_slot_manual = slot_manual
+                        p.arena.nodes[sr.index()].shadow_custom_element_registry_null = ce_registry_null
+                        p.arena.nodes[sr.index()].shadow_reference_target = ref_target.clone()
+                        if ce_registry_null {
+                            p.arena.nodes[sr.index()].parsed_ce_registry_null = true
+                            p.has_ce_registry_null = true
+                        }
+                        p.arena.nodes[tpl_id.index()].template_content = .Some(sr)
+                        p.open_stack.push(StackEntry { id: tpl_id, ns: .Html, flags: tpl_flags })
+                        if p.track_effects {
+                            p.effects.push(.DeclarativeShadowAttached {
+                                host: target_parent,
+                                shadow: sr,
+                                template: tpl_id,
+                                open,
+                                delegates_focus,
+                                clonable,
+                                serializable,
+                                slot_manual,
+                                registry_null: ce_registry_null,
+                                reference_target: ref_target,
+                            })
+                        }
+                    } else {
+                        match tpl_from_host {
+                            .Some(nid) => {
+                                if nid.index() < p.arena.nodes.len() {
+                                    if p.arena.nodes[nid.index()].template_content.is_none() {
+                                        let frag = p.arena.create_document_fragment()
+                                        p.arena.nodes[nid.index()].template_content = .Some(frag)
+                                    }
+                                    let _ = p.insert_handled_node(nid, tpl_flags, true)
+                                }
+                            }
+                            .None => {
+                                let _ = p.insert_html_with_flags("template", move attrs, tpl_flags, true)
                             }
                         }
                     }
@@ -3452,6 +3948,11 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
                 }
                 .Comment(_) => {
                     p.insert_comment(take_comment(mut tok))
+                    false
+                }
+                .Pi { .. } => {
+                    let (target, data) = take_pi(mut tok)
+                    p.insert_pi(move target, move data)
                     false
                 }
                 .Doctype { .. } => false
@@ -3496,7 +3997,7 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
                 false
             }
             .Chars { .. } if tok_is_all_ws(tok) => p.process_in_mode(.InHead, mut tok)
-            .Comment(_) => p.process_in_mode(.InHead, mut tok)
+            .Comment(_) | .Pi { .. } => p.process_in_mode(.InHead, mut tok)
             .StartTag { name, .. } if name == "basefont" || name == "bgsound"
                 || name == "link" || name == "meta" || name == "noframes" || name == "style" =>
                 p.process_in_mode(.InHead, mut tok)
@@ -3523,12 +4024,14 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
                 }
                 if name == "body" {
                     let _ = p.insert_html_element("body", move attrs)
+                    if p.pending_yield.is_some() { return false }
                     p.frameset_ok = false
                     p.mode = .InBody
                     return false
                 }
                 if name == "frameset" {
                     let _ = p.insert_html_element("frameset", move attrs)
+                    if p.pending_yield.is_some() { return false }
                     p.mode = .InFrameset
                     return false
                 }
@@ -3558,6 +4061,11 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
                 }
                 .Comment(_) => {
                     p.insert_comment(take_comment(mut tok))
+                    false
+                }
+                .Pi { .. } => {
+                    let (target, data) = take_pi(mut tok)
+                    p.insert_pi(move target, move data)
                     false
                 }
                 .Doctype { .. } => false
@@ -3593,8 +4101,25 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
                 true
             }
             .EndTag(_) => {
+                let script_opt: Option<NodeId> = if p.yield_scripts {
+                    match p.current_entry() {
+                        .Some(top) if p.is_html_tag(top, "script") => .Some(top.id)
+                        _ => .None
+                    }
+                } else {
+                    .None
+                }
                 p.pop_open()
                 p.mode = p.original_mode
+                if script_opt is .Some(script_node) {
+                    p.pending_yield = .Some(.RunScript(ScriptRequest {
+                        script_node,
+                        kind: .Classic,
+                        in_template_contents: p.has_template_on_stack(),
+                        from_document_write: p.in_inserted_input,
+                        source_line: p.source_line,
+                    }))
+                }
                 false
             }
             _ => false
@@ -3637,7 +4162,7 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
                         p.foster_parenting = prev_foster
                     } else {
                         let loc = InsertLocation.Append(p.resolve_template_parent(p.current_node()))
-                        insert_text_at(mut p.arena, loc, move pending)
+                        p.insert_text_at_loc(loc, move pending)
                     }
                 }
                 p.mode = p.original_mode
@@ -3689,6 +4214,11 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
                 p.insert_comment(take_comment(mut tok))
                 false
             }
+            .Pi { .. } => {
+                let (target, data) = take_pi(mut tok)
+                p.insert_pi(move target, move data)
+                false
+            }
             .Doctype { .. } => false
             .StartTag { name, .. } if name == "html" => p.process_in_mode(.InBody, mut tok)
             .StartTag { name, .. } if name == "col" => {
@@ -3717,6 +4247,7 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
             .StartTag { name, .. } if name == "tr" => {
                 p.clear_stack_to_table_body_context()
                 let _ = p.insert_html_with_flags("tr", take_start_tag_attrs(mut tok), SF_SPECIAL | SF_FOSTER_TARGET, true)
+                if p.pending_yield.is_some() { return false }
                 p.mode = .InRow
                 false
             }
@@ -3768,6 +4299,7 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
                 let (tname, tattrs, _) = take_start_tag(mut tok)
                 p.clear_stack_to_table_row_context()
                 let _ = p.insert_html_with_flags(move tname, move tattrs, SF_SPECIAL | SF_SCOPE_BOUNDARY, true)
+                if p.pending_yield.is_some() { return false }
                 p.mode = .InCell
                 p.afe.push(.Marker)
                 false
@@ -3865,8 +4397,14 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
         .AfterBody => match tok {
             .Chars { .. } if tok_is_all_ws(tok) => p.process_in_mode(.InBody, mut tok)
             .Comment(_) => {
-                let target = if p.open_stack.is_empty() { ROOT_NODE } else { p.open_stack[0].id }
+                let target = if p.open_stack.is_empty() { p.doc_root } else { p.open_stack[0].id }
                 p.insert_comment_at(target, take_comment(mut tok))
+                false
+            }
+            .Pi { .. } => {
+                let target = if p.open_stack.is_empty() { p.doc_root } else { p.open_stack[0].id }
+                let (pi_t, pi_d) = take_pi(mut tok)
+                p.insert_pi_at(target, move pi_t, move pi_d)
                 false
             }
             .Doctype { .. } => false
@@ -3892,6 +4430,11 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
             }
             .Comment(_) => {
                 p.insert_comment(take_comment(mut tok))
+                false
+            }
+            .Pi { .. } => {
+                let (pi_t, pi_d) = take_pi(mut tok)
+                p.insert_pi(move pi_t, move pi_d)
                 false
             }
             .Doctype { .. } | .Eof => false
@@ -3926,6 +4469,11 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
                 p.insert_comment(take_comment(mut tok))
                 false
             }
+            .Pi { .. } => {
+                let (pi_t, pi_d) = take_pi(mut tok)
+                p.insert_pi(move pi_t, move pi_d)
+                false
+            }
             .Doctype { .. } | .Eof => false
             .StartTag { name, .. } if name == "html" => p.process_in_mode(.InBody, mut tok)
             .EndTag(name) if name == "html" => {
@@ -3938,7 +4486,12 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
 
         .AfterAfterBody => match tok {
             .Comment(_) => {
-                p.insert_comment_at(ROOT_NODE, take_comment(mut tok))
+                p.insert_comment_at(p.doc_root, take_comment(mut tok))
+                false
+            }
+            .Pi { .. } => {
+                let (pi_t, pi_d) = take_pi(mut tok)
+                p.insert_pi_at(p.doc_root, move pi_t, move pi_d)
                 false
             }
             .Doctype { .. } | .Eof => false
@@ -3952,7 +4505,12 @@ priv fn Parser.process_in_mode(mut p: Parser, mode: Mode, mut tok: Token) -> boo
 
         .AfterAfterFrameset => match tok {
             .Comment(_) => {
-                p.insert_comment_at(ROOT_NODE, take_comment(mut tok))
+                p.insert_comment_at(p.doc_root, take_comment(mut tok))
+                false
+            }
+            .Pi { .. } => {
+                let (pi_t, pi_d) = take_pi(mut tok)
+                p.insert_pi_at(p.doc_root, move pi_t, move pi_d)
                 false
             }
             .Doctype { .. } | .Eof => false
@@ -3970,14 +4528,16 @@ priv fn Parser.process_in_table(mut p: Parser, mut tok: Token) -> bool {
         match name {
             "caption" => {
                 p.clear_stack_to_table_context()
-                p.afe.push(.Marker)
                 let _ = p.insert_html_element("caption", move attrs)
+                if p.pending_yield.is_some() { return false }
+                p.afe.push(.Marker)
                 p.mode = .InCaption
                 return false
             }
             "colgroup" => {
                 p.clear_stack_to_table_context()
                 let _ = p.insert_html_element("colgroup", move attrs)
+                if p.pending_yield.is_some() { return false }
                 p.mode = .InColumnGroup
                 return false
             }
@@ -3991,6 +4551,7 @@ priv fn Parser.process_in_table(mut p: Parser, mut tok: Token) -> bool {
             "thead" | "tbody" | "tfoot" => {
                 p.clear_stack_to_table_context()
                 let _ = p.insert_html_element(move name, move attrs)
+                if p.pending_yield.is_some() { return false }
                 p.mode = .InTableBody
                 return false
             }
@@ -4029,6 +4590,7 @@ priv fn Parser.process_in_table(mut p: Parser, mut tok: Token) -> bool {
             "form" => {
                 if p.form_el.is_some() { return false }
                 let fid = p.insert_html_void("form", move attrs)
+                if p.pending_yield.is_some() { return false }
                 p.form_el = .Some(fid)
                 return false
             }
@@ -4061,6 +4623,11 @@ priv fn Parser.process_in_table(mut p: Parser, mut tok: Token) -> bool {
         }
         .Comment(_) => {
             p.insert_comment(take_comment(mut tok))
+            false
+        }
+        .Pi { .. } => {
+            let (pi_t, pi_d) = take_pi(mut tok)
+            p.insert_pi(move pi_t, move pi_d)
             false
         }
         .Doctype { .. } | .StartTag { .. } => false
@@ -4170,6 +4737,11 @@ priv fn Parser.process_in_select(mut p: Parser, mut tok: Token) -> bool {
             p.insert_comment(take_comment(mut tok))
             false
         }
+        .Pi { .. } => {
+            let (pi_t, pi_d) = take_pi(mut tok)
+            p.insert_pi(move pi_t, move pi_d)
+            false
+        }
         .Doctype { .. } | .StartTag { .. } => false
         .Eof => p.process_in_mode(.InBody, mut tok)
         .EndTag(name) => {
@@ -4216,7 +4788,7 @@ priv fn Parser.replace_template_mode(mut p: Parser, next: Mode) {
 @cold
 priv fn Parser.process_in_template(mut p: Parser, mut tok: Token) -> bool {
     match tok {
-        .Chars { .. } | .Comment(_) | .Doctype { .. } => p.process_in_mode(.InBody, mut tok)
+        .Chars { .. } | .Comment(_) | .Pi { .. } | .Doctype { .. } => p.process_in_mode(.InBody, mut tok)
         .StartTag { name, .. } => {
             if is_head_allowed_tag(name) {
                 return p.process_in_mode(.InHead, mut tok)
@@ -4323,13 +4895,17 @@ priv fn Parser.process_in_body_start_tag(
                 p.remove_from_open_stack(old_id)
             }
             p.reconstruct_afe()
+            if p.pending_yield.is_some() { return }
             let aid = p.insert_html_with_flags("a", move attrs, 0, true)
+            if p.pending_yield.is_some() { return }
             p.push_afe_noahs_ark(aid)
         }
         "b" | "big" | "code" | "em" | "font" | "i" | "s" | "small" | "strike" | "strong"
         | "tt" | "u" => {
             p.reconstruct_afe()
+            if p.pending_yield.is_some() { return }
             let fid = p.insert_html_with_flags(move name, move attrs, 0, true)
+            if p.pending_yield.is_some() { return }
             p.push_afe_noahs_ark(fid)
         }
         "button" => {
@@ -4338,11 +4914,14 @@ priv fn Parser.process_in_body_start_tag(
                 p.pop_until_html_tag("button")
             }
             p.reconstruct_afe()
+            if p.pending_yield.is_some() { return }
             let _ = p.insert_html_with_flags("button", move attrs, SF_SPECIAL | SF_BUTTON, true)
+            if p.pending_yield.is_some() { return }
             p.frameset_ok = false
         }
         "input" => {
             p.reconstruct_afe()
+            if p.pending_yield.is_some() { return }
             let is_hidden = for a in attrs {
                 if a.name == "type" && eq_ignore_ascii_case(a.value, "hidden") {
                     break true
@@ -4351,13 +4930,16 @@ priv fn Parser.process_in_body_start_tag(
                 false
             }
             let _ = p.insert_html_with_flags("input", move attrs, 0, false)
+            if p.pending_yield.is_some() { return }
             if !is_hidden {
                 p.frameset_ok = false
             }
         }
         "area" | "br" | "embed" | "img" | "keygen" | "wbr" => {
             p.reconstruct_afe()
+            if p.pending_yield.is_some() { return }
             let _ = p.insert_html_with_flags(move name, move attrs, 0, false)
+            if p.pending_yield.is_some() { return }
             p.frameset_ok = false
         }
         "table" => {
@@ -4370,6 +4952,7 @@ priv fn Parser.process_in_body_start_tag(
                 SF_SPECIAL | SF_SCOPE_BOUNDARY | SF_TABLE_SCOPE | SF_FOSTER_TARGET,
                 true,
             )
+            if p.pending_yield.is_some() { return }
             p.frameset_ok = false
             p.mode = .InTable
         }
@@ -4380,21 +4963,25 @@ priv fn Parser.process_in_body_start_tag(
         }
         "svg" => {
             p.reconstruct_afe()
+            if p.pending_yield.is_some() { return }
             let _ = p.insert_element_ns("svg", move attrs, .Svg, !self_closing)
         }
         "math" => {
             p.reconstruct_afe()
+            if p.pending_yield.is_some() { return }
             let _ = p.insert_element_ns("math", move attrs, .MathMl, !self_closing)
         }
         "form" => {
             if p.form_el.is_some() { return }
             if p.has_p_in_button_scope() { p.close_p_element() }
             let fid = p.insert_html_with_flags("form", move attrs, SF_SPECIAL, true)
+            if p.pending_yield.is_some() { return }
             p.form_el = .Some(fid)
         }
         "pre" | "listing" => {
             if p.has_p_in_button_scope() { p.close_p_element() }
             let _ = p.insert_html_with_flags(move name, move attrs, SF_SPECIAL, true)
+            if p.pending_yield.is_some() { return }
             p.skip_next_lf = true
             p.frameset_ok = false
         }
@@ -4443,37 +5030,53 @@ priv fn Parser.process_in_body_start_tag(
             {
                 return
             }
+            if p.yield_custom_elements && !p.suppress_ce_yield && has_attr_name(attrs, "is")
+                && p.resolved_element.is_none()
+            {
+                let intended = p.open_stack[0].id
+                p.pending_yield = .Some(.NeedElement(p.make_create_element_request(intended, "frameset", attrs)))
+                return
+            }
             let body_id = p.open_stack[1].id
             if p.arena.nodes[body_id.index()].parent is .Some(bp) {
-                let _ = p.arena.remove_child(bp, body_id)
+                let _ = p.dom_remove_child(bp, body_id)
             }
             p.open_stack.truncate(1)
             let _ = p.insert_html_with_flags("frameset", move attrs, SF_SPECIAL, true)
+            if p.pending_yield.is_some() { return }
             p.mode = .InFrameset
         }
         "plaintext" => {
             if p.has_p_in_button_scope() { p.close_p_element() }
             let _ = p.insert_html_with_flags("plaintext", move attrs, SF_SPECIAL, true)
+            if p.pending_yield.is_some() { return }
             p.tok.state = .Plaintext
         }
         "nobr" => {
             p.reconstruct_afe()
+            if p.pending_yield.is_some() { return }
             if p.has_in_scope("nobr") {
                 p.run_adoption_agency("nobr")
                 p.reconstruct_afe()
+                if p.pending_yield.is_some() { return }
             }
             let nid = p.insert_html_with_flags("nobr", move attrs, 0, true)
+            if p.pending_yield.is_some() { return }
             p.push_afe_noahs_ark(nid)
         }
         "applet" | "marquee" | "object" => {
             p.reconstruct_afe()
+            if p.pending_yield.is_some() { return }
             let _ = p.insert_html_with_flags(move name, move attrs, SF_SPECIAL | SF_SCOPE_BOUNDARY, true)
+            if p.pending_yield.is_some() { return }
             p.afe.push(.Marker)
             p.frameset_ok = false
         }
         "image" => {
             p.reconstruct_afe()
+            if p.pending_yield.is_some() { return }
             let _ = p.insert_html_with_flags("img", move attrs, 0, false)
+            if p.pending_yield.is_some() { return }
             p.frameset_ok = false
         }
         "param" | "source" | "track" => {
@@ -4482,10 +5085,12 @@ priv fn Parser.process_in_body_start_tag(
         "hr" => {
             if p.has_p_in_button_scope() { p.close_p_element() }
             let _ = p.insert_html_with_flags("hr", move attrs, 0, false)
+            if p.pending_yield.is_some() { return }
             p.frameset_ok = false
         }
         "textarea" => {
             let _ = p.insert_html_with_flags("textarea", move attrs, SF_SPECIAL, true)
+            if p.pending_yield.is_some() { return }
             p.skip_next_lf = true
             p.tok.state = .Rcdata("textarea")
             p.original_mode = p.mode
@@ -4495,21 +5100,25 @@ priv fn Parser.process_in_body_start_tag(
         "xmp" => {
             if p.has_p_in_button_scope() { p.close_p_element() }
             p.reconstruct_afe()
-            p.frameset_ok = false
+            if p.pending_yield.is_some() { return }
             let _ = p.insert_html_with_flags("xmp", move attrs, SF_SPECIAL, true)
+            if p.pending_yield.is_some() { return }
+            p.frameset_ok = false
             p.tok.state = .Rawtext("xmp")
             p.original_mode = p.mode
             p.mode = .Text
         }
         "iframe" => {
-            p.frameset_ok = false
             let _ = p.insert_html_with_flags("iframe", move attrs, SF_SPECIAL, true)
+            if p.pending_yield.is_some() { return }
+            p.frameset_ok = false
             p.tok.state = .Rawtext("iframe")
             p.original_mode = p.mode
             p.mode = .Text
         }
         "noembed" => {
             let _ = p.insert_html_with_flags("noembed", move attrs, SF_SPECIAL, true)
+            if p.pending_yield.is_some() { return }
             p.tok.state = .Rawtext("noembed")
             p.original_mode = p.mode
             p.mode = .Text
@@ -4517,17 +5126,21 @@ priv fn Parser.process_in_body_start_tag(
         "noscript" => {
             if p.scripting {
                 let _ = p.insert_html_with_flags("noscript", move attrs, SF_SPECIAL, true)
+                if p.pending_yield.is_some() { return }
                 p.tok.state = .Rawtext("noscript")
                 p.original_mode = p.mode
                 p.mode = .Text
                 return
             }
             p.reconstruct_afe()
+            if p.pending_yield.is_some() { return }
             let _ = p.insert_html_with_flags("noscript", move attrs, SF_SPECIAL, true)
         }
         "select" => {
             p.reconstruct_afe()
+            if p.pending_yield.is_some() { return }
             let _ = p.insert_html_with_flags("select", move attrs, SF_SPECIAL | SF_SCOPE_BOUNDARY, true)
+            if p.pending_yield.is_some() { return }
             p.frameset_ok = false
             if p.mode is .InTable | .InCaption | .InTableBody | .InRow | .InCell {
                 p.mode = .InSelectInTable
@@ -4540,6 +5153,7 @@ priv fn Parser.process_in_body_start_tag(
                 p.pop_open()
             }
             p.reconstruct_afe()
+            if p.pending_yield.is_some() { return }
             let _ = p.insert_html_with_flags(move name, move attrs, SF_IMPLIED_END, true)
         }
         "rb" | "rtc" => {
@@ -4557,12 +5171,14 @@ priv fn Parser.process_in_body_start_tag(
         "selectedcontent" => {
             p.has_selectedcontent = true
             p.reconstruct_afe()
+            if p.pending_yield.is_some() { return }
             let _ = p.insert_html_with_flags("selectedcontent", move attrs, 0, true)
         }
         "caption" | "col" | "colgroup" | "frame" | "head" | "tbody" | "td" | "tfoot"
         | "th" | "thead" | "tr" => {}
         _ => {
             p.reconstruct_afe()
+            if p.pending_yield.is_some() { return }
             let _ = p.insert_html_with_flags(move name, move attrs, 0, true)
         }
     }
@@ -4685,6 +5301,7 @@ priv fn Parser.process_in_body(mut p: Parser, mut tok: Token) -> bool {
                 let clean = strip_nuls(s)
                 if clean.is_empty() { return false }
                 p.reconstruct_afe()
+                if p.pending_yield.is_some() { return false }
                 if p.frameset_ok && !is_all_html_ws(clean) {
                     p.frameset_ok = false
                 }
@@ -4692,6 +5309,7 @@ priv fn Parser.process_in_body(mut p: Parser, mut tok: Token) -> bool {
             } else {
                 if s.is_empty() { return false }
                 p.reconstruct_afe()
+                if p.pending_yield.is_some() { return false }
                 if p.frameset_ok && !is_all_html_ws(s) {
                     p.frameset_ok = false
                 }
@@ -4701,6 +5319,11 @@ priv fn Parser.process_in_body(mut p: Parser, mut tok: Token) -> bool {
         }
         .Comment(_) => {
             p.insert_comment(take_comment(mut tok))
+            false
+        }
+        .Pi { .. } => {
+            let (pi_t, pi_d) = take_pi(mut tok)
+            p.insert_pi(move pi_t, move pi_d)
             false
         }
         .Doctype { .. } | .StartTag { .. } => false
@@ -4719,11 +5342,21 @@ priv fn Parser.dispatch_single(mut p: Parser, move raw_tok: Token) {
     let steps: u64 = 0
     while steps < 32 {
         steps += 1
+        let need_save = p.yield_custom_elements && (tok is .StartTag { .. } || !p.afe.is_empty())
+        let saved: Option<Token> = if need_save { .Some(tok.clone()) } else { .None }
         let reprocess = if p.should_use_foreign_rules(tok) {
             p.process_foreign(mut tok)
         } else {
             let cur_mode = p.mode
             p.process_in_mode(cur_mode, mut tok)
+        }
+        if p.pending_yield.is_some() {
+            if p.pending_yield is .Some(.NeedElement(_)) {
+                if saved is .Some(st) {
+                    p.pending_token = .Some(move st)
+                }
+            }
+            break
         }
         if !reprocess { break }
     }
@@ -4830,7 +5463,9 @@ priv fn Parser.populate_selectedcontent(mut p: Parser) {
 priv fn Parser.ingest_token(mut p: Parser, move tok: Token, foreign: bool) -> bool {
     match move tok {
         .Chars { text, has_nul } => {
-            if !foreign && (p.mode is .InBody | .InCell | .InCaption) && !p.skip_next_lf {
+            if !foreign && (p.mode is .InBody | .InCell | .InCaption) && !p.skip_next_lf
+                && !(p.yield_custom_elements && !p.afe.is_empty())
+            {
                 if has_nul {
                     let clean = strip_nuls(text)
                     if !clean.is_empty() {
@@ -4854,7 +5489,7 @@ priv fn Parser.ingest_token(mut p: Parser, move tok: Token, foreign: bool) -> bo
         }
         .StartTag { name, attrs, self_closing } => {
             p.skip_next_lf = false
-            if !foreign && p.mode == .InBody {
+            if !foreign && p.mode == .InBody && !p.yield_custom_elements {
                 p.process_in_body_start_tag(move name, move attrs, self_closing)
             } else {
                 p.dispatch_single(.StartTag { name: move name, attrs: move attrs, self_closing })
@@ -4875,9 +5510,13 @@ priv fn Parser.ingest_token(mut p: Parser, move tok: Token, foreign: bool) -> bo
         .Eof => {
             p.skip_next_lf = false
             p.dispatch_single(.Eof)
-            while !p.declarative_shadows.is_empty() {
-                let last_tpl = p.declarative_shadows[p.declarative_shadows.len() - 1].tpl_id
-                p.finalize_declarative_shadow(last_tpl)
+            // Detach any remaining unclosed declarative template handles on EOF.
+            let k = p.open_stack.len()
+            while k > 0 {
+                k -= 1
+                if (p.open_stack[k].flags & SF_TEMPLATE) != 0 {
+                    p.detach_declarative_template_handle(p.open_stack[k].id)
+                }
             }
             if p.has_selectedcontent {
                 p.populate_selectedcontent()
@@ -4885,7 +5524,7 @@ priv fn Parser.ingest_token(mut p: Parser, move tok: Token, foreign: bool) -> bo
             if p.fragment_root is .Some(root_html) {
                 let kids = p.arena.children_ids(root_html)
                 for cid in kids {
-                    p.arena.append_child(ROOT_NODE, cid)
+                    p.dom_append_child(p.doc_root, cid)
                 }
             }
             true
@@ -4927,6 +5566,10 @@ priv fn tok_scan_comment_opt(mut tok: Tokenizer, input: str, b: [u8], eof: bool)
 
 priv fn tok_scan_bogus_comment(mut tok: Tokenizer, input: str, b: [u8], start: u64) -> Token {
     tok.scan_bogus_comment(input, b, start)
+}
+
+priv fn tok_scan_pi_opt(mut tok: Tokenizer, input: str, b: [u8], eof: bool) -> Option<Token> {
+    tok.scan_pi_opt(input, b, eof)
 }
 
 priv fn tok_scan_doctype(mut tok: Tokenizer, input: str, b: [u8]) -> Token {
