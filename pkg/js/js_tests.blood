@@ -686,7 +686,7 @@ test "Heap.collect_garbage directly traces Function -> Env parent chain -> Objec
 test "GC reuses reclaimed handle slots without unbounded growth" {
     let vm = Vm.new()
     for _ in 0..4 {
-        let _ = try { vm.eval_standalone("let tmp = { a: [1, 2, 3] }; tmp = null;")? } catch {
+        let _ = try { vm.eval_standalone("{ let tmp = { a: [1, 2, 3] }; tmp = null; }")? } catch {
             _ => {
                 assert false
                 Value.Undefined
@@ -3653,4 +3653,185 @@ test "Wave 5A: zero heap allocation budget on hot string lexer loop" {
     let hot_val = run_precompiled_zero_alloc(mut vm, invoke_cid)
     assert hot_val == warm
     assert vm.ic_hits > hits_before + 800
+}
+
+test "Accel-1: O(1) microtask queue, zero-clone closures, and Float64 load/store_u64_le" {
+    let vm = Vm.new()
+    let src = """
+        // 1. O(1) microtask queue: deep chain + steady-state multi-queue
+        let done = 0;
+        let p = Promise.resolve(0);
+        for (let i = 0; i < 600; i++) {
+            p = p.then(x => x + 1);
+        }
+        p.then(v => { done = v; });
+
+        // 2. Zero-clone closure creation: Function.prototype.toString + arity + captured young objects
+        function makeClosures() {
+            const arr = [];
+            for (let i = 0; i < 200; i++) {
+                const box = { v: i };
+                arr.push((a, b) => box.v + a + b);
+            }
+            return arr;
+        }
+        const fns = makeClosures();
+        const fnSum = fns[0](1, 2) + fns[199](1, 2);
+        const fnStrOk = fns[0].toString().includes("box.v + a + b") && fns[0].length === 2;
+
+        // 3. Float64Array load_u64_le / store_u64_le edge values
+        const f64 = new Float64Array(6);
+        f64[0] = -0.0;
+        f64[1] = 3.141592653589793;
+        f64[2] = NaN;
+        f64[3] = Infinity;
+        f64[4] = -Infinity;
+        f64[5] = 5e-324;
+        const f64Ok = Object.is(f64[0], -0.0)
+            && f64[1] === 3.141592653589793
+            && Number.isNaN(f64[2])
+            && f64[3] === Infinity
+            && f64[4] === -Infinity
+            && f64[5] === 5e-324;
+        fnSum + "|" + fnStrOk + "|" + f64Ok;
+        """
+    let res = try vm.eval_standalone(src)
+    let .Ok(val) = move res else { assert false; return }
+    assert val.to_display(vm.heap) == "205|true|true"
+    assert vm.get_global("done").to_display(vm.heap) == "600"
+}
+
+test "Accel-1: StrId-AtomId memo, SetElemR string fast path, and dictionary mode + GC" {
+    let vm = Vm.new()
+    let src = """
+        "use strict";
+        // Grow past 24 keys (dictionary mode) using dynamic string keys
+        const d = {};
+        for (let i = 0; i < 50; i++) {
+            const k = "k" + i;
+            d[k] = { n: i };
+        }
+        // Descriptor migration from shape -> dict
+        const m = {};
+        Object.defineProperty(m, "ro", { value: 7, writable: false, enumerable: false, configurable: true });
+        for (let i = 0; i < 30; i++) m["p" + i] = i;
+        const mKeys = Object.keys(m);
+        const mDesc = Object.getOwnPropertyDescriptor(m, "ro");
+        const metaOk = mKeys.length === 30 && mDesc.value === 7 && !mDesc.writable && !mDesc.enumerable;
+
+        // Shadow prototype method on dictionary object
+        d.toString = () => "own-dict";
+        const shadowOk = d.toString() === "own-dict" && d["k49"].n === 49;
+
+        // Delete & compaction in dictionary mode + delete threshold transition
+        for (let i = 0; i < 40; i++) delete d["k" + i];
+        const remKeys = Object.keys(d);
+        let forInCount = 0;
+        for (const k in d) forInCount++;
+        const delObj = { a: 1, b: 2, c: 3, d: 4, e: 5 };
+        delete delObj.a; delete delObj.b; delete delObj.c; delete delObj.d;
+        delObj["f"] = 6;
+        const delOk = remKeys.length === 11 && forInCount === 11 && delObj.e === 5 && delObj.f === 6 && !("a" in delObj);
+
+        // __proto__ via SetElemR must still invoke setter, not create own data prop
+        const proto = { inherited: 99 };
+        const pObj = {};
+        const pk = "__proto__";
+        pObj[pk] = proto;
+        const protoOk = pObj.inherited === 99 && Object.getPrototypeOf(pObj) === proto;
+
+        // Non-extensible object SetElemR in strict mode throws TypeError
+        const frozen = Object.preventExtensions({ a: 1 });
+        let frozeThrew = false;
+        try { frozen["b"] = 2; } catch (e) { frozeThrew = e instanceof TypeError; }
+
+        // JSON.stringify on dictionary object
+        const jd = {};
+        for (let i = 0; i < 30; i++) jd["x" + i] = i;
+        const jsonOk = JSON.parse(JSON.stringify(jd)).x29 === 29;
+
+        metaOk + "|" + shadowOk + "|" + delOk + "|" + protoOk + "|" + frozeThrew + "|" + jsonOk;
+        """
+    let res = try vm.eval_standalone(src)
+    let .Ok(val) = move res else { assert false; return }
+    assert val.to_display(vm.heap) == "true|true|true|true|true|true"
+    // Force minor + full GC while dict objects hold nested object references
+    let _ = vm.heap.collect_minor_nursery([.Object(vm.global_obj)], [vm.global_env, vm.global_lex_env])
+    let _ = vm.collect_garbage()
+    let check = try vm.eval_standalone("d.k49.n + '|' + d.k40.n")
+    let .Ok(cv) = move check else { assert false; return }
+    assert cv.to_display(vm.heap) == "49|40"
+}
+
+test "Accel-1: C08 async generator yield*, GDI preflight, and fast uri_decode" {
+    let vm = Vm.new()
+    // 1. async generator yield* does not unwrap yielded promise & return-then-getter ticks
+    let ag_src = """
+        const innerPromise = Promise.resolve("unwrapped");
+        const manualIter = {
+            [Symbol.asyncIterator]() { return this; },
+            next() { return { value: innerPromise, done: false }; },
+        };
+        async function* ag1() { yield* manualIter; }
+        let samePromise = false;
+        ag1().next().then(r => { samePromise = (r.value === innerPromise && r.done === false); });
+
+        const log = [];
+        const thenable = {
+            get then() { log.push("get then"); return undefined; }
+        };
+        const iter2 = {
+            [Symbol.asyncIterator]() { return this; },
+            next() { return { value: 1, done: false }; },
+            get return() { log.push("get return"); return undefined; }
+        };
+        async function* ag2() {
+            log.push("start");
+            yield* iter2;
+        }
+        Promise.resolve().then(() => {
+            log.push("tick 1");
+        }).then(() => {
+            log.push("tick 2");
+        }).then(() => {
+            log.push("tick 3");
+        });
+        const it2 = ag2();
+        it2.next();
+        it2.return(thenable);
+        """
+    let r1 = try vm.eval_standalone(ag_src)
+    assert r1.is_ok()
+    let r1_check = try vm.eval_standalone("samePromise + '|' + log.join(',')")
+    let .Ok(v1) = move r1_check else { assert false; return }
+    assert v1.to_display(vm.heap) == "true|start,tick 1,get then,tick 2,get return,get then,tick 3"
+
+    // 2. GDI preflight: SyntaxError does not leak partial var bindings
+    let gdi_vm = Vm.new()
+    let s1 = try gdi_vm.eval_standalone("let existingLex = 1; Object.defineProperty(globalThis, 'restrictedProp', { value: 2, configurable: false });")
+    assert s1.is_ok()
+    let s2 = try gdi_vm.eval_standalone("var leakedVar1 = 10; let existingLex = 2;")
+    assert s2.is_err()
+    let s3 = try gdi_vm.eval_standalone("var leakedVar2 = 20; let restrictedProp = 3;")
+    assert s3.is_err()
+    let s4 = try gdi_vm.eval_standalone("('leakedVar1' in globalThis) + '|' + ('leakedVar2' in globalThis) + '|' + existingLex")
+    let .Ok(v4) = move s4 else { assert false; return }
+    assert v4.to_display(gdi_vm.heap) == "false|false|1"
+
+    // 3. Fast single-pass uri_decode valid & invalid UTF-8 sequences
+    let uri_src = """
+        const ok1 = decodeURI("a%2fb%2Fc%C3%A9%E2%82%AC%F0%9F%98%80") === "a%2fb%2Fc\\u00e9\\u20ac\\ud83d\\ude00";
+        const ok2 = decodeURIComponent("a%2fb%2Fc%C3%A9%E2%82%AC%F0%9F%98%80") === "a/b/c\\u00e9\\u20ac\\ud83d\\ude00";
+        const bad = ["%C0%80", "%C1%BF", "%E0%80%80", "%E0%9F%BF", "%ED%A0%80", "%ED%BF%BF", "%F0%80%80%80", "%F0%8F%BF%BF", "%F4%90%80%80", "%F5%80%80%80", "%80", "%C2%41", "%E0%A0", "%"];
+        let allThrew = true;
+        for (const b of bad) {
+            let threw = false;
+            try { decodeURIComponent(b); } catch (e) { threw = e instanceof URIError; }
+            if (!threw) allThrew = false;
+        }
+        ok1 + "|" + ok2 + "|" + allThrew;
+        """
+    let r3 = try vm.eval_standalone(uri_src)
+    let .Ok(v3) = move r3 else { assert false; return }
+    assert v3.to_display(vm.heap) == "true|true|true"
 }

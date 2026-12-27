@@ -2719,13 +2719,16 @@ priv fn hc_exposed_names(vm: js.Vm, web: WebState, dom: html.Arena, hc_id: u64) 
 priv fn make_static_node_list(mut vm: js.Vm, mut web: WebState, nodes: Vec<html.NodeId>) -> js.Value {
     let oid = vm.heap.alloc_object_with_proto(.Some(web.node_list_proto))
     let len = nodes.len()
+    let items: Vec<js.Value> = Vec.with_capacity(len)
     for i in 0..len {
         let v = dom_node_to_js_value(vm, web, nodes[i])
+        items.push(v)
         vm.heap.set_prop(oid, "$i", v)
         vm.heap.set_prop_meta(oid, "$i", js.PropMeta { writable: false, enumerable: true, configurable: true })
     }
-    vm.heap.set_prop(oid, "length", .Number(len.to_f64()))
-    vm.heap.set_prop_meta(oid, "length", js.PropMeta { writable: false, enumerable: false, configurable: false })
+    let arr_id = vm.heap.alloc_array_with(move items)
+    vm.heap.set_prop(oid, "\0nl_nodes", .Array(arr_id))
+    vm.heap.set_prop_meta(oid, "\0nl_nodes", js.PropMeta { writable: false, enumerable: false, configurable: false })
     .Object(oid)
 }
 
@@ -2779,6 +2782,14 @@ priv fn node_list_elements(vm: js.Vm, web: WebState, dom: html.Arena, has_dom: b
             }
             return []
         }
+    }
+    if vm.heap.get_own_prop(oid, "\0nl_nodes") is .Some(.Array(aid)) {
+        let len = vm.heap.array_len(aid)
+        let out: Vec<js.Value> = Vec.with_capacity(len)
+        for i in 0..len {
+            out.push(vm.heap.array_get(aid, i))
+        }
+        return out
     }
     let len_v = vm.heap.get_own_prop(oid, "length") ?? .Number(0.0)
     let len = js.clamp_nonneg_int(len_v.to_number(vm.heap), 1_000_000)
@@ -3010,6 +3021,7 @@ priv fn dom_attrs_set_simple(
     }
     web.node_attrs.insert(nid.raw, move entries)
     dom_sync_attrs_write_to_dom(mut vm, mut web, mut dom, nid)
+    web.style_epoch += 1
     if eff == "value" {
         if old_val != .Some(val.clone()) {
             opaque_ranges_collapse_for_el(mut vm, mut web, nid)
@@ -3551,8 +3563,10 @@ priv fn dom_get_or_create_iframe_ctx(
         let redir_fn = vm.heap.alloc_native_fn_meta(NAT_FETCH_RES_REDIRECT_STATIC, "redirect", 1, false)
         let redir_props = vm.heap.ensure_fn_props(redir_fn)
         vm.heap.set_prop(redir_props, "\0ctor_realm", .Object(win_oid))
+        vm.heap.set_prop(redir_props, "\0realm_global", .Object(win_oid))
         vm.heap.set_prop(res_props, "redirect", .Function(redir_fn))
         vm.heap.set_prop(res_props, "\0ctor_realm", .Object(win_oid))
+        vm.heap.set_prop(res_props, "\0realm_global", .Object(win_oid))
         vm.heap.set_prop(win_oid, "Response", .Function(res_copy))
         vm.heap.env_define(renv, "Response", .Function(res_copy))
     }
@@ -3564,6 +3578,7 @@ priv fn dom_get_or_create_iframe_ctx(
             vm.heap.set_prop(req_props, "prototype", pv)
         }
         vm.heap.set_prop(req_props, "\0ctor_realm", .Object(win_oid))
+        vm.heap.set_prop(req_props, "\0realm_global", .Object(win_oid))
         vm.heap.set_prop(win_oid, "Request", .Function(req_copy))
         vm.heap.env_define(renv, "Request", .Function(req_copy))
     }
@@ -5140,7 +5155,7 @@ priv fn call_dom_native(
                     if pseudo_opt.is_none() {
                         css_snapshot_prop_for_transition(mut vm, mut web, dom, cs_node, prop)
                     }
-                    let val = compute_element_css_prop(vm, web, dom, cs_node, pseudo_opt, prop)
+                    let val = compute_element_css_prop_cached(mut vm, mut web, dom, cs_node, pseudo_opt, prop)
                     return .Some(.Str(vm.heap.alloc_str(val)))
                 }
                 if native_id == NAT_CSS_STYLE_TO_STR {
@@ -6516,6 +6531,7 @@ priv fn call_dom_native(
         if native_id == NAT_EL_SET_CUSTOM_VALIDITY {
             let msg = if args.is_empty() { "" } else { dom_to_string_vm(mut vm, mut web, mut dom, args[0])? }
             web.node_custom_validity.insert(nid.raw, msg)
+            web.style_epoch += 1
             return .Some(.Undefined)
         }
     }
@@ -7083,6 +7099,27 @@ priv fn call_dom_native(
     if native_id == NAT_NL_ITEM || native_id == NAT_NL_LENGTH_GET {
         let .Object(oid) = receiver else {
             fail js.ExecError.JsThrow(js.make_js_error(mut vm.heap, "TypeError", "Illegal invocation on NodeList"))
+        }
+        if vm.heap.get_own_prop(oid, "\0nl_nodes") is .Some(.Array(aid)) {
+            let len = vm.heap.array_len(aid)
+            if native_id == NAT_NL_LENGTH_GET {
+                return .Some(.Number(len.to_f64()))
+            }
+            let idx = if args.is_empty() { 0u64 } else { js.js_to_uint32(dom_to_number_vm(mut vm, mut web, mut dom, args[0])?).to_u64() }
+            return .Some(if idx < len { vm.heap.array_get(aid, idx) } else { .Null })
+        }
+        if has_dom && vm.heap.get_own_prop(oid, "\0nl_parent") is .Some(.Number(n)) {
+            let pid = html.NodeId { raw: n.to_u32() }
+            if native_id == NAT_NL_LENGTH_GET {
+                let cnt = if pid.index() < dom.nodes.len() { dom.children_ids(pid).len() } else { 0u64 }
+                return .Some(.Number(cnt.to_f64()))
+            }
+            let idx = if args.is_empty() { 0u64 } else { js.js_to_uint32(dom_to_number_vm(mut vm, mut web, mut dom, args[0])?).to_u64() }
+            if pid.index() < dom.nodes.len() {
+                let kids = dom.children_ids(pid)
+                if idx < kids.len() { return .Some(dom_node_to_js_value(vm, web, kids[idx])) }
+            }
+            return .Some(.Null)
         }
         let items = node_list_elements(vm, web, dom, has_dom, oid)
         if native_id == NAT_NL_LENGTH_GET {
@@ -8085,6 +8122,7 @@ priv fn s16_clear_focus_if_in_subtree(mut vm: js.Vm, mut web: WebState, mut dom:
     let act_nid = html.NodeId { raw: af }
     if !dom_is_ancestor_or_self(dom, root, act_nid) { return }
     web.active_el_nid = .None
+    web.style_epoch += 1
     dom.focused_node = .None
     let body_v: js.Value = match dom_find_first_tag_in(dom, html.ROOT_NODE, "body") {
         .Some(b) => .DomNode(node_to_host(b))

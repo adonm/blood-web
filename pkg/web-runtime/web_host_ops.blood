@@ -330,6 +330,14 @@ priv fn dom_to_string_vm(
     mut dom: html.Arena,
     val: js.Value,
 ) -> str needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    match val {
+        .Str(sid) => return vm.heap.get_str(sid)
+        .Undefined => return "undefined"
+        .Null => return "null"
+        .Bool(b) => return if b { "true" } else { "false" }
+        .Number(n) => return js.format_js_number(n)
+        _ => {}
+    }
     let saved_web = std.mem.replace(mut web, WebState.empty())
     let saved_dom = std.mem.replace(mut dom, html.Arena.new())
     WebHostSlot.put_back(move saved_web, move saved_dom)
@@ -346,6 +354,14 @@ priv fn dom_to_number_vm(
     mut dom: html.Arena,
     val: js.Value,
 ) -> f64 needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    match val {
+        .Number(n) => return n
+        .Undefined => return std.f64.NAN
+        .Null | .Bool(false) => return 0.0
+        .Bool(true) => return 1.0
+        .Str(_) => return val.to_number(vm.heap)
+        _ => {}
+    }
     let saved_web = std.mem.replace(mut web, WebState.empty())
     let saved_dom = std.mem.replace(mut dom, html.Arena.new())
     WebHostSlot.put_back(move saved_web, move saved_dom)
@@ -362,6 +378,15 @@ priv fn dom_to_prop_key_vm(
     mut dom: html.Arena,
     val: js.Value,
 ) -> str needs { js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    match val {
+        .Str(sid) => return vm.heap.get_str(sid)
+        .Symbol(sid) => return "\0sym:${sid.raw}"
+        .Undefined => return "undefined"
+        .Null => return "null"
+        .Bool(b) => return if b { "true" } else { "false" }
+        .Number(n) => return js.format_js_number(n)
+        _ => {}
+    }
     let saved_web = std.mem.replace(mut web, WebState.empty())
     let saved_dom = std.mem.replace(mut dom, html.Arena.new())
     WebHostSlot.put_back(move saved_web, move saved_dom)
@@ -907,12 +932,14 @@ priv fn web_call_host_native(
             return construct_headers(mut vm, mut web, args)
         }
         if native_id == NAT_REQUEST_CTOR {
-            let req_v = construct_request_v2(mut vm, mut web, args, mut dom, has_dom)?
+            let eff_req_fid: js.FnId = match new_target {
+                .Function(nt_fid) if fetch_fn_realm_global(vm, nt_fid).is_some() => nt_fid
+                _ => fid
+            }
+            let req_v = construct_request_v2(mut vm, mut web, eff_req_fid, args, mut dom, has_dom)?
             if req_v is .Object(roid) {
-                if vm.heap.functions[fid.raw.to_u64()].props is .Some(fp) {
-                    if vm.heap.get_own_prop(fp, "\0ctor_realm") is .Some(.Object(cr)) {
-                        vm.heap.set_prop(roid, "\0fetch_realm", .Object(cr))
-                    }
+                if fetch_fn_realm_global(vm, eff_req_fid) is .Some(cr) {
+                    vm.heap.set_prop(roid, "\0fetch_realm", .Object(cr))
                 }
             }
             return req_v
@@ -2061,6 +2088,7 @@ priv fn web_set_dom_member(
             let s_val = if val is .Null { "" } else { dom_to_string_vm(mut vm, mut web, mut dom, val)? }
             dom_style_set(mut dom, nid, prop, s_val)
             web.dom_mutation_epoch += 1
+            web.style_epoch += 1
             let fresh_opt = dom.get_element_attr(nid, "style")
             if web.node_attrs.contains(nid.raw) {
                 dom_attrs_sync_one_raw(mut vm, mut web, nid, "style", fresh_opt ?? "")
@@ -2124,12 +2152,14 @@ priv fn web_host_get_member(
                 if prop == "parentRule" { return .Some(.Null) }
                 if prop == "length" {
                     if bad_pseudo { return .Some(.Number(0.0)) }
-                    return .Some(.Number(s13_computed_style_prop_names(vm, web, dom, nid).len().to_f64()))
+                    return .Some(.Number(s13_computed_style_prop_names_cached(mut vm, mut web, dom, nid).len().to_f64()))
                 }
-                if js.to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(arr_idx) {
-                    if bad_pseudo { return .Some(.Undefined) }
-                    let names = s13_computed_style_prop_names(vm, web, dom, nid)
-                    return .Some(if arr_idx < names.len() { .Str(vm.heap.alloc_str(names[arr_idx].clone())) } else { .Undefined })
+                if !prop.is_empty() && prop.byte(0) >= '0' && prop.byte(0) <= '9' {
+                    if js.to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(arr_idx) {
+                        if bad_pseudo { return .Some(.Undefined) }
+                        let names = s13_computed_style_prop_names_cached(mut vm, mut web, dom, nid)
+                        return .Some(if arr_idx < names.len() { .Str(vm.heap.alloc_str(names[arr_idx].clone())) } else { .Undefined })
+                    }
                 }
                 if bad_pseudo || !s13_is_node_in_document(vm, web, dom, nid) {
                     return .Some(.Str(vm.heap.alloc_str("")))
@@ -2139,7 +2169,7 @@ priv fn web_host_get_member(
                 if pseudo_opt.is_none() {
                     css_snapshot_prop_for_transition(mut vm, mut web, dom, nid, prop)
                 }
-                let resolved = compute_element_css_prop(vm, web, dom, nid, pseudo_opt, prop)
+                let resolved = compute_element_css_prop_cached(mut vm, mut web, dom, nid, pseudo_opt, prop)
                 return .Some(.Str(vm.heap.alloc_str(resolved)))
             }
         }
@@ -2266,11 +2296,9 @@ priv fn web_host_get_member(
                 }
                 if vm.heap.get_own_prop(id, "\0nl_parent") is .Some(.Number(pn)) {
                     let pid = html.NodeId { raw: pn.to_u32() }
-                    if prop == "length" {
-                        let cnt = if pid.index() < dom.nodes.len() { dom.children_ids(pid).len() } else { 0u64 }
-                        return .Some(.Number(cnt.to_f64()))
-                    }
-                    if js.to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(idx) {
+                    if !prop.is_empty() && prop.byte(0) >= '0' && prop.byte(0) <= '9'
+                        && js.to_array_index(.Str(vm.heap.alloc_str(prop)), vm.heap) is .Some(idx)
+                    {
                         if pid.index() < dom.nodes.len() {
                             let kids = dom.children_ids(pid)
                             if idx < kids.len() { return .Some(dom_node_to_js_value(vm, web, kids[idx])) }

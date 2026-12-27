@@ -119,6 +119,7 @@ pub struct Vm {
     pub call_depth: u32 = 0
     pub perf_calls: u64 = 0
     priv microtasks: Vec<Microtask> = []
+    priv microtask_head: u64 = 0
     priv performing_microtask_checkpoint: bool = false
     pub now_ms: u64 = 0
     priv async_frames: Vec<AsyncFrame> = []
@@ -1492,7 +1493,8 @@ pub fn Vm.collect_garbage_with_extra(mut vm: Vm, extra_roots: Vec<Value>, extra_
         roots.push(.Object(cgoid))
     }
 
-    for task in vm.microtasks {
+    for mi in vm.microtask_head..vm.microtasks.len() {
+        let task = vm.microtasks[mi]
         match task {
             .Callback(cb) => roots.push(cb)
             .PromiseReactionJob { handler, settled_val, child, .. } => {
@@ -1562,7 +1564,8 @@ priv fn run_safepoint_gc(
         env_roots.push(h.env)
     }
     for ar in vm.gc_active_roots { roots.push(ar) }
-    for task in vm.microtasks {
+    for mi in vm.microtask_head..vm.microtasks.len() {
+        let task = vm.microtasks[mi]
         match task {
             .Callback(cb) => roots.push(cb)
             .PromiseReactionJob { handler, settled_val, child, .. } => {
@@ -1835,7 +1838,7 @@ pub fn box_primitive_object_in_realm(mut vm: Vm, v: Value, realm_global: Option<
 
 /// Return true if any microtasks are queued on this VM.
 pub fn Vm.has_pending_microtasks(vm: Vm) -> bool {
-    !vm.microtasks.is_empty()
+    vm.microtask_head < vm.microtasks.len()
 }
 
 /// Configure the VM's IANA timezone name and JS `getTimezoneOffset()` offset (UTC - local, in minutes).
@@ -2083,7 +2086,7 @@ priv fn set_prop_init_define_slow(
                 if val is .Function(mfid) {
                     let mfidx = mfid.raw.to_u64()
                     if mfidx < vm.heap.functions.len() && vm.heap.functions[mfidx].alive {
-                        vm.heap.functions[mfidx].home_obj = .Some(oid)
+                        vm.heap.write_barrier_root(.Object(oid)); vm.heap.functions[mfidx].home_obj = .Some(oid)
                     }
                 }
                 vm.heap.set_prop(oid, key, val)
@@ -2472,6 +2475,83 @@ priv fn build_ascii_fast_re_result(mut vm: Vm, rid: RegExpId, sid: StrId, s_len:
     .Null
 }
 
+priv fn global_decl_has_binding(vm: Vm, name: str) -> bool {
+    let idx = vm.global_lex_env.raw.to_u64()
+    idx < vm.heap.envs.len() && vm.heap.envs[idx].alive
+        && vm.heap.envs[idx].bindings.contains(name)
+}
+
+priv fn global_obj_has_own(vm: Vm, name: str) -> bool {
+    let gidx = vm.global_env.raw.to_u64()
+    let in_env = gidx < vm.heap.envs.len() && vm.heap.envs[gidx].alive
+        && vm.heap.envs[gidx].bindings.contains(name)
+    in_env || vm.heap.has_prop(vm.global_obj, name)
+}
+
+priv fn global_own_meta(vm: Vm, name: str) -> PropMeta {
+    vm.heap.get_prop_meta(vm.global_obj, name) ?? PropMeta { writable: true, enumerable: true, configurable: true }
+}
+
+priv fn global_has_restricted_prop(vm: Vm, name: str) -> bool {
+    if !global_obj_has_own(vm, name) { return false }
+    !global_own_meta(vm, name).configurable
+}
+
+priv fn can_declare_global_var(vm: Vm, name: str) -> bool {
+    if global_obj_has_own(vm, name) { return true }
+    let gidx = vm.global_obj.raw.to_u64()
+    gidx < vm.heap.objects.len() && vm.heap.objects[gidx].extensible
+}
+
+priv fn can_declare_global_function(vm: Vm, name: str) -> bool {
+    if !global_obj_has_own(vm, name) {
+        let gidx = vm.global_obj.raw.to_u64()
+        return gidx < vm.heap.objects.len() && vm.heap.objects[gidx].extensible
+    }
+    let m = global_own_meta(vm, name)
+    if m.configurable { return true }
+    !m.is_accessor && m.writable && m.enumerable
+}
+
+priv fn validate_global_declaration_instantiation(mut vm: Vm, chunk_id: u32) -> () fails { ExecError } {
+    let cid = chunk_id.to_u64()
+    if cid >= vm.chunks.len() { return }
+    if vm.chunks[cid].script_lex_names.is_empty()
+        && vm.chunks[cid].script_var_names.is_empty()
+        && vm.chunks[cid].script_fn_names.is_empty()
+    {
+        return
+    }
+    let lex = vm.chunks[cid].script_lex_names.clone()
+    let vars = vm.chunks[cid].script_var_names.clone()
+    let fns = vm.chunks[cid].script_fn_names.clone()
+    for name in lex {
+        if global_decl_has_binding(vm, name) || global_has_restricted_prop(vm, name) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "SyntaxError", "Identifier '$name' has already been declared"))
+        }
+    }
+    for name in vars {
+        if global_decl_has_binding(vm, name) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "SyntaxError", "Identifier '$name' has already been declared"))
+        }
+    }
+    let fn_names: Vec<str> = []
+    for name in fns {
+        if !fn_names.contains(name) {
+            fn_names.push(name.clone())
+            if !can_declare_global_function(vm, name) {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot declare global function '$name'"))
+            }
+        }
+    }
+    for name in vars {
+        if fn_names.contains(name) { continue }
+        if !can_declare_global_var(vm, name) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot declare global var '$name' on non-extensible global"))
+        }
+    }
+}
+
 pub fn run_chunk(
     mut vm: Vm,
     chunk_id: u32,
@@ -2482,6 +2562,13 @@ pub fn run_chunk(
         vm.global_lex_env
     } else {
         start_env
+    }
+    let is_global_script = fn_env == vm.global_env
+        && eff_start_env == vm.global_lex_env
+        && chunk_id.to_u64() < vm.chunks.len()
+        && !vm.chunks[chunk_id.to_u64()].is_eval
+    if is_global_script {
+        validate_global_declaration_instantiation(mut vm, chunk_id)?
     }
     let outcome = run_chunk_from(
         mut vm,
@@ -2626,7 +2713,7 @@ priv fn construct_value_with_new_target(
         if fn_v is .Function(rfid) {
             if !new_target.strict_eq(.Function(fid), vm.heap) {
                 let p = get_prototype_from_constructor(mut vm, new_target, "Function", .Function(vm.function_proto_fn))?
-                vm.heap.functions[rfid.raw.to_u64()].fn_proto_override = .Some(p)
+                vm.heap.write_barrier_root(p); vm.heap.functions[rfid.raw.to_u64()].fn_proto_override = .Some(p)
             } else if nat == NAT_REALM_FUNCTION_CTOR {
                 if realm_ctor_proto(vm, fid) is .Some(rfp) {
                     vm.heap.functions[rfid.raw.to_u64()].fn_proto_override = .Some(.Object(rfp))
@@ -2639,7 +2726,7 @@ priv fn construct_value_with_new_target(
         let fn_v = construct_function_from_strings_in_realm(mut vm, fid, args, true, false)?
         if !new_target.strict_eq(.Function(fid), vm.heap) && fn_v is .Function(rfid) {
             let p = get_prototype_from_constructor(mut vm, new_target, "AsyncFunction", .Object(vm.async_function_proto))?
-            vm.heap.functions[rfid.raw.to_u64()].fn_proto_override = .Some(p)
+            vm.heap.write_barrier_root(p); vm.heap.functions[rfid.raw.to_u64()].fn_proto_override = .Some(p)
         }
         return fn_v
     }
@@ -2647,7 +2734,7 @@ priv fn construct_value_with_new_target(
         let fn_v = construct_function_from_strings_in_realm(mut vm, fid, args, false, true)?
         if !new_target.strict_eq(.Function(fid), vm.heap) && fn_v is .Function(rfid) {
             let p = get_prototype_from_constructor(mut vm, new_target, "GeneratorFunction", .Object(vm.generator_function_proto))?
-            vm.heap.functions[rfid.raw.to_u64()].fn_proto_override = .Some(p)
+            vm.heap.write_barrier_root(p); vm.heap.functions[rfid.raw.to_u64()].fn_proto_override = .Some(p)
         }
         return fn_v
     }
@@ -2655,7 +2742,7 @@ priv fn construct_value_with_new_target(
         let fn_v = construct_function_from_strings_in_realm(mut vm, fid, args, true, true)?
         if !new_target.strict_eq(.Function(fid), vm.heap) && fn_v is .Function(rfid) {
             let p = get_prototype_from_constructor(mut vm, new_target, "AsyncGeneratorFunction", .Object(vm.async_generator_function_proto))?
-            vm.heap.functions[rfid.raw.to_u64()].fn_proto_override = .Some(p)
+            vm.heap.write_barrier_root(p); vm.heap.functions[rfid.raw.to_u64()].fn_proto_override = .Some(p)
         }
         return fn_v
     }
@@ -3186,7 +3273,7 @@ priv fn exec_struct_op(mut vm: Vm, cid: u64, op: Op, cur_env: EnvId, mut stack: 
                 if fn_val is .Function(mfid) {
                     let mfidx = mfid.raw.to_u64()
                     if mfidx < vm.heap.functions.len() && vm.heap.functions[mfidx].alive {
-                        vm.heap.functions[mfidx].home_obj = .Some(oid)
+                        vm.heap.write_barrier_root(.Object(oid)); vm.heap.functions[mfidx].home_obj = .Some(oid)
                         vm.heap.functions[mfidx].is_constructor = false
                     }
                 }
@@ -3201,7 +3288,7 @@ priv fn exec_struct_op(mut vm: Vm, cid: u64, op: Op, cur_env: EnvId, mut stack: 
                 if fn_val is .Function(mfid) {
                     let mfidx = mfid.raw.to_u64()
                     if mfidx < vm.heap.functions.len() && vm.heap.functions[mfidx].alive {
-                        vm.heap.functions[mfidx].home_obj = .Some(oid)
+                        vm.heap.write_barrier_root(.Object(oid)); vm.heap.functions[mfidx].home_obj = .Some(oid)
                         vm.heap.functions[mfidx].is_constructor = false
                     }
                 }
@@ -3236,7 +3323,7 @@ priv fn exec_struct_op(mut vm: Vm, cid: u64, op: Op, cur_env: EnvId, mut stack: 
                     vm.heap.ensure_fn_prototype(ctor_fid)
                 }
                 if fn_val is .Function(mfid) {
-                    vm.heap.functions[mfid.raw.to_u64()].home_obj = .Some(target_oid)
+                    vm.heap.write_barrier_root(.Object(target_oid)); vm.heap.functions[mfid.raw.to_u64()].home_obj = .Some(target_oid)
                 }
                 heap_define_accessor(mut vm.heap, target_oid, mname, false, fn_val, false)
             }
@@ -3259,7 +3346,7 @@ priv fn exec_struct_op(mut vm: Vm, cid: u64, op: Op, cur_env: EnvId, mut stack: 
                     vm.heap.ensure_fn_prototype(ctor_fid)
                 }
                 if fn_val is .Function(mfid) {
-                    vm.heap.functions[mfid.raw.to_u64()].home_obj = .Some(target_oid)
+                    vm.heap.write_barrier_root(.Object(target_oid)); vm.heap.functions[mfid.raw.to_u64()].home_obj = .Some(target_oid)
                 }
                 heap_define_accessor(mut vm.heap, target_oid, mname, true, fn_val, false)
             }
@@ -3299,7 +3386,7 @@ priv fn exec_struct_op(mut vm: Vm, cid: u64, op: Op, cur_env: EnvId, mut stack: 
                     vm.heap.set_proto(proto_oid, .None)
                     vm.heap.functions[ctor_fid.raw.to_u64()].is_derived_ctor = true
                 }
-                vm.heap.functions[ctor_fid.raw.to_u64()].home_obj = .Some(proto_oid)
+                vm.heap.write_barrier_root(.Object(proto_oid)); vm.heap.functions[ctor_fid.raw.to_u64()].home_obj = .Some(proto_oid)
                 vm.heap.set_prop(proto_oid, "constructor", .Function(ctor_fid))
                 vm.heap.set_prop(props_oid, "prototype", .Object(proto_oid))
             }
@@ -3324,7 +3411,7 @@ priv fn exec_struct_op(mut vm: Vm, cid: u64, op: Op, cur_env: EnvId, mut stack: 
                     vm.heap.ensure_fn_prototype(ctor_fid)
                 }
                 if method_val is .Function(mfid) {
-                    vm.heap.functions[mfid.raw.to_u64()].home_obj = .Some(target_oid)
+                    vm.heap.write_barrier_root(.Object(target_oid)); vm.heap.functions[mfid.raw.to_u64()].home_obj = .Some(target_oid)
                 }
                 vm.heap.set_prop(target_oid, mname, method_val)
                 if is_priv {
@@ -3387,7 +3474,7 @@ priv fn eval_enum_keys(mut vm: Vm, target: Value) -> Value needs { HostBridge } 
                 let steps: u32 = 0
                 while cur is .Some(cid) && steps < 64 {
                     let cidx = cid.raw.to_u64()
-                    if cidx < vm.heap.objects.len() && vm.heap.objects[cidx].alive && !vm.heap.objects[cidx].has_meta {
+                    if cidx < vm.heap.objects.len() && vm.heap.objects[cidx].alive && !vm.heap.objects[cidx].has_meta && vm.heap.objects[cidx].shape != DICT_SHAPE {
                         vm.heap.ensure_shape_enum_keys(vm.heap.objects[cidx].shape)
                         let sidx = vm.heap.objects[cidx].shape.raw.to_u64()
                         if sidx < vm.heap.shapes.len() {
@@ -4273,7 +4360,7 @@ priv fn exec_fallible_op(
                         vm.heap.set_proto(props_oid, .Some(sprops))
                     }
                 }
-                vm.heap.functions[ctor_fid.raw.to_u64()].home_obj = .Some(proto_oid)
+                vm.heap.write_barrier_root(.Object(proto_oid)); vm.heap.functions[ctor_fid.raw.to_u64()].home_obj = .Some(proto_oid)
                 vm.heap.set_prop(proto_oid, "constructor", .Function(ctor_fid))
                 vm.heap.set_prop_meta(proto_oid, "constructor", PropMeta { writable: true, enumerable: false, configurable: true })
                 vm.heap.set_prop(props_oid, "prototype", .Object(proto_oid))
@@ -5124,7 +5211,7 @@ priv fn exec_fallible_op(
                 if val is .Function(mfid) {
                     let mfidx = mfid.raw.to_u64()
                     if mfidx < vm.heap.functions.len() && vm.heap.functions[mfidx].alive {
-                        vm.heap.functions[mfidx].home_obj = .Some(oid)
+                        vm.heap.write_barrier_root(.Object(oid)); vm.heap.functions[mfidx].home_obj = .Some(oid)
                     }
                 }
                 vm.heap.set_prop(oid, key, val)
@@ -5140,7 +5227,7 @@ priv fn exec_fallible_op(
                 if fn_val is .Function(mfid) {
                     let mfidx = mfid.raw.to_u64()
                     if mfidx < vm.heap.functions.len() && vm.heap.functions[mfidx].alive {
-                        vm.heap.functions[mfidx].home_obj = .Some(oid)
+                        vm.heap.write_barrier_root(.Object(oid)); vm.heap.functions[mfidx].home_obj = .Some(oid)
                         vm.heap.functions[mfidx].is_constructor = false
                         let inferred: str = match key_val {
                             .Symbol(sym_id) => {
@@ -5169,7 +5256,7 @@ priv fn exec_fallible_op(
                 if fn_val is .Function(mfid) {
                     let mfidx = mfid.raw.to_u64()
                     if mfidx < vm.heap.functions.len() && vm.heap.functions[mfidx].alive {
-                        vm.heap.functions[mfidx].home_obj = .Some(oid)
+                        vm.heap.write_barrier_root(.Object(oid)); vm.heap.functions[mfidx].home_obj = .Some(oid)
                         vm.heap.functions[mfidx].is_constructor = false
                         let inferred: str = match key_val {
                             .Symbol(sym_id) => {
@@ -5223,7 +5310,7 @@ priv fn exec_fallible_op(
                     vm.heap.ensure_fn_prototype(ctor_fid)
                 }
                 if fn_val is .Function(mfid) {
-                    vm.heap.functions[mfid.raw.to_u64()].home_obj = .Some(target_oid)
+                    vm.heap.write_barrier_root(.Object(target_oid)); vm.heap.functions[mfid.raw.to_u64()].home_obj = .Some(target_oid)
                 }
                 vm.heap.set_prop(target_oid, mname, fn_val)
                 vm.heap.set_prop_meta(target_oid, mname, PropMeta {
@@ -5509,6 +5596,7 @@ priv fn ic_lookup_own_prop(ic: IcEntry, shape: u32) -> Option<u32> {
 
 @cold
 priv fn ic_record_own_prop(mut ic: IcEntry, shape: u32, slot: u32) {
+    if shape == DICT_SHAPE.raw { return }
     if ic.kind != IC_KIND_OWN_PROP {
         ic.kind = IC_KIND_OWN_PROP
         ic.count = 1u8
@@ -5559,6 +5647,7 @@ priv fn ic_lookup_proto_prop(ic: IcEntry, shape: u32, proto_raw: u32, cur_epoch:
 
 @cold
 priv fn ic_record_proto_prop(mut ic: IcEntry, shape: u32, proto_raw: u32, holder_raw: u32, holder_slot: u32, cur_epoch: u32) {
+    if shape == DICT_SHAPE.raw { return }
     if ic.kind != IC_KIND_PROTO_PROP || ic.epoch != cur_epoch {
         ic.kind = IC_KIND_PROTO_PROP
         ic.count = 1u8
@@ -6009,33 +6098,40 @@ priv fn run_chunk_from(
                             }
                         }
                         let patom = vm.chunks[cid].name_atoms[prop_ni.to_u64()]
-                        if vm.heap.shape_slot_atom(ShapeId { raw: obj_shape }, patom) is .Some(pslot) {
-                            let su = pslot.to_u64()
-                            if su < vm.heap.obj_slot_len(oidx) {
-                                if ic_slot_id != IC_NONE_SLOT {
-                                    ic_record_own_prop(mut vm.chunks[cid].ics[ic_slot_id.to_u64()], obj_shape, pslot)
-                                }
-                                vm.ic_misses += 1
-                                stack.push(vm.heap.obj_slot_nan(oidx, su).to_value())
+                        if obj_shape == DICT_SHAPE.raw {
+                            if vm.heap.get_own_prop_atom_nan(oid, patom) is .Some(dv) {
+                                stack.push(dv.to_value())
                                 continue
                             }
-                        }
-                        let prop: view str = vm.chunks[cid].names[prop_ni.to_u64()]
-                        if !prop.starts_with("\0priv:") {
-                            if vm.heap.objects[oidx].proto is .Some(poid)
-                                && vm.heap.get_proto_prop_atom_ic(oid, patom) is .Some((h_oid, h_slot, pv))
-                            {
-                                if ic_slot_id != IC_NONE_SLOT {
-                                    ic_record_proto_prop(mut vm.chunks[cid].ics[ic_slot_id.to_u64()], obj_shape, poid.raw, h_oid.raw, h_slot, vm.heap.proto_epoch)
+                        } else {
+                            if vm.heap.shape_slot_atom(ShapeId { raw: obj_shape }, patom) is .Some(pslot) {
+                                let su = pslot.to_u64()
+                                if su < vm.heap.obj_slot_len(oidx) {
+                                    if ic_slot_id != IC_NONE_SLOT {
+                                        ic_record_own_prop(mut vm.chunks[cid].ics[ic_slot_id.to_u64()], obj_shape, pslot)
+                                    }
+                                    vm.ic_misses += 1
+                                    stack.push(vm.heap.obj_slot_nan(oidx, su).to_value())
+                                    continue
                                 }
-                                vm.ic_misses += 1
-                                stack.push(pv)
-                                continue
                             }
-                            if !vm.heap.proto_chain_has_meta(oid) {
-                                vm.ic_misses += 1
-                                stack.push(vm.heap.get_prop(oid, prop))
-                                continue
+                            let prop: view str = vm.chunks[cid].names[prop_ni.to_u64()]
+                            if !prop.starts_with("\0priv:") {
+                                if vm.heap.objects[oidx].proto is .Some(poid)
+                                    && vm.heap.get_proto_prop_atom_ic(oid, patom) is .Some((h_oid, h_slot, pv))
+                                {
+                                    if ic_slot_id != IC_NONE_SLOT {
+                                        ic_record_proto_prop(mut vm.chunks[cid].ics[ic_slot_id.to_u64()], obj_shape, poid.raw, h_oid.raw, h_slot, vm.heap.proto_epoch)
+                                    }
+                                    vm.ic_misses += 1
+                                    stack.push(pv)
+                                    continue
+                                }
+                                if !vm.heap.proto_chain_has_meta(oid) {
+                                    vm.ic_misses += 1
+                                    stack.push(vm.heap.get_prop(oid, prop))
+                                    continue
+                                }
                             }
                         }
                     }
@@ -7828,7 +7924,11 @@ priv fn run_chunk_from(
                                 let mname: view str = vm.chunks[cid].names[ni.to_u64()]
                                 if !mname.starts_with("\0priv:") {
                                     let matom = vm.chunks[cid].name_atoms[ni.to_u64()]
-                                    if vm.heap.shape_slot_atom(ShapeId { raw: obj_shape }, matom) is .Some(slot) {
+                                    if obj_shape == DICT_SHAPE.raw {
+                                        if vm.heap.get_own_prop_atom_nan(oid, matom) is .Some(dv) {
+                                            callee_val = .Some(dv.to_value())
+                                        }
+                                    } else if vm.heap.shape_slot_atom(ShapeId { raw: obj_shape }, matom) is .Some(slot) {
                                         let su = slot.to_u64()
                                         if su < vm.heap.obj_slot_len(oidx) {
                                             if ic_slot_id != IC_NONE_SLOT {
@@ -8545,7 +8645,7 @@ priv fn run_chunk_from(
                         if val is .Function(mfid) {
                             let mfidx = mfid.raw.to_u64()
                             if mfidx < vm.heap.functions.len() && vm.heap.functions[mfidx].alive {
-                                vm.heap.functions[mfidx].home_obj = .Some(oid)
+                                vm.heap.write_barrier_root(.Object(oid)); vm.heap.functions[mfidx].home_obj = .Some(oid)
                             }
                         }
                         let obj_shape = vm.heap.objects[oidx].shape.raw
@@ -8568,7 +8668,7 @@ priv fn run_chunk_from(
                             }
                         }
                         let (new_shape, slot) = vm.heap.set_prop_with_slot(oid, key, val)
-                        if op_pc < vm.chunks[cid].ic_slots.len() && vm.chunks[cid].ic_slots[op_pc] != IC_NONE_SLOT {
+                        if op_pc < vm.chunks[cid].ic_slots.len() && vm.chunks[cid].ic_slots[op_pc] != IC_NONE_SLOT && obj_shape != DICT_SHAPE.raw && new_shape != DICT_SHAPE {
                             vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].shape0 = obj_shape
                             vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].slot0 = slot
                             vm.chunks[cid].ics[vm.chunks[cid].ic_slots[op_pc].to_u64()].target0 = new_shape.raw
@@ -8654,33 +8754,40 @@ priv fn run_chunk_from(
                             }
                         }
                         let patom = vm.chunks[cid].name_atoms[ni.to_u64()]
-                        if vm.heap.shape_slot_atom(ShapeId { raw: obj_shape }, patom) is .Some(slot) {
-                            let su = slot.to_u64()
-                            if su < vm.heap.obj_slot_len(oidx) {
-                                if ic_slot_id != IC_NONE_SLOT {
-                                    ic_record_own_prop(mut vm.chunks[cid].ics[ic_slot_id.to_u64()], obj_shape, slot)
-                                }
-                                vm.ic_misses += 1
-                                stack[slen - 1] = vm.heap.obj_slot_nan(oidx, su).to_value()
+                        if obj_shape == DICT_SHAPE.raw {
+                            if vm.heap.get_own_prop_atom_nan(oid, patom) is .Some(dv) {
+                                stack[slen - 1] = dv.to_value()
                                 continue
                             }
-                        }
-                        let prop: view str = vm.chunks[cid].names[ni.to_u64()]
-                        if !prop.starts_with("\0priv:") {
-                            if vm.heap.objects[oidx].proto is .Some(poid)
-                                && vm.heap.get_proto_prop_atom_ic(oid, patom) is .Some((h_oid, h_slot, pv))
-                            {
-                                if ic_slot_id != IC_NONE_SLOT {
-                                    ic_record_proto_prop(mut vm.chunks[cid].ics[ic_slot_id.to_u64()], obj_shape, poid.raw, h_oid.raw, h_slot, vm.heap.proto_epoch)
+                        } else {
+                            if vm.heap.shape_slot_atom(ShapeId { raw: obj_shape }, patom) is .Some(slot) {
+                                let su = slot.to_u64()
+                                if su < vm.heap.obj_slot_len(oidx) {
+                                    if ic_slot_id != IC_NONE_SLOT {
+                                        ic_record_own_prop(mut vm.chunks[cid].ics[ic_slot_id.to_u64()], obj_shape, slot)
+                                    }
+                                    vm.ic_misses += 1
+                                    stack[slen - 1] = vm.heap.obj_slot_nan(oidx, su).to_value()
+                                    continue
                                 }
-                                vm.ic_misses += 1
-                                stack[slen - 1] = pv
-                                continue
                             }
-                            if !vm.heap.proto_chain_has_meta(oid) {
-                                vm.ic_misses += 1
-                                stack[slen - 1] = vm.heap.get_prop(oid, prop)
-                                continue
+                            let prop: view str = vm.chunks[cid].names[ni.to_u64()]
+                            if !prop.starts_with("\0priv:") {
+                                if vm.heap.objects[oidx].proto is .Some(poid)
+                                    && vm.heap.get_proto_prop_atom_ic(oid, patom) is .Some((h_oid, h_slot, pv))
+                                {
+                                    if ic_slot_id != IC_NONE_SLOT {
+                                        ic_record_proto_prop(mut vm.chunks[cid].ics[ic_slot_id.to_u64()], obj_shape, poid.raw, h_oid.raw, h_slot, vm.heap.proto_epoch)
+                                    }
+                                    vm.ic_misses += 1
+                                    stack[slen - 1] = pv
+                                    continue
+                                }
+                                if !vm.heap.proto_chain_has_meta(oid) {
+                                    vm.ic_misses += 1
+                                    stack[slen - 1] = vm.heap.get_prop(oid, prop)
+                                    continue
+                                }
                             }
                         }
                     }
@@ -8764,7 +8871,7 @@ priv fn run_chunk_from(
                         {
                             let prop_owned = prop.to_owned()
                             let (new_shape, slot) = vm.heap.set_prop_with_slot(oid, prop_owned, val)
-                            if ic_slot_id != IC_NONE_SLOT {
+                            if ic_slot_id != IC_NONE_SLOT && obj_shape != DICT_SHAPE.raw && new_shape != DICT_SHAPE {
                                 let ic_u = ic_slot_id.to_u64()
                                 vm.chunks[cid].ics[ic_u].kind = IC_KIND_SET_TRANS
                                 vm.chunks[cid].ics[ic_u].count = 1u8
@@ -8797,20 +8904,17 @@ priv fn run_chunk_from(
                 }
             }
             .MakeClosure(fn_cid) => {
-                vm.heap.mark_nursery_dirty()
                 let fidx = fn_cid.to_u64()
-                let params = vm.chunks[fidx].params.clone()
                 let fname = vm.chunks[fidx].name.clone()
                 let is_async = vm.chunks[fidx].is_async
                 let is_generator = vm.chunks[fidx].is_generator
                 let is_arrow = vm.chunks[fidx].is_arrow
                 let is_method = vm.chunks[fidx].is_method
-                let fid = heap_alloc_closure_full(mut vm.heap, move params, fn_cid, .Some(cur_env), fname, is_async, is_generator)
+                let fid = heap_alloc_closure_full(mut vm.heap, [], fn_cid, .Some(cur_env), fname, is_async, is_generator)
                 let fi = fid.raw.to_u64()
                 vm.heap.functions[fi].is_arrow = is_arrow
                 vm.heap.functions[fi].is_constructor = !is_arrow && !is_method && !is_async && !is_generator
-                vm.heap.functions[fi].arity = vm.chunks[fidx].arity
-                vm.heap.functions[fi].source_text = vm.chunks[fidx].source_text.clone()
+                vm.heap.functions[fi].arity = .Some(vm.chunks[fidx].arity ?? vm.chunks[fidx].params.len().to_u32())
                 stack.push(.Function(fid))
             }
             .YieldStarNext(target) => {
@@ -9121,15 +9225,7 @@ priv fn run_chunk_from(
                                         continue
                                     } else if ta.kind == .Float64 && ta.byte_offset + ta.length * 8 <= vm.heap.array_buffers[bidx].bytes.len() {
                                         let bpos = ta.byte_offset + idx_u * 8
-                                        let bs = vm.heap.array_buffers[bidx].bytes
-                                        let bits = bs[bpos].to_u64()
-                                            | (bs[bpos + 1].to_u64() << 8u64)
-                                            | (bs[bpos + 2].to_u64() << 16u64)
-                                            | (bs[bpos + 3].to_u64() << 24u64)
-                                            | (bs[bpos + 4].to_u64() << 32u64)
-                                            | (bs[bpos + 5].to_u64() << 40u64)
-                                            | (bs[bpos + 6].to_u64() << 48u64)
-                                            | (bs[bpos + 7].to_u64() << 56u64)
+                                        let bits = std.bytes.load_u64_le(vm.heap.array_buffers[bidx].bytes, bpos)
                                         stack[slen - 2] = .Number(std.f64.from_bits(bits))
                                         stack.truncate(slen - 1)
                                         continue
@@ -9160,14 +9256,11 @@ priv fn run_chunk_from(
                         vm.heap.ensure_flat_str(ksid)
                         let kidx = ksid.raw.to_u64()
                         if kidx < vm.heap.strings.len() && (vm.heap.strings[kidx].is_empty() || vm.heap.strings[kidx].byte(0) != 0u8) {
-                            if vm.heap.lookup_atom(vm.heap.strings[kidx]) is .Some(atom) {
-                                if vm.heap.shape_slot_atom(vm.heap.objects[oidx].shape, atom) is .Some(slot) {
-                                    let su = slot.to_u64()
-                                    if su < vm.heap.obj_slot_len(oidx) {
-                                        stack[slen - 2] = vm.heap.obj_slot_nan(oidx, su).to_value()
-                                        stack.truncate(slen - 1)
-                                        continue
-                                    }
+                            if vm.heap.lookup_atom_for_str_id(ksid) is .Some(atom) {
+                                if vm.heap.get_own_prop_atom_nan(oid, atom) is .Some(v) {
+                                    stack[slen - 2] = v.to_value()
+                                    stack.truncate(slen - 1)
+                                    continue
                                 } else if vm.heap.objects[oidx].proto == vm.heap.default_object_proto {
                                     if vm.heap.default_object_proto is .Some(dop) {
                                         let pidx = dop.raw.to_u64()
@@ -9176,7 +9269,7 @@ priv fn run_chunk_from(
                                             && !vm.heap.objects[pidx].has_meta
                                             && vm.heap.objects[pidx].proto.is_none()
                                             && vm.heap.objects[pidx].proto_proxy.is_none()
-                                            && vm.heap.shape_slot_atom(vm.heap.objects[pidx].shape, atom).is_none()
+                                            && vm.heap.get_own_prop_atom_nan(dop, atom).is_none()
                                         {
                                             stack[slen - 2] = .Undefined
                                             stack.truncate(slen - 1)
@@ -9230,14 +9323,7 @@ priv fn run_chunk_from(
                                     } else if ta.kind == .Float64 && ta.byte_offset + ta.length * 8 <= vm.heap.array_buffers[bidx].bytes.len() {
                                         let bpos = ta.byte_offset + idx_u * 8
                                         let bits = std.f64.to_bits(nv)
-                                        vm.heap.array_buffers[bidx].bytes[bpos] = (bits & 255u64).to_u8()
-                                        vm.heap.array_buffers[bidx].bytes[bpos + 1] = ((bits >> 8u64) & 255u64).to_u8()
-                                        vm.heap.array_buffers[bidx].bytes[bpos + 2] = ((bits >> 16u64) & 255u64).to_u8()
-                                        vm.heap.array_buffers[bidx].bytes[bpos + 3] = ((bits >> 24u64) & 255u64).to_u8()
-                                        vm.heap.array_buffers[bidx].bytes[bpos + 4] = ((bits >> 32u64) & 255u64).to_u8()
-                                        vm.heap.array_buffers[bidx].bytes[bpos + 5] = ((bits >> 40u64) & 255u64).to_u8()
-                                        vm.heap.array_buffers[bidx].bytes[bpos + 6] = ((bits >> 48u64) & 255u64).to_u8()
-                                        vm.heap.array_buffers[bidx].bytes[bpos + 7] = ((bits >> 56u64) & 255u64).to_u8()
+                                        vm.heap.array_buffers[bidx].bytes.put_u64_le(bpos, bits)
                                         if is_discard {
                                             stack.truncate(slen - 3)
                                         } else {
@@ -9646,10 +9732,10 @@ priv fn prepare_js_call_env(
     let idx = fid.raw.to_u64()
     let chunk_id = vm.heap.functions[idx].chunk_id
     let parent_env = vm.heap.functions[idx].env ?? vm.global_env
-    let params = vm.heap.functions[idx].params.clone()
     let super_ctor = vm.heap.functions[idx].super_ctor
     let home_obj = vm.heap.functions[idx].home_obj
     let cid = chunk_id.to_u64()
+    let nparams = vm.chunks[cid].params.len()
     let is_arrow = vm.chunks[cid].is_arrow
     let self_name = vm.chunks[cid].self_name.clone()
     let rest_param = vm.chunks[cid].rest_param.clone()
@@ -9723,13 +9809,13 @@ priv fn prepare_js_call_env(
                 vm.heap.set_prop(args_oid, "callee", .Function(fid))
                 vm.heap.set_prop_meta(args_oid, "callee", PropMeta { writable: true, enumerable: false, configurable: true })
                 vm.heap.set_prop(args_oid, "\0arg_env", .Number(call_env.raw.to_f64()))
-                let map_limit = std.num.min(args.len(), params.len())
+                let map_limit = std.num.min(args.len(), nparams)
                 for mi in 0..map_limit {
-                    let pname = params[mi]
+                    let pname = vm.chunks[cid].params[mi]
                     if !pname.starts_with("\0") {
                         // Only map the LAST occurrence of duplicate parameter names per ES262 10.4.4.7
-                        let is_last = for mj in (mi + 1)..params.len() {
-                            if params[mj] == pname { break false }
+                        let is_last = for mj in (mi + 1)..nparams {
+                            if vm.chunks[cid].params[mj] == pname { break false }
                         } else {
                             true
                         }
@@ -9746,13 +9832,13 @@ priv fn prepare_js_call_env(
         for bname in vm.chunks[cid].param_bound_names {
             vm.heap.env_define(call_env, bname, .Uninitialized)
         }
-        for i in 0..params.len() {
+        for i in 0..nparams {
             let arg_val = if i < args.len() { args[i] } else { Value.Undefined }
             vm.heap.env_define(call_env, "\0parg_$i", arg_val)
         }
         if !rest_param.is_empty() {
             let rest_items: Vec<Value> = []
-            let i = params.len()
+            let i = nparams
             while i < args.len() {
                 rest_items.push(args[i])
                 i += 1
@@ -9762,13 +9848,13 @@ priv fn prepare_js_call_env(
         }
         vm.heap.envs[call_env.raw.to_u64()].is_param_scope = true
     } else {
-        for i in 0..params.len() {
+        for i in 0..nparams {
             let arg_val = if i < args.len() { args[i] } else { Value.Undefined }
-            vm.heap.env_define(call_env, params[i], arg_val)
+            vm.heap.env_define(call_env, vm.chunks[cid].params[i], arg_val)
         }
         if !rest_param.is_empty() {
             let rest_items: Vec<Value> = []
-            let i = params.len()
+            let i = nparams
             while i < args.len() {
                 rest_items.push(args[i])
                 i += 1
@@ -13576,6 +13662,7 @@ priv fn call_native(
             .Function(tfid) => {
                 let tidx = tfid.raw.to_u64()
                 if tidx < vm.heap.functions.len() {
+                    vm.heap.write_barrier_root(proto_arg)
                     vm.heap.functions[tidx].fn_proto_override = .Some(proto_arg)
                     let pp = vm.heap.ensure_fn_props(tfid)
                     match proto_arg {
@@ -14826,7 +14913,7 @@ priv fn json_doc_node_to_nan(
             let oidx = oid.raw.to_u64()
             if oidx < heap.objects.len() && !heap.objects[oidx].is_exotic {
                 let sh = heap.objects[oidx].shape
-                if sh.raw != 0u32 && !heap.shapes[sh.raw.to_u64()].prop_names.is_empty() {
+                if sh.raw != 0u32 && sh != DICT_SHAPE && sh.raw.to_u64() < heap.shapes.len() && !heap.shapes[sh.raw.to_u64()].prop_names.is_empty() {
                     last_shape = .Some(sh)
                 }
             }

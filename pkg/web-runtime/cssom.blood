@@ -897,10 +897,12 @@ priv fn call_dom_style_method(
                     let b_uri = s13_doc_base_uri(vm, web, dom, dom_owner_doc_oid(vm, web, nid))
                     vm.heap.set_prop(vm.global_obj, "\0style_bg_base_${nid.raw}", .Str(vm.heap.alloc_str(b_uri)))
                 }
+                web.style_epoch += 1
             }
             let fresh_opt = dom.get_element_attr(nid, "style")
             if fresh_opt != old {
                 web.dom_mutation_epoch += 1
+                web.style_epoch += 1
                 if web.node_attrs.contains(nid.raw) {
                     dom_attrs_sync_one_raw(mut vm, mut web, nid, "style", fresh_opt ?? "")
                 }
@@ -917,6 +919,7 @@ priv fn call_dom_style_method(
         let fresh_opt = dom.get_element_attr(nid, "style")
         if !old.is_empty() || fresh_opt != old_attr {
             web.dom_mutation_epoch += 1
+            web.style_epoch += 1
             if web.node_attrs.contains(nid.raw) {
                 match fresh_opt {
                     .Some(fresh) => dom_attrs_sync_one_raw(mut vm, mut web, nid, "style", fresh)
@@ -2550,6 +2553,7 @@ priv fn css_sync_sheet_or_dom(mut vm: js.Vm, mut web: WebState, mut dom: html.Ar
         }
     }
     web.dom_mutation_epoch += 1
+    web.style_epoch += 1
 }
 
 priv fn css_make_style_element_sheet(mut vm: js.Vm, mut web: WebState, dom: html.Arena, snid: html.NodeId, rs_proto: Option<js.ObjId>) -> js.ObjId {
@@ -4500,60 +4504,62 @@ priv fn s13_is_shorthand_prop(prop: str) -> bool {
         || prop == "transition" || prop == "word-wrap"
 }
 
-priv fn s13_computed_style_prop_names(vm: js.Vm, web: WebState, dom: html.Arena, nid: html.NodeId) -> Vec<str> {
+priv fn s13_computed_style_prop_names_cached(mut vm: js.Vm, mut web: WebState, dom: html.Arena, nid: html.NodeId) -> Vec<str> {
     if !s13_is_node_in_document(vm, web, dom, nid) || !s16_is_in_rendered_flat_tree(vm, web, dom, nid) {
         return []
     }
-    let std_props: Vec<str> = []
-    for p in supported_css_property_list() {
-        if !s13_is_shorthand_prop(p) && !std_props.contains(p) {
-            std_props.push(p.clone())
-        }
+    if web.computed_prop_names_epoch != web.style_epoch || web.computed_prop_names_dom_epoch != web.dom_mutation_epoch {
+        web.computed_prop_names_cache.clear()
+        web.computed_prop_names_epoch = web.style_epoch
+        web.computed_prop_names_dom_epoch = web.dom_mutation_epoch
     }
-    // Sort standard CSS property names lexicographically (CSSOM getComputedStyle property order)
-    let order: Vec<u64> = []
-    for i in 0..std_props.len() { order.push(i) }
-    for i in 0..order.len() {
-        for j in (i + 1)..order.len() {
-            let ii = order[i]
-            let jj = order[j]
-            if std_props[jj] < std_props[ii] {
-                order[i] = jj
-                order[j] = ii
+    if web.computed_prop_names_cache.lookup(nid.raw) is .Some(cached) {
+        return cached
+    }
+    if web.computed_std_prop_names.is_empty() {
+        let std_props: Vec<str> = []
+        for p in supported_css_property_list() {
+            if !s13_is_shorthand_prop(p) && !std_props.contains(p) {
+                std_props.push(p.clone())
             }
         }
+        std_props.sort()
+        web.computed_std_prop_names = move std_props
     }
-    let out: Vec<str> = []
-    for oi in order {
-        out.push(std_props[oi].clone())
-    }
-    // Append active custom properties on this element (excluding guaranteed-invalid values)
+    let out = web.computed_std_prop_names.clone()
     let tree_root = dom_get_root_node(vm, web, dom, nid, false)
-    let rules = collect_document_css_rules_for_root(vm, web, dom, tree_root)
-    let reg_props = css_collect_registered_props(vm, web, dom)
-    let keyframes = s14_collect_keyframes_for_root_vm(vm, web, dom, tree_root)
-    let vars = css_resolve_custom_props(vm, web, dom, nid, .None, rules, reg_props, keyframes)
-    for vk in vars.keys_view() {
-        if vk.starts_with("--") && !out.contains(vk) {
-            let rv = vars.lookup(vk) ?? ""
-            let is_valid = if css_is_var_in_cycle(vk, vars) {
-                false
-            } else if css_contains_var(rv) {
-                match css_subst_vars_res(rv, vars, dom, nid, 0, [vk.clone()]) {
-                    .Ok(sv) => std.text.ascii_lower_str(sv.trim()) != "initial"
-                    _ => match reg_props.lookup(vk) {
-                        .Some(rp) => rp.initial_value.is_some()
-                        .None => false
+    let fp_ok = web.css_rules_cache_valid && web.css_rules_cache_epoch == web.dom_mutation_epoch && web.css_rules_cache_root == tree_root.raw
+    let need_cp = !fp_ok || web.has_css_reg_props || web.css_rules_cache_fp.contains("--") || web.css_rules_cache_fp.contains("@property")
+        || s14_ancestors_have_inline_custom_prop(dom, nid)
+        || s14_ancestors_have_shadow_root(vm, web, dom, nid)
+    if need_cp {
+        let rules = collect_document_css_rules_for_root(vm, web, dom, tree_root)
+        let reg_props = css_collect_registered_props(vm, web, dom)
+        let keyframes = s14_collect_keyframes_for_root_vm(vm, web, dom, tree_root)
+        let vars = css_resolve_custom_props(vm, web, dom, nid, .None, rules, reg_props, keyframes)
+        for vk in vars.keys_view() {
+            if vk.starts_with("--") && !out.contains(vk) {
+                let rv = vars.lookup(vk) ?? ""
+                let is_valid = if css_is_var_in_cycle(vk, vars) {
+                    false
+                } else if css_contains_var(rv) {
+                    match css_subst_vars_res(rv, vars, dom, nid, 0, [vk.clone()]) {
+                        .Ok(sv) => std.text.ascii_lower_str(sv.trim()) != "initial"
+                        _ => match reg_props.lookup(vk) {
+                            .Some(rp) => rp.initial_value.is_some()
+                            .None => false
+                        }
                     }
+                } else {
+                    std.text.ascii_lower_str(rv.trim()) != "initial"
                 }
-            } else {
-                std.text.ascii_lower_str(rv.trim()) != "initial"
-            }
-            if is_valid {
-                out.push(vk.clone())
+                if is_valid {
+                    out.push(vk.clone())
+                }
             }
         }
     }
+    web.computed_prop_names_cache.insert(nid.raw, out.clone())
     out
 }
 
@@ -5002,7 +5008,7 @@ priv fn call_s13_cssom_anim_native(
             .Object(oid) => {
                 if has_dom && vm.heap.get_own_prop(oid, "\0cs_nid") is .Some(.Number(cs_n)) {
                     let nid = html.NodeId { raw: cs_n.to_u32() }
-                    for p in s13_computed_style_prop_names(vm, web, dom, nid) {
+                    for p in s13_computed_style_prop_names_cached(mut vm, mut web, dom, nid) {
                         items.push(.Str(vm.heap.alloc_str(p)))
                     }
                 } else if vm.heap.get_own_prop(oid, "\0decls_text") is .Some(.Str(sid)) {
@@ -5044,7 +5050,7 @@ priv fn call_s13_cssom_anim_native(
             .Object(oid) => {
                 if has_dom && vm.heap.get_own_prop(oid, "\0cs_nid") is .Some(.Number(cs_n)) {
                     let nid = html.NodeId { raw: cs_n.to_u32() }
-                    let names = s13_computed_style_prop_names(vm, web, dom, nid)
+                    let names = s13_computed_style_prop_names_cached(mut vm, mut web, dom, nid)
                     if idx < names.len() {
                         return .Some(.Str(vm.heap.alloc_str(names[idx].clone())))
                     }
