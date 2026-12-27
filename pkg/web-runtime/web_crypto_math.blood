@@ -12,7 +12,8 @@ priv enum CryptoMathErr {
 }
 
 // =========================================================================
-// PRNG (deterministic-seeded xoshiro256** fed from VM state)
+// CSPRNG (host-seeded ChaCha20 counter stream; deterministic SplitMix64 fallback
+// only when no host entropy seed has been installed, e.g. pure unit tests)
 // =========================================================================
 
 @overflow(wrap)
@@ -24,8 +25,90 @@ priv fn wc_splitmix64(mut x: u64) -> u64 {
     z ^ (z >> 31u64)
 }
 
+priv fn wc_hex_encode(bytes: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2u64)
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        out.push_byte(hex.byte(((b >> 4u8) & 0x0Fu8).to_u64()))
+        out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+priv fn wc_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn wc_hex_decode_key32(s: str) -> Option<[u8; 32]> {
+    if s.len != 64u64 { return .None }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        let hi = wc_hex_nibble(s.byte(i * 2u64)) ?? return .None
+        let lo = wc_hex_nibble(s.byte(i * 2u64 + 1u64)) ?? return .None
+        key[i] = (hi << 4u8) | lo
+    }
+    .Some(key)
+}
+
+/// Install host-provided entropy as the CSPRNG seed for this runtime. The key is
+/// derived with SHA-256 and drives a ChaCha20 counter stream; calling again reseeds.
+pub fn WebRuntime.seed_csprng(mut rt: WebRuntime, seed_bytes: [u8]) {
+    let digest: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(seed_bytes, mut digest)
+    let key_hex = wc_hex_encode(digest)
+    rt.vm.heap.set_prop(rt.vm.global_obj, "\0csprng_key", .Str(rt.vm.heap.alloc_str(key_hex)))
+    rt.vm.heap.set_prop(rt.vm.global_obj, "\0csprng_ctr", .Str(rt.vm.heap.alloc_str("0")))
+}
+
+/// True when the host has installed an entropy seed and CSPRNG output is not using
+/// the pure-test deterministic fallback.
+pub fn WebRuntime.csprng_is_seeded(rt: WebRuntime) -> bool {
+    match rt.vm.heap.get_own_prop(rt.vm.global_obj, "\0csprng_key") {
+        .Some(.Str(_)) => true,
+        _ => false
+    }
+}
+
 @overflow(wrap)
 priv fn wc_fill_random_bytes(mut vm: js.Vm, mut web: WebState, mut out: [u8]) {
+    let _ = web
+    if vm.heap.get_own_prop(vm.global_obj, "\0csprng_key") is .Some(.Str(ksid)) {
+        let key_str = vm.heap.get_str(ksid)
+        if wc_hex_decode_key32(key_str) is .Some(key) {
+            let ctr_str = match vm.heap.get_own_prop(vm.global_obj, "\0csprng_ctr") {
+                .Some(.Str(csid)) => vm.heap.get_str(csid),
+                _ => "0"
+            }
+            let ctr: u64 = (try std.num.parse_u64(ctr_str)).ok() ?? 0u64
+            let nonce: [u8; 12] = [0u8; 12]
+            let block: [u8; 64] = [0u8; 64]
+            let i: u64 = 0
+            while i < out.len {
+                let counter_lo = (ctr & 0xFFFF_FFFFu64).to_u32()
+                let nonce_hi = ((ctr >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+                nonce[0] = (nonce_hi & 0xFFu32).to_u8()
+                nonce[1] = ((nonce_hi >> 8u32) & 0xFFu32).to_u8()
+                nonce[2] = ((nonce_hi >> 16u32) & 0xFFu32).to_u8()
+                nonce[3] = ((nonce_hi >> 24u32) & 0xFFu32).to_u8()
+                std.crypto.chacha20_block(key, counter_lo, nonce, mut block)
+                let rem = out.len - i
+                let take = if rem < 64u64 { rem } else { 64u64 }
+                for b in 0..take {
+                    out[i + b] = block[b]
+                }
+                i += take
+                ctr += 1u64
+                if ctr == 0u64 { break }
+            }
+            vm.heap.set_prop(vm.global_obj, "\0csprng_ctr", .Str(vm.heap.alloc_str("$ctr")))
+            return
+        }
+    }
+    // Deterministic fallback for pure-runtime tests without a host seed.
     let i: u64 = 0
     while i < out.len {
         vm.perf_calls = vm.perf_calls + 1u64
