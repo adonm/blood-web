@@ -663,7 +663,16 @@ priv fn State.finish_full_layout_preserving_sheets(
             ops: []
         },
     )
-    paint.record_display_list_into_with_mode(doc, palette, canvas_cmds, Map.new(), eff_mode, mut dl)
+    paint.record_display_list_rich_into_with_mode(
+        s.tabs[idx].dom,
+        styles,
+        doc,
+        palette,
+        canvas_cmds,
+        s.dark_mode,
+        eff_mode,
+        mut dl,
+    )
     let forms = web_storage.extract_forms(s.tabs[idx].dom)
 
     s.tabs[idx].title = doc.title.clone()
@@ -679,8 +688,10 @@ priv fn State.finish_full_layout_preserving_sheets(
     s.tabs[idx].display_list = move dl
     s.tabs[idx].canvas_cmds = move canvas_cmds
     s.tabs[idx].forms = move forms
-    s.tabs[idx].cache_has_custom_metrics = !used_cache
+    s.tabs[idx].cache_font_metrics = s.font_metrics
+    let _ = used_cache
     s.tabs[idx].tick_snapshot_valid = false
+    s.tabs[idx].tick_snapshot_epoch = 0
     s.tabs[idx].patched_para_blocks.clear()
 
     let stats = RenderStats {
@@ -1168,11 +1179,7 @@ pub fn State.apply_text_mutation(
 /// Ensure the active tab's DOM node snapshot is populated before running JS that mutates the DOM.
 pub fn State.ensure_dom_snapshot(mut s: State) {
     let idx = s.active_tab
-    if idx >= s.tabs.len() { return }
-    if !s.tabs[idx].tick_snapshot_valid {
-        s.tabs[idx].tick_snapshots = build_dom_snapshots(s.tabs[idx].dom)
-        s.tabs[idx].tick_snapshot_valid = true
-    }
+    state_ensure_tick_snapshot(mut s, idx)
 }
 
 /// Diff the active tab's live DOM against its pre-mutation snapshot and apply incremental
@@ -1188,7 +1195,9 @@ pub fn State.sync_dom_mutations_incremental(mut s: State, canvas_mutated: bool) 
         s.tabs[idx].paint_mode,
     )
     let sync_doc = eff_mode != .HeadlessNoPaint
-    rerender_tab_incremental_diff(mut s, idx, canvas_mutated, sync_doc)
+    let changed = rerender_tab_incremental_diff(mut s, idx, canvas_mutated, sync_doc)
+    state_retag_tick_snapshot_epoch(mut s, idx)
+    changed
 }
 
 priv fn rerender_tab_incremental_diff(
@@ -1203,6 +1212,15 @@ priv fn rerender_tab_incremental_diff(
     {
         state_rerender_tab_from_live_dom(mut s, idx)
         return true
+    }
+
+    // Fast path: if the VM's DOM mutation epoch has not advanced since this snapshot was
+    // captured, no node can have changed — skip the O(N) `snapshot_dom_node` traversal.
+    if s.tabs[idx].tick_snapshot_epoch == state_vm_dom_mutation_epoch(s, idx) {
+        if canvas_mutated {
+            state_rerender_tab_canvas_only(mut s, idx)
+        }
+        return false
     }
 
     let n = s.tabs[idx].dom.nodes.len()
@@ -1429,6 +1447,63 @@ priv fn rerender_tab_incremental_diff(
     true
 }
 
+priv fn State.dispatch_dom_event_incremental_core(
+    mut s: State,
+    dom_id: u32,
+    event_type: str,
+    key: str,
+    value: str,
+) -> bool needs { web_runtime.Fetch } {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return false }
+    if s.tabs[idx].vm.is_none() { return false }
+    state_ensure_tick_snapshot(mut s, idx)
+    let .Some(vm) = std.mem.replace(mut s.tabs[idx].vm, .None) else { return false }
+    let dom = std.mem.replace(mut s.tabs[idx].dom, web_html.Arena.new())
+
+    let report = vm.dispatch_user_event_with_fetch(
+        mut dom,
+        web_html.NodeId { raw: dom_id },
+        event_type,
+        key,
+        value,
+    )
+
+    let origin = s.tabs[idx].url.origin()
+    let ts = s.tabs[idx].last_tick_ms
+    sync_vm_storage(origin, vm.web.storage, mut s.policy, mut s.origin_storage, ts)
+
+    s.tabs[idx].metrics.js_instructions = vm.vm.instructions
+    s.tabs[idx].metrics.js_logs = vm.vm.console_logs.clone()
+    for err in report.errors {
+        s.tabs[idx].metrics.js_errors.push(err.clone())
+    }
+
+    s.tabs[idx].dom = move dom
+    s.tabs[idx].vm = .Some(move vm)
+
+    let changed = report.dom_mutated || report.canvas_mutated
+    if report.dom_mutated {
+        let eff_mode = effective_paint_mode(
+            s.headless_no_paint,
+            s.paint_mode,
+            s.tabs[idx].headless_no_paint,
+            s.tabs[idx].paint_mode,
+        )
+        let sync_doc = eff_mode != .HeadlessNoPaint
+        let _ = rerender_tab_incremental_diff(mut s, idx, report.canvas_mutated, sync_doc)
+        state_retag_tick_snapshot_epoch(mut s, idx)
+    } else {
+        if report.canvas_mutated {
+            state_rerender_tab_canvas_only(mut s, idx)
+        }
+        // A host may have written directly to the DOM before dispatching (e.g. toggling a
+        // checkbox attribute); distrust the epoch so the next sync performs a full diff scan.
+        state_mark_dom_epoch_untrusted(mut s, idx)
+    }
+    changed
+}
+
 /// Dispatch a user DOM event on `dom_id` and incrementally restyle + relayout ONLY mutated nodes
 /// via `RuleIndex` + `IncrementalLayoutState.relayout_dirty_subtrees`.
 pub fn State.dispatch_dom_event_incremental(
@@ -1439,49 +1514,26 @@ pub fn State.dispatch_dom_event_incremental(
     value: str,
 ) -> bool {
     provide { web_runtime.Fetch.Offline } {
-        let idx = s.active_tab
-        if idx >= s.tabs.len() { return false }
-        let .Some(vm) = std.mem.replace(mut s.tabs[idx].vm, .None) else { return false }
-        if !s.tabs[idx].tick_snapshot_valid {
-            s.tabs[idx].tick_snapshots = build_dom_snapshots(s.tabs[idx].dom)
-            s.tabs[idx].tick_snapshot_valid = true
-        }
-        let dom = std.mem.replace(mut s.tabs[idx].dom, web_html.Arena.new())
+        s.dispatch_dom_event_incremental_core(dom_id, event_type, key, value)
+    }
+}
 
-        let report = vm.dispatch_user_event_with_fetch(
-            mut dom,
-            web_html.NodeId { raw: dom_id },
-            event_type,
-            key,
-            value,
-        )
-
-        let origin = s.tabs[idx].url.origin()
-        let ts = s.tabs[idx].last_tick_ms
-        sync_vm_storage(origin, vm.web.storage, mut s.policy, mut s.origin_storage, ts)
-
-        s.tabs[idx].metrics.js_instructions = vm.vm.instructions
-        s.tabs[idx].metrics.js_logs = vm.vm.console_logs.clone()
-        for err in report.errors {
-            s.tabs[idx].metrics.js_errors.push(err.clone())
-        }
-
-        s.tabs[idx].dom = move dom
-        s.tabs[idx].vm = .Some(move vm)
-
-        let changed = report.dom_mutated || report.canvas_mutated
-        if report.dom_mutated {
-            let eff_mode = effective_paint_mode(
-                s.headless_no_paint,
-                s.paint_mode,
-                s.tabs[idx].headless_no_paint,
-                s.tabs[idx].paint_mode,
-            )
-            let sync_doc = eff_mode != .HeadlessNoPaint
-            let _ = rerender_tab_incremental_diff(mut s, idx, report.canvas_mutated, sync_doc)
-        } else if report.canvas_mutated {
-            state_rerender_tab_canvas_only(mut s, idx)
-        }
-        changed
+/// Live-fetch variant of `dispatch_dom_event_incremental` using `BrowserJsFetch`, routing the
+/// event through incremental `RuleIndex` restyle + `IncrementalLayoutState.relayout_dirty_subtrees`
+/// instead of a full `ROOT_NODE` repaint. Supports custom calibrated `FontMetricsSpec` on the
+/// tab's retained incremental layout state.
+pub fn State.dispatch_dom_event_incremental_live(
+    mut s: State,
+    dom_id: u32,
+    event_type: str,
+    key: str,
+    value: str,
+) -> bool needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
+    let idx = s.active_tab
+    if idx >= s.tabs.len() { return false }
+    let base_url = effective_base_url(s.tabs[idx].url, s.tabs[idx].dom)
+    let policy_snapshot = s.policy.clone()
+    provide { BrowserJsFetch(base_url, policy_snapshot) } {
+        s.dispatch_dom_event_incremental_core(dom_id, event_type, key, value)
     }
 }

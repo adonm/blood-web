@@ -105,11 +105,12 @@ pub struct TabState {
     priv cache_viewport_height: f32 = 0.0
     priv cache_dark_mode: bool = true
     priv cache_style_hash: u64 = 0
-    priv cache_has_custom_metrics: bool = false
+    priv cache_font_metrics: layout.FontMetricsSpec = layout.FontMetricsSpec {}
     priv cache_has_shadow: bool = false
     priv cache_has_custom_props: bool = false
     priv cache_has_container_queries: bool = false
     priv tick_snapshot_valid: bool = false
+    priv tick_snapshot_epoch: u64 = 0
     priv tick_snapshots: Vec<DomNodeSnapshot> = []
     priv patched_para_blocks: Vec<u64> = []
 }
@@ -209,7 +210,7 @@ pub struct PipelineResult {
     priv cache_viewport_height: f32 = 0.0
     priv cache_dark_mode: bool = true
     priv cache_style_hash: u64 = 0
-    priv cache_has_custom_metrics: bool = false
+    priv cache_font_metrics: layout.FontMetricsSpec = layout.FontMetricsSpec {}
     priv cache_has_shadow: bool = false
     priv cache_has_custom_props: bool = false
     priv cache_has_container_queries: bool = false
@@ -280,7 +281,7 @@ priv fn tab_from_built(
         cache_viewport_height: built.cache_viewport_height
         cache_dark_mode: built.cache_dark_mode
         cache_style_hash: built.cache_style_hash
-        cache_has_custom_metrics: built.cache_has_custom_metrics
+        cache_font_metrics: built.cache_font_metrics
         cache_has_shadow: built.cache_has_shadow
         cache_has_custom_props: built.cache_has_custom_props
         cache_has_container_queries: built.cache_has_container_queries
@@ -424,11 +425,13 @@ pub fn State.set_paint_mode(mut s: State, mode: paint.Mode) {
                 ops: []
             },
         )
-        paint.record_display_list_into_with_mode(
+        paint.record_display_list_rich_into_with_mode(
+            s.tabs[idx].dom,
+            s.tabs[idx].styles,
             s.tabs[idx].doc,
             palette,
             s.tabs[idx].canvas_cmds,
-            Map.new(),
+            s.dark_mode,
             mode,
             mut dl,
         )
@@ -687,27 +690,15 @@ priv fn build_tab_style_index(
 }
 
 priv fn record_display_list_for_mode(
+    dom: web_html.Arena,
+    styles: css.Tree,
     doc: layout.DisplayDoc,
     palette: css.Palette,
     canvas_cmds: Map<u32, Vec<paint.CanvasDrawCmd>>,
+    dark_mode: bool,
     mode: paint.Mode,
 ) -> paint.DisplayList {
-    match mode {
-        .HeadlessNoPaint => paint.record_display_list_with_mode(doc, palette, .HeadlessNoPaint)
-        .HitTestOnly => {
-            let dl = paint.DisplayList {
-                viewport_width: doc.viewport_width
-                content_height: doc.content_height
-                background: doc.canvas_background ?? palette.bg
-                ops: []
-                svg_count: 0
-                image_count: 0
-            }
-            paint.record_display_list_into_with_mode(doc, palette, canvas_cmds, Map.new(), .HitTestOnly, mut dl)
-            dl
-        }
-        .Full => paint.build_display_list_with_canvas(doc, palette, canvas_cmds)
-    }
+    paint.record_display_list_rich_with_mode(dom, styles, doc, palette, canvas_cmds, dark_mode, mode)
 }
 
 priv fn inherited_style_changed(a: css.ComputedStyle, b: css.ComputedStyle) -> bool {
@@ -861,6 +852,38 @@ priv fn build_dom_snapshots(dom: web_html.Arena) -> Vec<DomNodeSnapshot> {
         out.push(snapshot_dom_node(dom, i))
     }
     out
+}
+
+/// Sentinel epoch meaning the tab's DOM snapshot cannot be trusted to match the VM mutation
+/// epoch (e.g. direct host-side DOM writes happened outside the JS VM).
+priv const NO_TRUSTED_DOM_EPOCH: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv fn State.vm_dom_mutation_epoch(s: State, idx: u64) -> u64 {
+    if idx >= s.tabs.len() { return 0u64 }
+    match s.tabs[idx].vm {
+        .Some(vm) => vm.web.dom_mutation_epoch
+        .None => 0u64
+    }
+}
+
+/// Ensure the tab's pre-mutation DOM snapshot is populated and tagged with the VM mutation
+/// epoch at capture time so unchanged ticks can skip the O(N) `snapshot_dom_node` diff scan.
+priv fn State.ensure_tick_snapshot(mut s: State, idx: u64) {
+    if idx >= s.tabs.len() { return }
+    if !s.tabs[idx].tick_snapshot_valid {
+        let ep = s.vm_dom_mutation_epoch(idx)
+        s.tabs[idx].tick_snapshots = build_dom_snapshots(s.tabs[idx].dom)
+        s.tabs[idx].tick_snapshot_valid = true
+        s.tabs[idx].tick_snapshot_epoch = ep
+    }
+}
+
+/// Re-tag the live DOM snapshot with the VM's current mutation epoch after an incremental diff.
+priv fn State.retag_tick_snapshot_epoch(mut s: State, idx: u64) {
+    if idx >= s.tabs.len() { return }
+    if s.tabs[idx].tick_snapshot_valid {
+        s.tabs[idx].tick_snapshot_epoch = s.vm_dom_mutation_epoch(idx)
+    }
 }
 
 priv fn collect_small_element_descendants(
@@ -1033,47 +1056,29 @@ priv fn build_layout_doc_with_state(
     viewport_height: f32,
     font_metrics: layout.FontMetricsSpec,
 ) -> (layout.DisplayDoc, layout.PassStats, bool) {
-    let default_fm = layout.FontMetricsSpec {}
-    if font_metrics == default_fm {
-        layout_state.url = base_url.to_std_url()
-        let pass = layout_state.layout(
-            dom,
-            styles,
-            layout.Viewport { width: viewport_width, height: viewport_height },
-        )
-        let doc = layout_state.to_display_doc()
-        (move doc, pass, true)
-    } else {
-        let doc = layout.build_display_doc_with_metrics(
-            dom,
-            styles,
-            base_url.to_std_url(),
-            viewport_width,
-            font_metrics,
-        )
-        let pass = layout.PassStats {
-            reused_subtrees: 0
-            relaid_out_blocks: doc.blocks.len()
-            paint_only_skips: 0
-            full_rebuilds: 1
-            cache_hits: 0
-            cache_misses: 0
-        }
-        (move doc, pass, false)
-    }
+    // Custom calibrated host font metrics are first-class in `IncrementalLayoutState`;
+    // changing them invalidates the retained cache inside `layout(...)` / relayout.
+    layout_state.url = base_url.to_std_url()
+    let _ = layout_state.set_font_metrics(font_metrics)
+    let pass = layout_state.layout(
+        dom,
+        styles,
+        layout.Viewport { width: viewport_width, height: viewport_height },
+    )
+    let doc = layout_state.to_display_doc()
+    (move doc, pass, true)
 }
 
 priv fn State.tab_incremental_cache_ready(s: State, idx: u64) -> bool {
     if idx >= s.tabs.len() { return false }
-    let default_fm = layout.FontMetricsSpec {}
     s.tabs[idx].rule_index.is_some()
         && !s.tabs[idx].cache_has_shadow
         && s.tabs[idx].styles.styles.len() == s.tabs[idx].dom.nodes.len()
         && s.tabs[idx].cache_viewport_width == s.viewport_width
         && s.tabs[idx].cache_viewport_height == s.viewport_height
         && s.tabs[idx].cache_dark_mode == s.dark_mode
-        && s.font_metrics == default_fm
-        && !s.tabs[idx].cache_has_custom_metrics
+        && s.tabs[idx].layout_state.font_metrics == s.font_metrics
+        && s.tabs[idx].cache_font_metrics == s.font_metrics
 }
 
 priv fn State.rerender_tab_canvas_only(mut s: State, idx: u64) {
@@ -1099,11 +1104,13 @@ priv fn State.rerender_tab_canvas_only(mut s: State, idx: u64) {
             ops: []
         },
     )
-    paint.record_display_list_into_with_mode(
+    paint.record_display_list_rich_into_with_mode(
+        s.tabs[idx].dom,
+        s.tabs[idx].styles,
         s.tabs[idx].doc,
         palette,
         canvas_cmds,
-        Map.new(),
+        s.dark_mode,
         eff_mode,
         mut dl,
     )
@@ -1217,7 +1224,16 @@ priv fn State.rerender_tab_from_live_dom(mut s: State, idx: u64) {
             ops: []
         },
     )
-    paint.record_display_list_into_with_mode(doc, palette, canvas_cmds, Map.new(), eff_mode, mut dl)
+    paint.record_display_list_rich_into_with_mode(
+        s.tabs[idx].dom,
+        styles,
+        doc,
+        palette,
+        canvas_cmds,
+        s.dark_mode,
+        eff_mode,
+        mut dl,
+    )
     let forms = web_storage.extract_forms(s.tabs[idx].dom)
     let meta_refresh = parse_meta_refresh(s.tabs[idx].dom, base_url)
 
@@ -1244,7 +1260,8 @@ priv fn State.rerender_tab_from_live_dom(mut s: State, idx: u64) {
     s.tabs[idx].cache_viewport_height = s.viewport_height
     s.tabs[idx].cache_dark_mode = s.dark_mode
     s.tabs[idx].cache_style_hash = style_hash
-    s.tabs[idx].cache_has_custom_metrics = !used_cache
+    s.tabs[idx].cache_font_metrics = s.font_metrics
+    let _ = used_cache
     s.tabs[idx].cache_has_shadow = has_shadow
     s.tabs[idx].cache_has_custom_props = has_custom_props
     s.tabs[idx].cache_has_container_queries = has_container_queries
@@ -1336,11 +1353,13 @@ priv fn State.finish_incremental_layout_and_paint(
             s.tabs[idx].metrics.images_found = next_doc.images.len()
             s.tabs[idx].doc = move next_doc
         }
-        paint.record_display_list_into_with_mode(
+        paint.record_display_list_rich_into_with_mode(
+            s.tabs[idx].dom,
+            styles,
             s.tabs[idx].doc,
             palette,
             canvas_cmds,
-            Map.new(),
+            s.dark_mode,
             eff_mode,
             mut dl,
         )
@@ -1861,11 +1880,12 @@ pub fn State.reparse_active_with(
     s.tabs[idx].cache_viewport_height = built.cache_viewport_height
     s.tabs[idx].cache_dark_mode = built.cache_dark_mode
     s.tabs[idx].cache_style_hash = built.cache_style_hash
-    s.tabs[idx].cache_has_custom_metrics = built.cache_has_custom_metrics
+    s.tabs[idx].cache_font_metrics = built.cache_font_metrics
     s.tabs[idx].cache_has_shadow = built.cache_has_shadow
     s.tabs[idx].cache_has_custom_props = built.cache_has_custom_props
     s.tabs[idx].cache_has_container_queries = built.cache_has_container_queries
     s.tabs[idx].tick_snapshot_valid = false
+    s.tabs[idx].tick_snapshot_epoch = 0
     s.tabs[idx].patched_para_blocks.clear()
 }
 
@@ -2115,14 +2135,12 @@ priv fn State.tick_incremental_core(
 ) -> bool needs { web_runtime.Fetch } {
     let idx = s.active_tab
     if idx >= s.tabs.len() { return false }
+    if s.tabs[idx].vm.is_none() { return false }
+    s.ensure_tick_snapshot(idx)
     let .Some(vm) = std.mem.replace(mut s.tabs[idx].vm, .None) else { return false }
     if !vm.has_pending_work() {
         s.tabs[idx].vm = .Some(move vm)
         return false
-    }
-    if !s.tabs[idx].tick_snapshot_valid {
-        s.tabs[idx].tick_snapshots = build_dom_snapshots(s.tabs[idx].dom)
-        s.tabs[idx].tick_snapshot_valid = true
     }
     let dom = std.mem.replace(mut s.tabs[idx].dom, web_html.Arena.new())
 
@@ -2142,17 +2160,39 @@ priv fn State.tick_incremental_core(
     s.tabs[idx].vm = .Some(move vm)
 
     let changed = tick.dom_mutated || tick.canvas_mutated
-    if !changed { return false }
+    if !changed {
+        s.tabs[idx].tick_snapshot_epoch = NO_TRUSTED_DOM_EPOCH
+        return false
+    }
     if !tick.dom_mutated {
         s.rerender_tab_canvas_only(idx)
         return true
     }
     let _ = rerender_tab_incremental_diff(mut s, idx, tick.canvas_mutated, true)
+    s.retag_tick_snapshot_epoch(idx)
     true
 }
 
 priv fn state_tab_incremental_cache_ready(s: State, idx: u64) -> bool {
     s.tab_incremental_cache_ready(idx)
+}
+
+priv fn state_ensure_tick_snapshot(mut s: State, idx: u64) {
+    s.ensure_tick_snapshot(idx)
+}
+
+priv fn state_retag_tick_snapshot_epoch(mut s: State, idx: u64) {
+    s.retag_tick_snapshot_epoch(idx)
+}
+
+priv fn state_vm_dom_mutation_epoch(s: State, idx: u64) -> u64 {
+    s.vm_dom_mutation_epoch(idx)
+}
+
+priv fn state_mark_dom_epoch_untrusted(mut s: State, idx: u64) {
+    if idx < s.tabs.len() {
+        s.tabs[idx].tick_snapshot_epoch = NO_TRUSTED_DOM_EPOCH
+    }
 }
 
 priv fn state_rerender_tab_canvas_only(mut s: State, idx: u64) {
@@ -2310,11 +2350,12 @@ priv fn State.apply_built_page_at(
     s.tabs[idx].cache_viewport_height = built.cache_viewport_height
     s.tabs[idx].cache_dark_mode = built.cache_dark_mode
     s.tabs[idx].cache_style_hash = built.cache_style_hash
-    s.tabs[idx].cache_has_custom_metrics = built.cache_has_custom_metrics
+    s.tabs[idx].cache_font_metrics = built.cache_font_metrics
     s.tabs[idx].cache_has_shadow = built.cache_has_shadow
     s.tabs[idx].cache_has_custom_props = built.cache_has_custom_props
     s.tabs[idx].cache_has_container_queries = built.cache_has_container_queries
     s.tabs[idx].tick_snapshot_valid = false
+    s.tabs[idx].tick_snapshot_epoch = 0
     s.tabs[idx].patched_para_blocks.clear()
 
     if push_history {
@@ -2425,6 +2466,76 @@ priv fn State.commit_page_at_live(
         move external_scripts,
         move built,
         push_history,
+    )
+}
+
+priv fn State.commit_page_at_live_parallel(
+    mut s: State,
+    idx: u64,
+    url: web_cap.Url,
+    move html: str,
+    move external_sheets: Vec<str>,
+    move external_scripts: Map<str, str>,
+    push_history: bool,
+    load_ms: u64,
+) needs { web_cap.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let eff_mode = if idx < s.tabs.len() {
+        effective_paint_mode(
+            s.headless_no_paint,
+            s.paint_mode,
+            s.tabs[idx].headless_no_paint,
+            s.tabs[idx].paint_mode,
+        )
+    } else {
+        effective_paint_mode(s.headless_no_paint, s.paint_mode, false, .Full)
+    }
+    let built = run_pipeline_live_parallel_tz_mode(
+        url,
+        html,
+        external_sheets,
+        external_scripts,
+        s.viewport_width,
+        s.dark_mode,
+        s.font_metrics,
+        mut s.policy,
+        mut s.origin_storage,
+        load_ms,
+        s.tz_name,
+        s.tz_offset_minutes,
+        s.user_agent,
+        eff_mode,
+    )
+    s.apply_built_page_at(
+        idx,
+        url,
+        move html,
+        move external_sheets,
+        move external_scripts,
+        move built,
+        push_history,
+    )
+}
+
+/// Commit a page into the active tab using live `BrowserJsFetch` AND parallel CSS cascade
+/// resolution (`css.resolve_styles_parallel` over `std.tasks.Tasks`).
+pub fn State.commit_page_live_parallel(
+    mut s: State,
+    url: web_cap.Url,
+    move html: str,
+    move external_sheets: Vec<str>,
+    move external_scripts: Map<str, str>,
+    push_history: bool,
+    load_ms: u64,
+) needs { web_cap.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let idx = s.active_tab
+    s.commit_page_at_live_parallel(
+        idx,
+        url,
+        move html,
+        move external_sheets,
+        move external_scripts,
+        push_history,
+        load_ms,
     )
 }
 
@@ -2567,6 +2678,45 @@ pub fn State.commit_fetched_page_for_tab_live(
 ) -> bool needs { web_cap.Net, std.sys.Fs, std.sys.Clock } {
     let .Some(idx) = s.find_tab_index(tab_id) else { return false }
     s.commit_page_at_live(
+        idx,
+        page.final_url,
+        move page.html,
+        move page.external_sheets,
+        move page.external_scripts,
+        push_history,
+        page.load_ms,
+    )
+    true
+}
+
+/// Commit a `FetchedPage` into the active tab with live `BrowserJsFetch` + parallel CSS cascade.
+pub fn State.commit_fetched_page_live_parallel(
+    mut s: State,
+    move page: FetchedPage,
+    push_history: bool,
+) needs { web_cap.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let idx = s.active_tab
+    s.commit_page_at_live_parallel(
+        idx,
+        page.final_url,
+        move page.html,
+        move page.external_sheets,
+        move page.external_scripts,
+        push_history,
+        page.load_ms,
+    )
+}
+
+/// Commit a `FetchedPage` for `tab_id` using live `BrowserJsFetch` and parallel CSS cascade
+/// resolution (`css.resolve_styles_parallel`) when a `std.tasks.Tasks` scheduler is available.
+pub fn State.commit_fetched_page_for_tab_live_parallel(
+    mut s: State,
+    tab_id: TabId,
+    move page: FetchedPage,
+    push_history: bool,
+) -> bool needs { web_cap.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(idx) = s.find_tab_index(tab_id) else { return false }
+    s.commit_page_at_live_parallel(
         idx,
         page.final_url,
         move page.html,
@@ -2986,40 +3136,7 @@ pub fn fetch_url(
 }
 
 priv fn dom_preorder_ids(dom: web_html.Arena) -> Vec<web_html.NodeId> {
-    let out: Vec<web_html.NodeId> = []
-    if dom.nodes.is_empty() { return out }
-    let stack: Vec<web_html.NodeId> = [web_html.ROOT_NODE]
-    while !stack.is_empty() {
-        let last = stack.len() - 1
-        let id = stack[last]
-        stack.truncate(last)
-        out.push(id)
-        let kids = dom.children_ids(id)
-        loop (i: u64 = kids.len()) {
-            if i == 0 { break }
-            let idx = i - 1
-            stack.push(kids[idx])
-            continue(idx)
-        }
-    }
-    out
-}
-
-priv fn is_executable_script_type(raw_type: str) -> bool {
-    let base = match (try raw_type.find(";")).ok() {
-        .Some(semi) => {
-            let v: view str = raw_type[0..semi]
-            v.to_owned().trim()
-        }
-        .None => raw_type.trim()
-    }
-    if base.is_empty() { return true }
-    web_cap.eq_ignore_ascii_case(base, "text/javascript")
-        || web_cap.eq_ignore_ascii_case(base, "application/javascript")
-        || web_cap.eq_ignore_ascii_case(base, "application/x-javascript")
-        || web_cap.eq_ignore_ascii_case(base, "text/ecmascript")
-        || web_cap.eq_ignore_ascii_case(base, "application/ecmascript")
-        || web_cap.eq_ignore_ascii_case(base, "module")
+    browser_ipc.dom_preorder_ids(dom)
 }
 
 priv fn combine_media_queries(outer: str, inner: str) -> str {
@@ -3363,24 +3480,7 @@ pub fn State.submit_form(
 }
 
 priv fn http_status_text(status: u16) -> str {
-    match status {
-        200u16 => "OK"
-        201u16 => "Created"
-        202u16 => "Accepted"
-        204u16 => "No Content"
-        301u16 => "Moved Permanently"
-        302u16 => "Found"
-        304u16 => "Not Modified"
-        400u16 => "Bad Request"
-        401u16 => "Unauthorized"
-        403u16 => "Forbidden"
-        404u16 => "Not Found"
-        405u16 => "Method Not Allowed"
-        500u16 => "Internal Server Error"
-        502u16 => "Bad Gateway"
-        503u16 => "Service Unavailable"
-        _ => if status >= 200u16 && status < 300u16 { "OK" } else { "" }
-    }
+    browser_ipc.http_status_text(status)
 }
 
 /// Live `web_runtime.Fetch` bridge resolving relative URLs against `base_url`, checking
@@ -3430,73 +3530,7 @@ priv fn convert_canvas_cmds(
     raw_map: Map<u32, Vec<web_runtime.CanvasCmd>>,
     palette: css.Palette,
 ) -> Map<u32, Vec<paint.CanvasDrawCmd>> {
-    let out: Map<u32, Vec<paint.CanvasDrawCmd>> = Map.new()
-    let keys = raw_map.keys_view()
-    for dom_id in keys {
-        if raw_map.lookup(dom_id) is .Some(js_cmds) {
-            let paint_cmds: Vec<paint.CanvasDrawCmd> = []
-            for cmd in js_cmds {
-                match cmd {
-                    .ClearRect { x, y, w, h } => {
-                        if x <= 0.0 && y <= 0.0 {
-                            paint_cmds.clear()
-                        } else {
-                            paint_cmds.push(.FillRect {
-                                rect: layout.Rect { x, y, width: w, height: h }
-                                color: palette.bg
-                            })
-                        }
-                    }
-                    .FillRect { x, y, w, h, color } => {
-                        let rgba = css.parse_color(color) ?? css.Rgba.rgb(0, 0, 0)
-                        paint_cmds.push(.FillRect {
-                            rect: layout.Rect { x, y, width: w, height: h }
-                            color: rgba
-                        })
-                    }
-                    .StrokeRect { x, y, w, h, color, line_width } => {
-                        let rgba = css.parse_color(color) ?? css.Rgba.rgb(0, 0, 0)
-                        paint_cmds.push(.StrokeRect {
-                            rect: layout.Rect { x, y, width: w, height: h }
-                            color: rgba
-                            line_width
-                        })
-                    }
-                    .Line { x1, y1, x2, y2, color, line_width } => {
-                        let rgba = css.parse_color(color) ?? css.Rgba.rgb(0, 0, 0)
-                        paint_cmds.push(.Line { x1, y1, x2, y2, color: rgba, line_width })
-                    }
-                    .Arc { cx, cy, r, color, fill, line_width } => {
-                        let rgba = css.parse_color(color) ?? css.Rgba.rgb(0, 0, 0)
-                        paint_cmds.push(.Arc {
-                            cx
-                            cy
-                            radius: r
-                            start_angle: 0.0
-                            end_angle: 6.2831853
-                            color: rgba
-                            fill
-                            line_width
-                        })
-                    }
-                    .FillText { x, y, text, color, font_size } => {
-                        let rgba = css.parse_color(color) ?? css.Rgba.rgb(0, 0, 0)
-                        paint_cmds.push(.FillText {
-                            text: text.clone()
-                            x
-                            y
-                            color: rgba
-                            font_size
-                        })
-                    }
-                }
-            }
-            if !paint_cmds.is_empty() {
-                out.insert(dom_id, move paint_cmds)
-            }
-        }
-    }
-    out
+    browser_ipc.convert_canvas_cmds(raw_map, palette)
 }
 
 priv fn is_fetchable_font_scheme(scheme: str) -> bool {
@@ -3683,7 +3717,10 @@ priv fn finalize_pipeline_result(
     paint_mode: paint.Mode,
 ) -> PipelineResult {
     let palette = if dark_mode { css.Palette.dark() } else { css.Palette.light() }
-    let layout_state = layout.IncrementalLayoutState.with_url(final_base.to_std_url())
+    let layout_state = layout.IncrementalLayoutState.with_url_and_font_metrics(
+        final_base.to_std_url(),
+        font_metrics,
+    )
     let lay = build_layout_doc_with_state(
         mut layout_state,
         dom,
@@ -3695,9 +3732,17 @@ priv fn finalize_pipeline_result(
     )
     let doc = move lay.0
     let pass = lay.1
-    let used_cache = lay.2
+    let _ = lay.2
 
-    let display_list = record_display_list_for_mode(doc, palette, canvas_cmds, paint_mode)
+    let display_list = record_display_list_for_mode(
+        dom,
+        styles,
+        doc,
+        palette,
+        canvas_cmds,
+        dark_mode,
+        paint_mode,
+    )
     let forms = web_storage.extract_forms(dom)
     let font_faces = resolve_font_faces_from_parsed(parsed_sheets, final_base)
     let dom_len = dom.nodes.len()
@@ -3750,7 +3795,7 @@ priv fn finalize_pipeline_result(
         cache_viewport_height: 0.0
         cache_dark_mode: dark_mode
         cache_style_hash: style_hash
-        cache_has_custom_metrics: !used_cache
+        cache_font_metrics: font_metrics
         cache_has_shadow: has_shadow
         cache_has_custom_props: has_custom_props
         cache_has_container_queries: has_container_queries
@@ -4109,6 +4154,48 @@ priv fn render_page_parallel_tz(
         render_page_parallel_core(
             url,
             html,
+            external_sheets,
+            external_scripts,
+            viewport_width,
+            dark_mode,
+            font_metrics,
+            mut policy,
+            mut origin_storage,
+            load_ms,
+            tz_name,
+            tz_offset_minutes,
+            user_agent,
+            paint_mode,
+        )
+    }
+}
+
+priv fn run_pipeline_live_parallel_tz_mode(
+    url: web_cap.Url,
+    markup: str,
+    external_sheets: Vec<str>,
+    external_scripts: Map<str, str>,
+    viewport_width: f32,
+    dark_mode: bool,
+    font_metrics: layout.FontMetricsSpec,
+    mut policy: web_cap.PermissionPolicy,
+    mut origin_storage: Map<str, Map<str, str>>,
+    load_ms: u64,
+    tz_name: str,
+    tz_offset_minutes: i32,
+    user_agent: str,
+    paint_mode: paint.Mode,
+) -> PipelineResult needs { web_cap.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let policy_snapshot = policy.clone()
+    let fetch_base = if markup.contains("<base") || markup.contains("<BASE") {
+        effective_base_url(url, web_html.parse_html(markup))
+    } else {
+        url.clone()
+    }
+    provide { BrowserJsFetch(fetch_base, policy_snapshot) } {
+        render_page_parallel_core(
+            url,
+            markup,
             external_sheets,
             external_scripts,
             viewport_width,
