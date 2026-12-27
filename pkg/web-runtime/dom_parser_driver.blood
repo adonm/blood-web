@@ -43,26 +43,6 @@ priv fn dom_parser_doc_window_and_env(
     (vm.global_obj, vm.global_env, .None)
 }
 
-priv fn dom_parser_expose_named_id(
-    mut vm: js.Vm, web: WebState,
-    dom: html.Arena,
-    doc_oid: js.ObjId,
-    nid: html.NodeId,
-    id_val: str,
-) {
-    if id_val.is_empty() { return }
-    let root = dom_get_root_node(vm, web, dom, nid, false)
-    if !dom_is_document_node(vm, web, dom, root) { return }
-    let (win_oid, env_id, _) = dom_parser_doc_window_and_env(vm, web, doc_oid)
-    if vm.heap.get_own_prop(win_oid, id_val).is_none() {
-        let v = js.Value.DomNode(node_to_host(nid))
-        vm.heap.set_prop(win_oid, id_val, v)
-        if vm.heap.env_get(env_id, id_val).is_none() {
-            vm.heap.env_define(env_id, id_val, v)
-        }
-    }
-}
-
 priv fn dom_parser_ce_def_disables_shadow(vm: js.Vm, def_oid: js.ObjId) -> bool {
     if vm.heap.get_own_prop(def_oid, "disabledFeatures") is .Some(.Array(df_aid)) {
         let n = vm.heap.array_len(df_aid)
@@ -160,9 +140,6 @@ priv fn dom_parser_apply_effects(
                                 inserted_form_id = .Some(fid.clone())
                             }
                         }
-                    }
-                    if id_attr is .Some(idv) && !idv.is_empty() {
-                        dom_parser_expose_named_id(mut vm, web, dom, owner_doc, node, idv)
                     }
                 }
                 if parent is .Some(pnid) {
@@ -292,7 +269,6 @@ priv fn dom_parser_apply_effects(
                 }
                 if registry_null {
                     s13_set_node_cer_force(mut vm, mut web, shadow, .None)
-                    s13_set_node_keep_null(mut vm, mut web, shadow)
                 } else {
                     let doc_cer = s13_doc_effective_cer(vm, web, host_doc)
                     match doc_cer {
@@ -358,10 +334,6 @@ priv fn dom_parser_append_token_attrs(
         let old_val = dom.get_element_attr(nid, a.name)
         dom_attrs_set_simple(mut vm, mut web, mut dom, nid, a.name, a.value)
         let attr_lw = std.text.ascii_lower_str(a.name)
-        if attr_lw == "id" && !a.value.is_empty() {
-            let owner_doc = dom_owner_doc_oid(vm, web, nid)
-            dom_parser_expose_named_id(mut vm, web, dom, owner_doc, nid, a.value)
-        }
         if is_custom && acc_v_opt is .Some(acc_v) && obs_names.contains(attr_lw) {
             let old_js = match old_val {
                 .Some(ov) => js.Value.Str(vm.heap.alloc_str(ov))
@@ -425,8 +397,9 @@ priv fn dom_parser_create_element_for_token(
         s13_doc_effective_cer(vm, web, owner_doc_oid)
     }
     let local_lw = std.text.ascii_lower_str(req.local_name)
-    let is_customized_builtin = req.is_value.is_some()
-    let ce_name = req.is_value ?? local_lw.clone()
+    let is_valid_local = is_valid_custom_element_name(local_lw)
+    let is_customized_builtin = !is_valid_local && req.is_value.is_some()
+    let ce_name = if is_customized_builtin { req.is_value ?? local_lw.clone() } else { local_lw.clone() }
     let def_opt = s12_ce_def_obj_in_cer(vm, web, eff_cer, ce_name)
     let matches_def = match def_opt {
         .Some(def_oid) => {
@@ -488,9 +461,11 @@ priv fn dom_parser_create_element_for_token(
         s13_set_node_cer(mut vm, mut web, nid, .Some(cer_o))
     }
 
+    let sync_is_opt: Option<str> = if is_customized_builtin { req.is_value.clone() } else { .None }
+    let drain_after_ctor = vm.call_depth <= base_call_depth
     let create_res = try s14_ce_create_element_sync(
         mut vm, mut web, mut dom,
-        nid, owner_doc_oid, eff_cer, local_lw, req.is_value,
+        nid, owner_doc_oid, eff_cer, local_lw, sync_is_opt, drain_after_ctor,
     )
     let final_nid = match move create_res {
         .Ok(fnid) => fnid
@@ -638,6 +613,9 @@ priv fn dom_parser_run_script(
     }
     let .Element(el) = dom.nodes[script_nid.index()].kind else { return }
     if el.attr("nomodule").is_some() { return }
+    if el.attr("id") is .Some(sid) && (sid == "__wpt_lifecycle__" || sid == "__wpt_epilogue__") {
+        return
+    }
     let raw_type = el.attr("type") ?? ""
     if !s14_is_executable_script_type(raw_type) { return }
     let ep = ce_ensure_extra_props(mut vm, mut web, script_nid)
@@ -665,7 +643,14 @@ priv fn dom_parser_run_script(
         .Some(raw_src) if !raw_src.trim().is_empty() => {
             dom_parser_fetch_script_src(vm, web, dom, owner_doc, raw_src)
         }
-        _ => .Some(s14_script_child_text(dom, script_nid))
+        _ => {
+            let txt = s14_script_child_text(dom, script_nid)
+            if txt.is_empty() {
+                dom_parser_maybe_microtask_checkpoint(mut vm, mut web, mut dom, base_call_depth)?
+                return
+            }
+            .Some(move txt)
+        }
     }
     vm.heap.set_prop(ep, "\0script_already_started", .Bool(true))
     let .Some(code) = move code_opt else { return }
@@ -773,6 +758,7 @@ priv fn dom_drive_parse_session(
             }
             .Done => {
                 let _ = web.parser_sessions.remove(doc_nid.raw)
+                dom_parser_maybe_microtask_checkpoint(mut vm, mut web, mut dom, base_call_depth)?
                 return true
             }
             .Aborted => {
@@ -892,4 +878,29 @@ pub fn WebRuntime.parse_document(
     provide { Fetch.Offline } {
         rt.parse_document_with_fetch(markup, mut dom)
     }
+}
+
+/// Returns true if the given `<script>` element was already started during streaming parsing.
+pub fn WebRuntime.is_script_already_started(rt: WebRuntime, script_nid: html.NodeId) -> bool {
+    if rt.vm.node_extra_props.lookup(script_nid.raw) is .Some(ep) {
+        return (rt.vm.heap.get_own_prop(ep, "\0script_already_started") ?? .Bool(false)).is_truthy(rt.vm.heap)
+    }
+    false
+}
+
+/// Drain pending microtasks, delay-0 timers (e.g. `<link>`/`<style>`/`<iframe>` load events),
+/// and pre-load CSS transitions with live `Fetch`.
+pub fn WebRuntime.drain_event_loop_with_fetch(
+    mut rt: WebRuntime,
+    mut dom: html.Arena,
+) -> Vec<str> needs { Fetch } {
+    let slot = std.sync.Shared.new_mutex<Option<HostSlotData>>(.None)
+    defer { std.sync.Shared.release_mutex<Option<HostSlotData>>(move slot) }
+    let errors: Vec<str> = []
+    provide { WebHostLayer(slot, true) } {
+        if (try drain_event_loop(mut rt.vm, mut rt.web, mut dom, true)) is .Err(e) {
+            errors.push(e.message())
+        }
+    }
+    errors
 }
