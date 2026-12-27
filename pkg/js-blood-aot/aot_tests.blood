@@ -3185,3 +3185,621 @@ bench("string-concat-rope", () => {
         }
     }
 }
+
+// ============================================================================
+// P04 Targeted Unit & End-to-End Tests:
+//   1. AV Fixed-Point Range Analysis (widening + 2 narrowing, ±2^53-1, non-NaN/-0, ovf elim)
+//   2. AV Bounds-Check Elimination (symbolic IV-vs-length -> hoisted GuardTypedF64Range)
+//   3. PEA Partial Escape Analysis (scalar replacement, partial escape, deopt virtual recipes)
+//   4. General std.simd.{f64x4, i32x4} Loop & SLP Vectorizer (3-array DAG, alias fallback, zero FMA)
+//   5. General CFG-SSA T2IR Live JS Execution Parity via Tier2Engine
+// ============================================================================
+
+test "P04 AV range analysis: widening + 2 narrowing rounds, ±2^53-1, non-NaN/-0, overflow elim & branch fold" {
+    // 1. Lattice unit checks: NaN, -0.0, exact safe-int53 boundaries, interval ops.
+    let av_nan = av_const_f64_bits(CANONICAL_NAN_BITS)
+    assert av_nan.nan
+    assert !av_nan.int
+    assert !av_fits_safe_int53(av_nan)
+
+    let av_neg_zero = av_const_f64_bits(0x8000_0000_0000_0000u64)
+    assert av_neg_zero.nz
+    assert !av_neg_zero.nan
+    assert !av_fits_i32(av_neg_zero)
+
+    let av_pos_zero = av_const_f64_bits(0u64)
+    assert !av_pos_zero.nz
+    assert !av_pos_zero.nan
+    assert av_fits_i32(av_pos_zero)
+    assert av_fits_safe_int53(av_pos_zero)
+
+    let big_exact = av_const_f64_bits(std.f64.to_bits(9_007_199_254_740_991.0))
+    assert av_fits_safe_int53(big_exact)
+    assert !av_fits_i32(big_exact)
+    let over_safe = av_add_exact(big_exact, av_const_i32(2i32))
+    assert !av_fits_safe_int53(over_safe)
+
+    let masked = av_bit_and(av_i32_full(), av_const_i32(31i32))
+    assert av_fits_i32(masked)
+    assert av_is_non_neg_int(masked)
+    assert bound_le(masked.hi, bound_from_i64(31i64))
+
+    let shifted = av_ushr(av_i32_full(), av_const_i32(7i32))
+    assert av_is_non_neg_int(shifted)
+    assert !shifted.nan && !shifted.nz
+
+    // 2. Bounded loop: `for (i = 0; i < 100000; i++) { acc = (acc + (i & 31)) | 0 }`
+    // AV widening + 2 narrowing rounds proves `i in [0, 99999]`, so `AddI32Ovf(i, 1)` fits in i32
+    // and is soundly rewritten to `AddI32Wrap` with ProofTag.AvI32Range!
+    let spec = FnSpec {
+        name: "p04_av_bounded_loop"
+        reg_count: 6u32
+        arg_count: 0u32
+        ic_guards: []
+        source_hash: 0x0401_0001u64
+        ic_profile_hash: 0x0401_0002u64
+        blocks: [
+            Block {
+                id: 0u32
+                ops: [
+                    .ConstI32 { dst: 0u32, val: 0i32 }      // i = 0
+                    .ConstI32 { dst: 1u32, val: 100000i32 } // n = 100000
+                    .ConstI32 { dst: 2u32, val: 0i32 }      // acc = 0
+                    .ConstI32 { dst: 3u32, val: 1i32 }      // step = 1
+                    .ConstI32 { dst: 5u32, val: 31i32 }     // mask = 31
+                ]
+                term: .Jump { target: 1u32 }
+            }
+            Block {
+                id: 1u32
+                ops: [.LtI32 { dst: 4u32, lhs: 0u32, rhs: 1u32 }]
+                term: .Branch { cond_reg: 4u32, cond_is_i32: true, then_bb: 2u32, else_bb: 3u32 }
+            }
+            Block {
+                id: 2u32
+                ops: [
+                    .BitAnd { dst: 4u32, lhs: 0u32, rhs: 5u32 }
+                    .AddI32Wrap { dst: 2u32, lhs: 2u32, rhs: 4u32 }
+                    .AddI32Ovf { dst: 0u32, lhs: 0u32, rhs: 3u32, deopt_pc: 10u32 }
+                ]
+                term: .Jump { target: 1u32 }
+            }
+            Block {
+                id: 3u32
+                ops: []
+                term: .Return { reg: 2u32, kind: .Int32 }
+            }
+        ]
+    }
+
+    let .Some(t2) = lift_fn_spec_to_t2fn(spec) else { assert false; return }
+    assert (try verify_t2fn(t2)).is_ok()
+    let av = analyze_av(t2)
+    let av_stats = apply_av_rewrites(mut t2, av)
+    assert av_stats.eliminated_ovf_checks >= 1u32
+    assert (try verify_t2fn(t2)).is_ok()
+
+    // Also test constant-branch folding + NonNaN/NonNegZero guard elimination on T2Fn directly.
+    let f_fold = T2Fn {
+        name: "p04_av_fold"
+        arg_count: 0u32
+        orig_reg_count: 2u32
+        values: []
+        blocks: [
+            T2Block { id: 0u32, phis: [], ops: [], term: .Jump { target: 1u32 }, frame_state_deopt_id: .None }
+            T2Block { id: 1u32, phis: [], ops: [], term: .Deopt { deopt_id: 0u32 }, frame_state_deopt_id: .None }
+            T2Block { id: 2u32, phis: [], ops: [], term: .Deopt { deopt_id: 0u32 }, frame_state_deopt_id: .None }
+        ]
+        entry: 0u32
+        deopt_table: []
+        osr_sites: []
+        vec_plans: []
+        source_hash: 0x0401_0003u64
+        feedback_hash: 0u64
+    }
+    let d0 = t2_add_deopt(mut f_fold, 5u32, .Eager, [], false)
+    let c10 = t2_add_val(mut f_fold, .I32, .ConstI32 { val: 10i32 }, 0u32, .None)
+    let c20 = t2_add_val(mut f_fold, .I32, .ConstI32 { val: 20i32 }, 0u32, .None)
+    let g_nn = t2_add_val(mut f_fold, .I32, .Guard { kind: .NonNaN, src: c10, deopt_id: d0, proof: .Unproved }, 1u32, .None)
+    let g_nz = t2_add_val(mut f_fold, .I32, .Guard { kind: .NonNegZero, src: c10, deopt_id: d0, proof: .Unproved }, 2u32, .None)
+    let cmp = t2_add_val(mut f_fold, .I32, .LtI32 { lhs: c10, rhs: c20 }, 3u32, .None)
+    f_fold.blocks[0].ops = [c10, c20, g_nn, g_nz, cmp]
+    f_fold.blocks[0].term = .Branch { cond: cmp, then_bb: 1u32, else_bb: 2u32 }
+    f_fold.blocks[1].term = .Return { val: c10, repr: .I32 }
+    f_fold.blocks[2].term = .Return { val: c20, repr: .I32 }
+    let av_f = analyze_av(f_fold)
+    let st_f = apply_av_rewrites(mut f_fold, av_f)
+    assert st_f.eliminated_av_guards == 2u32
+    assert st_f.folded_branches == 1u32
+    assert f_fold.blocks[0].term == (.Jump { target: 1u32 })
+
+    // End-to-end compile & execute `spec` via cdylib with check + lint!
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
+        let cache_dir = make_temp_cache_dir("p04_av_ovf")
+        defer cleanup_cache_dir(cache_dir)
+        let cfg = CacheConfig { cache_dir: cache_dir.clone(), opt_tier: .Dev, verify_check_and_lint: true }
+        let art = compile_or_load_cached(spec, cfg) catch { e => { fail_msg("p04_av_ovf compile failed: $e"); return } }
+        assert art.check_passed && art.lint_passed
+        assert art.opt_stats.eliminated_ovf_checks >= 1u32
+        let .Ok(m) = try load_module(art.so_path) else { assert false; return }
+        defer close_module(move m)
+        let regs: Vec<u64> = []
+        for _ in 0u32..32u32 { regs.push(VAL_UNDEFINED) }
+        let slots: Vec<u64> = []
+        let f64s: Vec<f64> = []
+        let res = call_module(m, mut regs, mut slots, mut f64s)
+        // Expected: sum_{i=0..100000} (i & 31) = 3125 * 496 = 1550000
+        assert res == (.Returned { value: box_int32(1_550_000i32) })
+    }
+}
+
+test "P04 AV bounds-check elimination: symbolic IV-vs-length hoists GuardTypedF64Range & deopts cleanly OOB" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
+        // Conditional loop: `for (i = 0; i < n; i++) { if ((i & 1) != 0) { out[i] = in[i] + 2.5 } }`
+        // Not a single-block vectorizable loop, so AV proves `0 <= i < n`, hoists `GuardTypedF64Range`
+        // to preheader, and rewrites both LoadTypedF64 & StoreTypedF64 to Unchecked!
+        let spec = FnSpec {
+            name: "p04_av_bce"
+            reg_count: 9u32
+            arg_count: 1u32
+            ic_guards: [IcGuard { kind: .Int32, reg: 0u32, deopt_pc: 0u32 }]
+            source_hash: 0x0402_0001u64
+            ic_profile_hash: 0x0402_0002u64
+            blocks: [
+                Block {
+                    id: 0u32
+                    ops: [
+                        .UnboxInt32 { dst: 1u32, src: 0u32, deopt_pc: 1u32 } // i1 = n
+                        .ConstI32 { dst: 0u32, val: 0i32 }                   // i0 = i = 0
+                        .ConstI32 { dst: 2u32, val: 1i32 }                   // i2 = 1
+                        op_const_f64(3u32, 2.5)                              // f3 = 2.5
+                    ]
+                    term: .Jump { target: 1u32 }
+                }
+                Block {
+                    id: 1u32
+                    ops: [.LtI32 { dst: 4u32, lhs: 0u32, rhs: 1u32 }]
+                    term: .Branch { cond_reg: 4u32, cond_is_i32: true, then_bb: 2u32, else_bb: 5u32 }
+                }
+                Block {
+                    id: 2u32
+                    ops: [.BitAnd { dst: 5u32, lhs: 0u32, rhs: 2u32 }]
+                    term: .Branch { cond_reg: 5u32, cond_is_i32: true, then_bb: 3u32, else_bb: 4u32 }
+                }
+                Block {
+                    id: 3u32
+                    ops: [
+                        .LoadTypedF64 { dst: 6u32, idx_reg: 0u32, base_offset: 0u32, deopt_pc: 20u32 }
+                        .AddF64 { dst: 7u32, lhs: 6u32, rhs: 3u32 }
+                        .StoreTypedF64 { idx_reg: 0u32, base_offset: 16u32, src: 7u32, deopt_pc: 21u32 }
+                    ]
+                    term: .Jump { target: 4u32 }
+                }
+                Block {
+                    id: 4u32
+                    ops: [.AddI32Ovf { dst: 0u32, lhs: 0u32, rhs: 2u32, deopt_pc: 22u32 }]
+                    term: .Jump { target: 1u32 }
+                }
+                Block {
+                    id: 5u32
+                    ops: []
+                    term: .Return { reg: 0u32, kind: .Int32 }
+                }
+            ]
+        }
+
+        let opt = optimize_fn(spec)
+        assert opt.stats.eliminated_bounds_checks >= 2u32
+
+        let cache_dir = make_temp_cache_dir("p04_av_bce")
+        defer cleanup_cache_dir(cache_dir)
+        let cfg = CacheConfig { cache_dir: cache_dir.clone(), opt_tier: .Dev, verify_check_and_lint: true }
+        let art = compile_or_load_cached(spec, cfg) catch { e => { fail_msg("p04_av_ovf compile failed: $e"); return } }
+        assert art.check_passed && art.lint_passed
+        assert art.opt_stats.eliminated_bounds_checks >= 2u32
+
+        let .Ok(m) = try load_module(art.so_path) else { assert false; return }
+        defer close_module(move m)
+
+        // In-bounds execution: n = 8, in = [0..8), out at base 16 (len 32)
+        let regs: Vec<u64> = []
+        for _ in 0u32..32u32 { regs.push(VAL_UNDEFINED) }
+        regs[0] = box_int32(8i32)
+        let slots: Vec<u64> = []
+        let f64s: Vec<f64> = []
+        for i in 0u64..32u64 { f64s.push(if i < 8u64 { i.to_f64() } else { 0.0 }) }
+        let r_ok = call_module(m, mut regs, mut slots, mut f64s)
+        assert r_ok == (.Returned { value: box_int32(8i32) })
+        assert f64s[16] == 0.0
+        assert f64s[17] == 3.5
+        assert f64s[19] == 5.5
+        assert f64s[23] == 9.5
+
+        // Out-of-bounds: n = 20 exceeds base 16 + 20 > 32 -> hoisted preheader guard deopts BEFORE any store!
+        let f64s_oob: Vec<f64> = []
+        for _ in 0u64..32u64 { f64s_oob.push(0.0) }
+        regs[0] = box_int32(20i32)
+        let r_deopt = call_module(m, mut regs, mut slots, mut f64s_oob)
+        assert r_deopt is .Deopt { .. }
+        assert f64s_oob[17] == 0.0
+    }
+}
+
+test "P04 PEA scalar replacement: virtualizes loop-local temp objects, partial escape & deopt virtual recipes" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
+        // 1. Non-escaping temporary object inside hot loop:
+        // `for (i = 0; i < n; i++) { let p = { x: i, y: i + 1 }; sum = (sum + p.x + p.y) | 0 }`
+        let shape_pt = 0x5E01_0001u64
+        let f = T2Fn {
+            name: "p04_pea_loop"
+            arg_count: 1u32
+            orig_reg_count: 8u32
+            values: []
+            blocks: [
+                T2Block { id: 0u32, phis: [], ops: [], term: .Jump { target: 1u32 }, frame_state_deopt_id: .None }
+                T2Block { id: 1u32, phis: [], ops: [], term: .Jump { target: 2u32 }, frame_state_deopt_id: .None }
+                T2Block { id: 2u32, phis: [], ops: [], term: .Jump { target: 1u32 }, frame_state_deopt_id: .None }
+                T2Block { id: 3u32, phis: [], ops: [], term: .Deopt { deopt_id: 0u32 }, frame_state_deopt_id: .None }
+            ]
+            entry: 0u32
+            deopt_table: []
+            osr_sites: []
+            vec_plans: []
+            source_hash: 0x0403_0001u64
+            feedback_hash: 0u64
+        }
+        let d0 = t2_add_deopt(mut f, 0u32, .Eager, [], false)
+        let p_arg = t2_add_val(mut f, .Tagged, .Param { idx: 0u32, reg_hint: 0u32 }, 0u32, .Some(0u32))
+        let v_n = t2_add_val(mut f, .I32, .Unbox { src: p_arg, to: .I32, deopt_id: d0 }, 1u32, .Some(1u32))
+        let c0 = t2_add_val(mut f, .I32, .ConstI32 { val: 0i32 }, 2u32, .None)
+        let c1 = t2_add_val(mut f, .I32, .ConstI32 { val: 1i32 }, 3u32, .None)
+        f.blocks[0].ops = [p_arg, v_n, c0, c1]
+
+        let phi_i = t2_add_val(mut f, .I32, .Phi { inputs: [] }, 4u32, .None)
+        let phi_s = t2_add_val(mut f, .I32, .Phi { inputs: [] }, 4u32, .None)
+        let cmp = t2_add_val(mut f, .I32, .LtI32 { lhs: phi_i, rhs: v_n }, 5u32, .None)
+        f.blocks[1].phis = [phi_i, phi_s]
+        f.blocks[1].ops = [cmp]
+        f.blocks[1].term = .Branch { cond: cmp, then_bb: 2u32, else_bb: 3u32 }
+
+        let d_body = t2_add_deopt(mut f, 10u32, .Eager, [], false)
+        let alloc_o = t2_add_val(mut f, .Obj { shape: shape_pt }, .AllocObj { shape: shape_pt, n_slots: 2u32, deopt_id: d_body }, 10u32, .None)
+        let i_plus_1 = t2_add_val(mut f, .I32, .AddI32Wrap { lhs: phi_i, rhs: c1 }, 11u32, .None)
+        let st0 = t2_add_val(mut f, .Undef, .StoreSlot { obj: alloc_o, shape: shape_pt, slot: 0u32, val: phi_i, deopt_id: d_body, shape_checked: true }, 12u32, .None)
+        let st1 = t2_add_val(mut f, .Undef, .StoreSlot { obj: alloc_o, shape: shape_pt, slot: 1u32, val: i_plus_1, deopt_id: d_body, shape_checked: true }, 13u32, .None)
+        let g_sh = t2_add_val(mut f, .Obj { shape: shape_pt }, .Guard { kind: .Shape { expected_shape: shape_pt }, src: alloc_o, deopt_id: d_body, proof: .Unproved }, 14u32, .None)
+        let ld0 = t2_add_val(mut f, .I32, .LoadSlot { obj: alloc_o, shape: shape_pt, slot: 0u32, deopt_id: d_body, shape_checked: true }, 15u32, .None)
+        let ld1 = t2_add_val(mut f, .I32, .LoadSlot { obj: alloc_o, shape: shape_pt, slot: 1u32, deopt_id: d_body, shape_checked: true }, 16u32, .None)
+        let add_xy = t2_add_val(mut f, .I32, .AddI32Wrap { lhs: ld0, rhs: ld1 }, 17u32, .None)
+        let next_s = t2_add_val(mut f, .I32, .AddI32Wrap { lhs: phi_s, rhs: add_xy }, 18u32, .None)
+        f.blocks[2].ops = [alloc_o, i_plus_1, st0, st1, g_sh, ld0, ld1, add_xy, next_s]
+        f.values[phi_i.to_u64()].op = .Phi { inputs: [(0u32, c0), (2u32, i_plus_1)] }
+        f.values[phi_s.to_u64()].op = .Phi { inputs: [(0u32, c0), (2u32, next_s)] }
+        f.blocks[3].term = .Return { val: phi_s, repr: .I32 }
+
+        let pea = run_pea(mut f)
+        assert pea.virtualized_allocs == 1u32
+        assert pea.scalarized_loads == 2u32
+        assert pea.scalarized_stores == 2u32
+        assert pea.eliminated_shape_guards == 1u32
+        assert pea.materialized_escapes == 0u32
+        assert (try verify_t2fn(f)).is_ok()
+
+        // Lower, emit, check+lint, and execute: zero heap/slot allocation inside the hot loop!
+        let .Some(spec) = lower_t2fn_to_fn_spec(f, [IcGuard { kind: .Int32, reg: 0u32, deopt_pc: 0u32 }]) else { assert false; return }
+        let cache_dir = make_temp_cache_dir("p04_pea_loop")
+        defer cleanup_cache_dir(cache_dir)
+        let cfg = CacheConfig { cache_dir: cache_dir.clone(), opt_tier: .Dev, verify_check_and_lint: true }
+        let art = compile_or_load_cached(spec, cfg) catch { e => { fail_msg("p04_av_ovf compile failed: $e"); return } }
+        assert art.check_passed && art.lint_passed
+        assert !art.emitted_source.contains("alloc_top")
+
+        let .Ok(m) = try load_module(art.so_path) else { assert false; return }
+        defer close_module(move m)
+        let regs: Vec<u64> = []
+        for _ in 0u32..32u32 { regs.push(VAL_UNDEFINED) }
+        regs[0] = box_int32(100i32)
+        let slots: Vec<u64> = []
+        let f64s: Vec<f64> = []
+        // sum_{i=0..99} (2*i + 1) = 100^2 = 10000
+        let res = call_module(m, mut regs, mut slots, mut f64s)
+        assert res == (.Returned { value: box_int32(10_000i32) })
+
+        // 2. Partial escape + deopt virtual recipe:
+        // Allocates `o`, stores slot 0 = 42, checks a deopting guard (must record VirtualObjRecipe!),
+        // hot branch returns scalar `o.x` (no alloc!), cold branch returns `o` (materialized ONLY there!).
+        let fp = T2Fn {
+            name: "p04_pea_partial"
+            arg_count: 1u32
+            orig_reg_count: 4u32
+            values: []
+            blocks: [
+                T2Block { id: 0u32, phis: [], ops: [], term: .Jump { target: 1u32 }, frame_state_deopt_id: .None }
+                T2Block { id: 1u32, phis: [], ops: [], term: .Deopt { deopt_id: 0u32 }, frame_state_deopt_id: .None }
+                T2Block { id: 2u32, phis: [], ops: [], term: .Deopt { deopt_id: 0u32 }, frame_state_deopt_id: .None }
+            ]
+            entry: 0u32
+            deopt_table: []
+            osr_sites: []
+            vec_plans: []
+            source_hash: 0x0403_0002u64
+            feedback_hash: 0u64
+        }
+        let dp0 = t2_add_deopt(mut fp, 50u32, .Eager, [], false)
+        let dp_guard = t2_add_deopt(mut fp, 55u32, .Eager, [], false)
+        let parg = t2_add_val(mut fp, .Tagged, .Param { idx: 0u32, reg_hint: 0u32 }, 0u32, .Some(0u32))
+        let vflag = t2_add_val(mut fp, .I32, .Unbox { src: parg, to: .I32, deopt_id: dp0 }, 1u32, .None)
+        let c42 = t2_add_val(mut fp, .I32, .ConstI32 { val: 42i32 }, 2u32, .None)
+        let b42 = t2_add_val(mut fp, .Tagged, .Box { src: c42 }, 3u32, .None)
+        let vo = t2_add_val(mut fp, .Obj { shape: shape_pt }, .AllocObj { shape: shape_pt, n_slots: 2u32, deopt_id: dp0 }, 4u32, .None)
+        let vst = t2_add_val(mut fp, .Undef, .StoreSlot { obj: vo, shape: shape_pt, slot: 0u32, val: b42, deopt_id: dp0, shape_checked: true }, 5u32, .None)
+        let vgrd = t2_add_val(mut fp, .Tagged, .Guard { kind: .IsInt32, src: parg, deopt_id: dp_guard, proof: .Unproved }, 6u32, .None)
+        fp.blocks[0].ops = [parg, vflag, c42, b42, vo, vst, vgrd]
+        fp.blocks[0].term = .Branch { cond: vflag, then_bb: 1u32, else_bb: 2u32 }
+        // Hot branch 1: reads field 0 -> scalarized!
+        let vld = t2_add_val(mut fp, .Tagged, .LoadSlot { obj: vo, shape: shape_pt, slot: 0u32, deopt_id: dp0, shape_checked: true }, 7u32, .None)
+        fp.blocks[1].ops = [vld]
+        fp.blocks[1].term = .Return { val: vld, repr: .Tagged }
+        // Cold branch 2: escapes `vo` by returning it -> MaterializeObj inserted only here!
+        fp.blocks[2].term = .Return { val: vo, repr: .Obj { shape: shape_pt } }
+
+        let pea_p = run_pea(mut fp)
+        assert pea_p.scalarized_loads == 1u32
+        assert pea_p.scalarized_stores == 1u32
+        assert pea_p.materialized_escapes == 1u32
+        assert pea_p.deopt_virtual_recipes >= 1u32
+        assert fp.deopt_table[dp_guard.to_u64()].virtuals.len() == 1u64
+        assert fp.deopt_table[dp_guard.to_u64()].virtuals[0].fields.len() == 1u64
+    }
+}
+
+test "P04 General std.simd.{f64x4, i32x4} loop & SLP vectorizer: 3-array DAG, alias fallback, i32x4 sum, zero FMA" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
+        // 1. General 3-array element-wise Float64Array loop: `z[i] = a[i] * b[i] + c[i]` (NOT 5-op dot or 6-op SAXPY!).
+        // Base offsets: a = 0, b = 64, c = 128, z = 192.
+        let spec_3arr = FnSpec {
+            name: "p04_vec_3arr"
+            reg_count: 10u32
+            arg_count: 1u32
+            ic_guards: [IcGuard { kind: .Int32, reg: 0u32, deopt_pc: 0u32 }]
+            source_hash: 0x0404_0001u64
+            ic_profile_hash: 0x0404_0002u64
+            blocks: [
+                Block {
+                    id: 0u32
+                    ops: [
+                        .UnboxInt32 { dst: 1u32, src: 0u32, deopt_pc: 1u32 } // n
+                        .ConstI32 { dst: 0u32, val: 0i32 }                   // i = 0
+                        .ConstI32 { dst: 2u32, val: 1i32 }                   // 1
+                    ]
+                    term: .Jump { target: 1u32 }
+                }
+                Block {
+                    id: 1u32
+                    ops: [.LtI32 { dst: 3u32, lhs: 0u32, rhs: 1u32 }]
+                    term: .Branch { cond_reg: 3u32, cond_is_i32: true, then_bb: 2u32, else_bb: 3u32 }
+                }
+                Block {
+                    id: 2u32
+                    ops: [
+                        .LoadTypedF64 { dst: 4u32, idx_reg: 0u32, base_offset: 0u32, deopt_pc: 10u32 }
+                        .LoadTypedF64 { dst: 5u32, idx_reg: 0u32, base_offset: 64u32, deopt_pc: 11u32 }
+                        .LoadTypedF64 { dst: 6u32, idx_reg: 0u32, base_offset: 128u32, deopt_pc: 12u32 }
+                        .MulF64 { dst: 7u32, lhs: 4u32, rhs: 5u32 }
+                        .AddF64 { dst: 8u32, lhs: 7u32, rhs: 6u32 }
+                        .StoreTypedF64 { idx_reg: 0u32, base_offset: 192u32, src: 8u32, deopt_pc: 13u32 }
+                        .AddI32Ovf { dst: 0u32, lhs: 0u32, rhs: 2u32, deopt_pc: 14u32 }
+                    ]
+                    term: .Jump { target: 1u32 }
+                }
+                Block {
+                    id: 3u32
+                    ops: []
+                    term: .Return { reg: 0u32, kind: .Int32 }
+                }
+            ]
+        }
+
+        let cache_dir = make_temp_cache_dir("p04_simd_general")
+        defer cleanup_cache_dir(cache_dir)
+        let cfg = CacheConfig { cache_dir: cache_dir.clone(), opt_tier: .Dev, verify_check_and_lint: true }
+        let art = compile_or_load_cached(spec_3arr, cfg) catch { e => { fail_msg("p04_vec_3arr compile failed: $e"); return } }
+        assert art.check_passed && art.lint_passed
+        assert art.opt_stats.vectorized_loops >= 1u32
+        assert art.emitted_source.contains("std.simd.f64x4.load_slice")
+        assert art.emitted_source.contains("std.simd.f64x4.mul")
+        assert art.emitted_source.contains("std.simd.f64x4.add")
+        assert art.emitted_source.contains("std.simd.f64x4.store_slice")
+        assert !art.emitted_source.contains("std.simd.f64x4.fma")
+        assert art.emitted_source.contains("valias_")
+
+        let .Ok(m) = try load_module(art.so_path) else { assert false; return }
+        defer close_module(move m)
+        let regs: Vec<u64> = []
+        for _ in 0u32..32u32 { regs.push(VAL_UNDEFINED) }
+        let slots: Vec<u64> = []
+        let f64s: Vec<f64> = []
+        for _ in 0u64..256u64 { f64s.push(0.0) }
+        // Test n = 37 (9 SIMD chunks of 4 + 1 scalar epilogue lane!)
+        for i in 0u64..37u64 {
+            f64s[i] = (i.to_f64() + 1.0) * 0.5
+            f64s[64u64 + i] = (i.to_f64() + 2.0) * 0.25
+            f64s[128u64 + i] = i.to_f64() * 0.125
+        }
+        regs[0] = box_int32(37i32)
+        let r37 = call_module(m, mut regs, mut slots, mut f64s)
+        assert r37 == (.Returned { value: box_int32(37i32) })
+        for i in 0u64..37u64 {
+            let expect = ((i.to_f64() + 1.0) * 0.5) * ((i.to_f64() + 2.0) * 0.25) + (i.to_f64() * 0.125)
+            assert std.f64.to_bits(f64s[192u64 + i]) == std.f64.to_bits(expect)
+        }
+
+        // 2. General `std.simd.i32x4` wrapping sum loop over boxed i32 slots:
+        let spec_i32sum = FnSpec {
+            name: "p04_vec_i32x4"
+            reg_count: 8u32
+            arg_count: 1u32
+            ic_guards: [IcGuard { kind: .Int32, reg: 0u32, deopt_pc: 0u32 }]
+            source_hash: 0x0404_0003u64
+            ic_profile_hash: 0x0404_0004u64
+            blocks: [
+                Block {
+                    id: 0u32
+                    ops: [
+                        .UnboxInt32 { dst: 1u32, src: 0u32, deopt_pc: 1u32 } // n
+                        .ConstI32 { dst: 0u32, val: 0i32 }                   // i = 0
+                        .ConstI32 { dst: 2u32, val: 1i32 }                   // 1
+                        .ConstI32 { dst: 3u32, val: 0i32 }                   // sum = 0
+                    ]
+                    term: .Jump { target: 1u32 }
+                }
+                Block {
+                    id: 1u32
+                    ops: [.LtI32 { dst: 4u32, lhs: 0u32, rhs: 1u32 }]
+                    term: .Branch { cond_reg: 4u32, cond_is_i32: true, then_bb: 2u32, else_bb: 3u32 }
+                }
+                Block {
+                    id: 2u32
+                    ops: [
+                        .LoadSlotIndexed { dst: 5u32, idx_reg: 0u32, base_offset: 0u32, deopt_pc: 20u32 }
+                        .UnboxInt32 { dst: 6u32, src: 5u32, deopt_pc: 21u32 }
+                        .AddI32Wrap { dst: 3u32, lhs: 3u32, rhs: 6u32 }
+                        .AddI32Ovf { dst: 0u32, lhs: 0u32, rhs: 2u32, deopt_pc: 22u32 }
+                    ]
+                    term: .Jump { target: 1u32 }
+                }
+                Block {
+                    id: 3u32
+                    ops: []
+                    term: .Return { reg: 3u32, kind: .Int32 }
+                }
+            ]
+        }
+        let art_i32 = compile_or_load_cached(spec_i32sum, cfg) catch { e => { fail_msg("p04_vec_i32x4 compile failed: $e"); return } }
+        assert art_i32.check_passed && art_i32.lint_passed
+        assert art_i32.opt_stats.vectorized_loops >= 1u32
+        assert art_i32.emitted_source.contains("std.simd.i32x4.wrapping_add")
+        assert art_i32.emitted_source.contains("std.simd.i32x4.reduce_add")
+        let .Ok(m_i32) = try load_module(art_i32.so_path) else { assert false; return }
+        defer close_module(move m_i32)
+        let islots: Vec<u64> = []
+        let expect_sum = 0i32
+        for i in 0i32..19i32 {
+            let v = i * 7i32 - 3i32
+            islots.push(box_int32(v))
+            expect_sum += v
+        }
+        regs[0] = box_int32(19i32)
+        let r_i32 = call_module(m_i32, mut regs, mut islots, mut f64s)
+        assert r_i32 == (.Returned { value: box_int32(expect_sum) })
+
+        // 3. 4-wide SLP straight-line Float64Array packing (`c[0..3] = a[0..3] + b[0..3]`):
+        let spec_slp = FnSpec {
+            name: "p04_slp_f64x4"
+            reg_count: 16u32
+            arg_count: 0u32
+            ic_guards: []
+            source_hash: 0x0404_0005u64
+            ic_profile_hash: 0x0404_0006u64
+            blocks: [
+                Block {
+                    id: 0u32
+                    ops: [
+                        .ConstI32 { dst: 0u32, val: 0i32 }
+                        .ConstI32 { dst: 1u32, val: 1i32 }
+                        .ConstI32 { dst: 2u32, val: 2i32 }
+                        .ConstI32 { dst: 3u32, val: 3i32 }
+                        .LoadTypedF64 { dst: 4u32, idx_reg: 0u32, base_offset: 0u32, deopt_pc: 1u32 }
+                        .LoadTypedF64 { dst: 5u32, idx_reg: 0u32, base_offset: 4u32, deopt_pc: 1u32 }
+                        .AddF64 { dst: 6u32, lhs: 4u32, rhs: 5u32 }
+                        .StoreTypedF64 { idx_reg: 0u32, base_offset: 8u32, src: 6u32, deopt_pc: 1u32 }
+                        .LoadTypedF64 { dst: 4u32, idx_reg: 1u32, base_offset: 0u32, deopt_pc: 2u32 }
+                        .LoadTypedF64 { dst: 5u32, idx_reg: 1u32, base_offset: 4u32, deopt_pc: 2u32 }
+                        .AddF64 { dst: 6u32, lhs: 4u32, rhs: 5u32 }
+                        .StoreTypedF64 { idx_reg: 1u32, base_offset: 8u32, src: 6u32, deopt_pc: 2u32 }
+                        .LoadTypedF64 { dst: 4u32, idx_reg: 2u32, base_offset: 0u32, deopt_pc: 3u32 }
+                        .LoadTypedF64 { dst: 5u32, idx_reg: 2u32, base_offset: 4u32, deopt_pc: 3u32 }
+                        .AddF64 { dst: 6u32, lhs: 4u32, rhs: 5u32 }
+                        .StoreTypedF64 { idx_reg: 2u32, base_offset: 8u32, src: 6u32, deopt_pc: 3u32 }
+                        .LoadTypedF64 { dst: 4u32, idx_reg: 3u32, base_offset: 0u32, deopt_pc: 4u32 }
+                        .LoadTypedF64 { dst: 5u32, idx_reg: 3u32, base_offset: 4u32, deopt_pc: 4u32 }
+                        .AddF64 { dst: 6u32, lhs: 4u32, rhs: 5u32 }
+                        .StoreTypedF64 { idx_reg: 3u32, base_offset: 8u32, src: 6u32, deopt_pc: 4u32 }
+                    ]
+                    term: .Return { reg: 3u32, kind: .Int32 }
+                }
+            ]
+        }
+        let art_slp = compile_or_load_cached(spec_slp, cfg) catch { e => { fail_msg("p04_slp_f64x4 compile failed: $e"); return } }
+        assert art_slp.check_passed && art_slp.lint_passed
+        assert art_slp.opt_stats.slp_vectorized_groups == 1u32
+        assert art_slp.emitted_source.contains("std.simd.f64x4.add")
+        let .Ok(m_slp) = try load_module(art_slp.so_path) else { assert false; return }
+        defer close_module(move m_slp)
+        let slp_f64: Vec<f64> = [1.5, 2.5, 3.5, 4.5, 10.0, 20.0, 30.0, 40.0, 0.0, 0.0, 0.0, 0.0]
+        let r_slp = call_module(m_slp, mut regs, mut slots, mut slp_f64)
+        assert r_slp == (.Returned { value: box_int32(3i32) })
+        assert slp_f64[8] == 11.5
+        assert slp_f64[9] == 22.5
+        assert slp_f64[10] == 33.5
+        assert slp_f64[11] == 44.5
+    }
+}
+
+test "P04 General CFG-SSA T2IR live JS parity: branching f64 loop & general 3-array TypedArray loop" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Tier2Loader } {
+        let cache_dir = make_temp_cache_dir("p04_live_ssa")
+        defer cleanup_cache_dir(cache_dir)
+        let eng = Tier2Engine.new(cache_dir, .Dev)
+        defer eng.close()
+
+        // General branching float loop (uses f64 constant + division + if/else, outside Try 1-8 patterns!).
+        let js_branch_f64 = """
+            let acc = 0.5;
+            for (let i = 1; i < 2000; i++) {
+                if ((i & 1) === 0) {
+                    acc = acc + i / 4;
+                } else {
+                    acc = acc - i / 8;
+                }
+            }
+            acc;
+        """
+        let vm0 = js.Vm.new()
+        let .Ok(v0) = try vm0.eval_standalone(js_branch_f64) else { assert false; return }
+        let expect0 = vm0.display(v0)
+
+        let vm2 = js.Vm.new()
+        let .Ok(v2) = try eng.eval_js(mut vm2, js_branch_f64) else { assert false; return }
+        assert vm2.display(v2) == expect0
+        assert eng.tier2_hits >= 1u64
+
+        // General 3-array Float64Array loop (lowered by Try 9 -> AV -> general std.simd.f64x4 VecPlan!).
+        let js_3arr = """
+            const a = new Float64Array(256);
+            const b = new Float64Array(256);
+            const c = new Float64Array(256);
+            for (let i = 0; i < 256; i++) {
+                a[i] = (i + 1) * 0.25;
+                b[i] = (256 - i) * 0.5;
+            }
+            for (let i = 0; i < 256; i++) {
+                c[i] = a[i] * b[i] + 0.5;
+            }
+            let s = 0;
+            for (let i = 0; i < 256; i++) {
+                s = s + c[i];
+            }
+            s;
+        """
+        let vm0b = js.Vm.new()
+        let .Ok(v0b) = try vm0b.eval_standalone(js_3arr) else { assert false; return }
+        let expect1 = vm0b.display(v0b)
+
+        let vm2b = js.Vm.new()
+        let hits_before = eng.tier2_hits
+        let .Ok(v2b) = try eng.eval_js(mut vm2b, js_3arr) else { assert false; return }
+        assert vm2b.display(v2b) == expect1
+        assert eng.tier2_hits > hits_before
+    }
+}

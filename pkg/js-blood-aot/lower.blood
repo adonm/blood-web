@@ -1953,8 +1953,352 @@ pub fn lower_live_reg_loop(
         return .Some(plan)
     }
 
+    // Try 9: General CFG-SSA `T2IR` loop lowerer (`P04`: arbitrary numeric/control-flow/
+    // Float64Array/local-temp-object loops -> AV fixed-point -> PEA -> general SIMD VecPlan).
+    if try_lower_general_ssa_loop(vm, sess, cid, header_pc, backedge_pc, exit_pc) is .Some(plan) {
+        return .Some(plan)
+    }
+
     let _ = ch
     .None
+}
+
+/// General CFG-SSA `T2IR` OSR loop lowerer (`P04`): lowers arbitrary numeric, control-flow,
+/// `Float64Array`, and non-escaping temporary-object loops that are outside the 8 specialized
+/// pattern matchers, running `AV` range analysis, `PEA`, and `VecPlan` SIMD vectorization.
+priv fn try_lower_general_ssa_loop(
+    vm: js.Vm,
+    sess: js.RegSession,
+    cid: u64,
+    header_pc: u64,
+    backedge_pc: u64,
+    exit_pc: u64,
+) -> Option<LiveLoopPlan> {
+    let rc = vm.reg_chunks[cid]
+    let ch = vm.chunks[cid]
+    let orig_regs = rc.num_regs.to_u32()
+
+    let reads: Set<u32> = Set.new()
+    let writes: Set<u32> = Set.new()
+    let f64_written_regs: Set<u32> = Set.new()
+    let env_name_ids: Vec<u16> = []
+    let seen_env_names: Set<u16> = Set.new()
+    let env_written_names: Set<u16> = Set.new()
+    let reg_from_env_name: Map<u32, u16> = Map.new()
+    let f64_written_env_names: Set<u16> = Set.new()
+    for pc in header_pc..(backedge_pc + 1u64) {
+        let op = rc.ops[pc]
+        reg_op_io_regs(op, mut reads, mut writes)
+        let ok = match op {
+            .LoadSmi(_, _)
+            | .LoadUndef(_)
+            | .LoadBool(_, _)
+            | .Move(_, _)
+            | .CheckInit(_)
+            | .LoadUninit(_)
+            | .SetResult(_)
+            | .GuardLoopHoist(_, _)
+            | .GuardVarMut(_, _, _)
+            | .AddRR(_, _, _)
+            | .AddRI(_, _, _)
+            | .AddI32RR(_, _, _)
+            | .AddI32RI(_, _, _)
+            | .MulAddI32RI(_, _, _, _)
+            | .SubRR(_, _, _)
+            | .SubRI(_, _, _)
+            | .MulRR(_, _, _)
+            | .MulRI(_, _, _)
+            | .DivRR(_, _, _)
+            | .BitAndRR(_, _, _)
+            | .BitAndRI(_, _, _)
+            | .BitOrRR(_, _, _)
+            | .BitOrRI(_, _, _)
+            | .BitXorRR(_, _, _)
+            | .ShlRR(_, _, _)
+            | .ShrRR(_, _, _)
+            | .UshrRR(_, _, _)
+            | .UshrRI(_, _, _)
+            | .NegR(_, _)
+            | .NotR(_, _)
+            | .BitNotR(_, _)
+            | .IncR(_)
+            | .DecR(_)
+            | .LtRR(_, _, _)
+            | .LeRR(_, _, _)
+            | .StrictEqRR(_, _, _)
+            | .NewObjectR(_)
+            | .GetPropR(_, _, _, _)
+            | .SetPropR(_, _, _, _)
+            | .GetElemR(_, _, _) => true
+            .GetVarR(dst, ni, _) => {
+                if !seen_env_names.contains(ni) {
+                    seen_env_names.insert(ni)
+                    env_name_ids.push(ni)
+                }
+                reg_from_env_name.insert(dst.to_u32(), ni)
+                true
+            }
+            .SetVarR(ni, _, _, _) => {
+                if !seen_env_names.contains(ni) {
+                    seen_env_names.insert(ni)
+                    env_name_ids.push(ni)
+                }
+                env_written_names.insert(ni)
+                true
+            }
+            .SetElemR(ar, _, _) => {
+                f64_written_regs.insert(ar.to_u32())
+                if reg_from_env_name.get_cloned(ar.to_u32()) is .Some(ni) {
+                    f64_written_env_names.insert(ni)
+                }
+                true
+            }
+            .LoadConst(_, ci) => {
+                let cidx = ci.to_u64()
+                cidx < rc.consts.len() && rc.consts[cidx].is_number()
+            }
+            .Jump(t)
+            | .JumpIfFalse(_, t)
+            | .JumpIfTrue(_, t)
+            | .LtRIJumpFalse(_, _, t)
+            | .LeRIJumpFalse(_, _, t)
+            | .LtRRJumpFalse(_, _, t)
+            | .StrictEqRIJumpFalse(_, _, t)
+            | .IncRJump(_, t)
+            | .IncRLtRIJump(_, _, t)
+            | .IncRLtRRJump(_, _, t) => {
+                let tu = t.to_u64()
+                tu >= header_pc && tu <= exit_pc
+            }
+            _ => false
+        }
+        if !ok {
+            return .None
+        }
+    }
+
+    let reg_hints: Map<u32, RegInitHint> = Map.new()
+    let live_in_regs: Vec<u32> = []
+    let live_in_f64_regs: Vec<u32> = []
+    let live_out_regs: Vec<u32> = []
+    let live_out_f64_regs: Vec<u32> = []
+    let f64_regs: Vec<(u32, u32, u32, bool)> = []
+    let f64_vars: Vec<(str, u32, u32, bool)> = []
+    let env_i32_vars: Vec<(str, u32)> = []
+    let env_var_regs: Map<u16, u32> = Map.new()
+    let env_f64_vars: Map<u16, (u32, u32)> = Map.new()
+    let next_f64_base = 0u32
+    let next_shadow_reg = orig_regs
+    let seen_bufs: Set<u32> = Set.new()
+
+    // Promote lexical/global env variables read/written in the loop into typed shadow registers or f64_vars.
+    for ni in env_name_ids {
+        let niu = ni.to_u64()
+        if niu >= ch.names.len() {
+            return .None
+        }
+        let vn = ch.names[niu]
+        let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vn) else {
+            return .None
+        }
+        if nv.is_uint8_array() {
+            let uid = nv.as_uint8_array()
+            let .Some(meta) = vm.typed_array_meta(uid) else { return .None }
+            if meta.kind != .Float64 || meta.length == 0u64 || meta.length > 1_048_576u64 {
+                return .None
+            }
+            if seen_bufs.contains(meta.buffer.raw) {
+                return .None
+            }
+            seen_bufs.insert(meta.buffer.raw)
+            let bo = next_f64_base
+            next_f64_base += meta.length.to_u32()
+            env_f64_vars.insert(ni, (bo, meta.length.to_u32()))
+            f64_vars.push((vn.clone(), meta.length.to_u32(), bo, f64_written_env_names.contains(ni)))
+        } else if nv.is_smi() {
+            let sr = next_shadow_reg
+            next_shadow_reg += 1u32
+            env_var_regs.insert(ni, sr)
+            env_i32_vars.push((vn.clone(), sr))
+            reg_hints.insert(sr, .Int32)
+            live_in_regs.push(sr)
+            if env_written_names.contains(ni) {
+                live_out_regs.push(sr)
+            }
+        } else if nv.is_number() {
+            let sr = next_shadow_reg
+            next_shadow_reg += 1u32
+            env_var_regs.insert(ni, sr)
+            env_i32_vars.push((vn.clone(), sr))
+            reg_hints.insert(sr, .Float64)
+            live_in_f64_regs.push(sr)
+            if env_written_names.contains(ni) {
+                live_out_f64_regs.push(sr)
+            }
+        } else {
+            return .None
+        }
+    }
+
+    // Compute regs read after loop exit (`exit_pc..rc.ops.len()`) so scratch temporaries
+    // overwritten inside the loop do not create spurious live-out writebacks or mixed-repr phis.
+    let post_reads: Set<u32> = Set.new()
+    let post_writes: Set<u32> = Set.new()
+    for pc in exit_pc..rc.ops.len() {
+        let p_r: Set<u32> = Set.new()
+        let p_w: Set<u32> = Set.new()
+        reg_op_io_regs(rc.ops[pc], mut p_r, mut p_w)
+        for r in p_r.items_view() {
+            if !post_writes.contains(r) {
+                post_reads.insert(r)
+            }
+        }
+        for w in p_w.items_view() {
+            post_writes.insert(w)
+        }
+    }
+
+    // Track local regs unconditionally written in the loop before any read (loop-local scratches).
+    let read_before_write: Set<u32> = Set.new()
+    let seen_write: Set<u32> = Set.new()
+    for pc in header_pc..(backedge_pc + 1u64) {
+        let op_r: Set<u32> = Set.new()
+        let op_w: Set<u32> = Set.new()
+        reg_op_io_regs(rc.ops[pc], mut op_r, mut op_w)
+        for r in op_r.items_view() {
+            if !seen_write.contains(r) {
+                read_before_write.insert(r)
+            }
+        }
+        for w in op_w.items_view() {
+            seen_write.insert(w)
+        }
+    }
+
+    for r in 0u32..orig_regs {
+        let ru = r.to_u64()
+        let v = if sess.bp + ru < sess.regs.len() { sess.regs[sess.bp + ru] } else { js.NAN_UNDEF }
+        if read_before_write.contains(r) {
+            if v.is_smi() {
+                reg_hints.insert(r, .Int32)
+                live_in_regs.push(r)
+            } else if v.is_number() {
+                reg_hints.insert(r, .Float64)
+                live_in_f64_regs.push(r)
+            } else if v.is_uint8_array() {
+                let uid = v.as_uint8_array()
+                let .Some(meta) = vm.typed_array_meta(uid) else { return .None }
+                if meta.kind != .Float64 || meta.length == 0u64 || meta.length > 1_048_576u64 {
+                    return .None
+                }
+                if seen_bufs.contains(meta.buffer.raw) {
+                    return .None
+                }
+                seen_bufs.insert(meta.buffer.raw)
+                let bo = next_f64_base
+                next_f64_base += meta.length.to_u32()
+                reg_hints.insert(r, .TypedF64 { base_offset: bo, len: meta.length.to_u32() })
+                f64_regs.push((r, meta.length.to_u32(), bo, f64_written_regs.contains(r)))
+            } else if !writes.contains(r) {
+                return .None
+            }
+        }
+        if writes.contains(r) && !reg_from_env_name.contains(r) && post_reads.contains(r) {
+            if reg_hints.get_cloned(r) == .Some(.Float64) {
+                live_out_f64_regs.push(r)
+            } else {
+                live_out_regs.push(r)
+            }
+        }
+    }
+
+    let all_in: Vec<u32> = []
+    for r in live_in_regs { all_in.push(r) }
+    for r in live_in_f64_regs { all_in.push(r) }
+    let all_out: Vec<u32> = []
+    for r in live_out_regs { all_out.push(r) }
+    for r in live_out_f64_regs { all_out.push(r) }
+    if all_out.is_empty() && f64_regs.is_empty() && f64_vars.is_empty() {
+        return .None
+    }
+
+    let (src_h, ic_h) = hash_reg_chunk_code(rc, header_pc, backedge_pc + 1u64)
+    let fn_name = "live_ssa_loop_${cid}_${header_pc}"
+    let .Some(t2) = lower_reg_chunk_to_t2fn(
+        fn_name,
+        rc,
+        header_pc,
+        backedge_pc,
+        exit_pc,
+        next_shadow_reg,
+        reg_hints,
+        env_var_regs,
+        env_f64_vars,
+        all_in,
+        all_out,
+        src_h,
+        ic_h,
+    ) else {
+        return .None
+    }
+
+    let av = analyze_av(t2)
+    let _ = apply_av_rewrites(mut t2, av)
+    let _ = run_pea(mut t2)
+    let _ = plan_vectorize_t2fn(mut t2, av)
+    if (try verify_t2fn(t2)).is_err() {
+        return .None
+    }
+
+    let ic_guards: Vec<IcGuard> = []
+    for r in live_in_regs {
+        ic_guards.push(IcGuard { kind: .Int32, reg: r, deopt_pc: header_pc.to_u32() })
+    }
+    for r in live_in_f64_regs {
+        ic_guards.push(IcGuard { kind: .Float64, reg: r, deopt_pc: header_pc.to_u32() })
+    }
+    let .Some(spec) = lower_t2fn_to_fn_spec(t2, ic_guards) else {
+        return .None
+    }
+    if (try verify_fn(spec)).is_err() {
+        return .None
+    }
+
+    let mspec = ModuleSpec {
+        name: fn_name
+        fns: [spec]
+        entry_fn: 0u32
+    }
+    let kind: LiveLoopKind = if !f64_regs.is_empty()
+        || !f64_vars.is_empty()
+        || !env_i32_vars.is_empty()
+        || !live_in_f64_regs.is_empty()
+        || !live_out_f64_regs.is_empty()
+    {
+        .TypedArraySimdLoop {
+            f64_vars
+            u8_vars: []
+            f64_regs
+            u8_regs: []
+            env_i32_vars
+            live_in_regs
+            live_out_regs
+            live_in_f64_regs
+            live_out_f64_regs
+        }
+    } else {
+        .PureRegLoop { live_in_regs, live_out_regs }
+    }
+
+    .Some(LiveLoopPlan {
+        mspec
+        cid
+        header_pc
+        backedge_pc
+        exit_pc
+        num_regs: orig_regs
+        kind
+    })
 }
 
 priv fn try_lower_pure_reg_loop(
@@ -2798,7 +3142,10 @@ priv fn try_lower_typedarray_simd_loop(
                     }
                 }
             }
-            .SetVarR(ni, _, _, _) => {
+            .SetVarR(ni, src, _, _) => {
+                if reg_kind.get_cloned(src.to_u32()) == .Some(1u8) {
+                    return .None
+                }
                 let vname = ch.names[ni.to_u64()]
                 let .Some(nv) = vm.read_env_var_nan(sess.cur_env, vname) else { return .None }
                 if !nv.is_smi() { return .None }
@@ -3383,6 +3730,30 @@ priv fn try_lower_typedarray_simd_loop(
     let ic_guards: Vec<IcGuard> = []
     let instrs: Vec<RegInstr> = []
 
+    // Reject if a Pass-2 hoisted shadow register (`r >= num_locals`) is BOTH read-before-write
+    // and mutated inside the loop (e.g. hoisted `let s = 0; for (...) s += c[i]`), so Try 9's
+    // general CFG-SSA lowerer handles its live-in/live-out and F64 phi promotion soundly.
+    let try3_rbw: Set<u32> = Set.new()
+    let try3_seen_w: Set<u32> = Set.new()
+    for pc in header_pc..(backedge_pc + 1u64) {
+        let pr: Set<u32> = Set.new()
+        let pw: Set<u32> = Set.new()
+        reg_op_io_regs(rc.ops[pc], mut pr, mut pw)
+        for r in pr.items_view() {
+            if !try3_seen_w.contains(r) {
+                try3_rbw.insert(r)
+            }
+        }
+        for w in pw.items_view() {
+            try3_seen_w.insert(w)
+        }
+    }
+    for r in rc.num_locals.to_u32()..orig_regs {
+        if try3_rbw.contains(r) && writes.contains(r) && (reg_kind.get_cloned(r) ?? 0u8) < 2u8 {
+            return .None
+        }
+    }
+
     for r in 0u32..orig_regs {
         let rk = reg_kind.get_cloned(r) ?? 0u8
         if rk >= 2u8 { continue }
@@ -3516,6 +3887,9 @@ priv fn try_lower_typedarray_simd_loop(
                 }
             }
             .SetVarR(ni, src, _, _) => {
+                if cur_kind.get_cloned(src.to_u32()) == .Some(1u8) {
+                    return .None
+                }
                 let vname = ch.names[ni.to_u64()]
                 if env_i32_map.get_cloned(vname) is .Some(sreg) {
                     instrs.push(.EmitOp { op: .MoveI32 { dst: sreg, src: src.to_u32() } })

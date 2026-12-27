@@ -433,6 +433,19 @@ pub enum Op {
     StrBufLen { dst: u32, buf_id: u32 }
     /// Bounds-checked byte read `i<dst> = sb<buf_id>[i<idx_reg>]`, else deopt.
     StrBufByteAt { dst: u32, buf_id: u32, idx_reg: u32, deopt_pc: u32 }
+
+    /// Hoisted loop-preheader TypedArray range guard (`i<len_reg> >= 0 && base_offset + len <= f64_buf.len`).
+    GuardTypedF64Range { len_reg: u32, base_offset: u32, deopt_pc: u32 }
+    /// AV-proved in-bounds `Float64Array` element load `f<dst> = f64_buf[base_offset + i<idx_reg>]`.
+    LoadTypedF64Unchecked { dst: u32, idx_reg: u32, base_offset: u32 }
+    /// AV-proved in-bounds `Float64Array` element store `f64_buf[base_offset + i<idx_reg>] = f<src>`.
+    StoreTypedF64Unchecked { idx_reg: u32, base_offset: u32, src: u32 }
+    /// Pure-Blood slot-table overlay allocation for a PEA-materialized object (`TAG_OBJECT | base`).
+    AllocObjSlots { dst: u32, shape: u64, n_slots: u32, deopt_pc: u32 }
+    /// General `std.simd.{f64x4, i32x4}` vectorized loop with runtime alias check & scalar epilogue.
+    VecPlanLoop { plan: VecPlan }
+    /// 4-wide SLP `std.simd.f64x4` straight-line arithmetic (`op_kind`: 0=add, 1=sub, 2=mul, 3=div).
+    VecSlpF64x4 { op_kind: u8, dst_base: u32, lhs_base: u32, rhs_base: u32, idx_reg: u32, deopt_pc: u32 }
 }
 
 /// Construct a `ConstF64` operation from an `f64` value.
@@ -457,6 +470,22 @@ pub struct Block {
     pub term: Term
 }
 
+/// Explicit register-spill recipe for a deopt PC lowered from SSA `T2Fn`
+/// (`dst_reg` = Tier-0 register slot, `src_reg` = SSA virtual register, `kind` = value lane).
+@derive(Copy, Eq, Show)
+pub struct DeoptRegSpill {
+    pub dst_reg: u32
+    pub src_reg: u32
+    pub kind: ReturnKind
+}
+
+/// Explicit deopt-state materialization map for a single `pc` on `FnSpec`.
+@derive(Eq, Show)
+pub struct DeoptSiteMap {
+    pub pc: u32
+    pub spills: Vec<DeoptRegSpill>
+}
+
 /// Complete Tier-2 compilation unit snapshot from Tier-0 Register VM + IC feedback.
 @derive(Eq, Show)
 pub struct FnSpec {
@@ -467,6 +496,7 @@ pub struct FnSpec {
     pub ic_guards: Vec<IcGuard>
     pub source_hash: u64
     pub ic_profile_hash: u64
+    pub deopt_maps: Vec<DeoptSiteMap> = []
 }
 
 /// Multi-function Tier-2 compilation unit batching a set of hot JS functions into
@@ -1070,6 +1100,44 @@ priv fn encode_op(mut buf: std.bytes.Bytes, op: Op) {
             buf.push_u32_le(idx_reg)
             buf.push_u32_le(deopt_pc)
         }
+        .GuardTypedF64Range { len_reg, base_offset, deopt_pc } => {
+            buf.push_byte(86u8)
+            buf.push_u32_le(len_reg)
+            buf.push_u32_le(base_offset)
+            buf.push_u32_le(deopt_pc)
+        }
+        .LoadTypedF64Unchecked { dst, idx_reg, base_offset } => {
+            buf.push_byte(87u8)
+            buf.push_u32_le(dst)
+            buf.push_u32_le(idx_reg)
+            buf.push_u32_le(base_offset)
+        }
+        .StoreTypedF64Unchecked { idx_reg, base_offset, src } => {
+            buf.push_byte(88u8)
+            buf.push_u32_le(idx_reg)
+            buf.push_u32_le(base_offset)
+            buf.push_u32_le(src)
+        }
+        .AllocObjSlots { dst, shape, n_slots, deopt_pc } => {
+            buf.push_byte(89u8)
+            buf.push_u32_le(dst)
+            buf.push_u64_le(shape)
+            buf.push_u32_le(n_slots)
+            buf.push_u32_le(deopt_pc)
+        }
+        .VecPlanLoop { plan } => {
+            buf.push_byte(90u8)
+            encode_vec_plan(mut buf, plan)
+        }
+        .VecSlpF64x4 { op_kind, dst_base, lhs_base, rhs_base, idx_reg, deopt_pc } => {
+            buf.push_byte(91u8)
+            buf.push_byte(op_kind)
+            buf.push_u32_le(dst_base)
+            buf.push_u32_le(lhs_base)
+            buf.push_u32_le(rhs_base)
+            buf.push_u32_le(idx_reg)
+            buf.push_u32_le(deopt_pc)
+        }
     }
 }
 
@@ -1111,7 +1179,7 @@ pub fn encode_fn_canonical(spec: FnSpec) -> Vec<u8> {
 }
 
 priv fn encode_fn_into(mut buf: std.bytes.Bytes, spec: FnSpec) {
-    buf.push_str("JST2IR2")
+    buf.push_str("JST2IR3")
     push_str_lp(mut buf, spec.name)
     buf.push_u32_le(spec.reg_count)
     buf.push_u32_le(spec.arg_count)
@@ -1129,6 +1197,21 @@ priv fn encode_fn_into(mut buf: std.bytes.Bytes, spec: FnSpec) {
             encode_op(mut buf, op)
         }
         encode_term(mut buf, b.term)
+    }
+    buf.push_u32_le(spec.deopt_maps.len().to_u32())
+    for dm in spec.deopt_maps {
+        buf.push_u32_le(dm.pc)
+        buf.push_u32_le(dm.spills.len().to_u32())
+        for sp in dm.spills {
+            buf.push_u32_le(sp.dst_reg)
+            buf.push_u32_le(sp.src_reg)
+            let k: u8 = match sp.kind {
+                .Tagged => 0u8
+                .Int32 => 1u8
+                .Float64 => 2u8
+            }
+            buf.push_byte(k)
+        }
     }
 }
 
