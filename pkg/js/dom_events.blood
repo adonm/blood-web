@@ -2,190 +2,6 @@ namespace js
 
 // DOM Events, EventTarget, Event Loop / Promises / Microtasks / Timers, Event Handler IDL Attrs, WebSocket & EventSource
 
-/// Drain the WHATWG microtask queue (Promise reactions, `queueMicrotask`, `async`/`await` resumptions),
-/// bounded by `vm.max_instructions`.
-pub fn Vm.drain_microtasks(mut vm: Vm, mut dom: html.Arena, has_dom: bool) -> () fails { Error } {
-    provide { Fetch.Offline } {
-        drain_microtasks_fetch(mut vm, mut dom, has_dom)?
-    }
-}
-
-priv fn drain_microtasks_fetch(
-    mut vm: Vm,
-    mut dom: html.Arena,
-    has_dom: bool,
-) -> () needs { Fetch } fails { Error } {
-    if vm.performing_microtask_checkpoint { return }
-    vm.performing_microtask_checkpoint = true
-    defer { vm.performing_microtask_checkpoint = false }
-    while !vm.microtasks.is_empty() {
-        vm.instructions += 1
-        if vm.instructions > vm.max_instructions {
-            fail Error.FuelExhausted
-        }
-        let .Some(task) = vm.microtasks.try_remove(0) else { break }
-        let saved_gc_roots = vm.gc_active_roots.len()
-        defer { vm.gc_active_roots.truncate(saved_gc_roots) }
-        match move task {
-            .Callback(cb) => {
-                vm.gc_active_roots.push(cb)
-                let res = try invoke_value(mut vm, cb, .Undefined, [], mut dom, has_dom)
-                match move res {
-                    .Ok(_) => {}
-                    .Err(.VmError(e)) => fail e
-                    .Err(.JsThrow(thrown)) => {
-                        let target_g: ObjId = if cb is .Function(cfid) {
-                            fn_realm_global(vm, cfid) ?? vm.global_obj
-                        } else {
-                            vm.global_obj
-                        }
-                        report_uncaught_error_in_realm(mut vm, target_g, thrown, mut dom, has_dom)
-                    }
-                }
-            }
-            .PromiseReactionJob { handler, is_reject, settled_val, child } => {
-                vm.gc_active_roots.push(.Promise(child))
-                vm.gc_active_roots.push(settled_val)
-                if handler is .Some(cb_r) { vm.gc_active_roots.push(cb_r) }
-                match handler {
-                    .Some(cb) => {
-                        let prev_pr_rg = vm.current_realm_global
-                        let cb_pr_rg = s14_value_realm_global(vm, cb)
-                        if cb_pr_rg != vm.global_obj { vm.current_realm_global = .Some(cb_pr_rg) }
-                        let res: Result<Value, ExecError> = if cb is .Function(cfid) && vm.realm_by_env.is_empty() && vm.call_depth < MAX_CALL_DEPTH {
-                            let fidx = cfid.raw.to_u64()
-                            if fidx < vm.heap.functions.len()
-                                && vm.heap.functions[fidx].alive
-                                && vm.heap.functions[fidx].native_id == 0u32
-                                && !vm.heap.functions[fidx].is_class_ctor
-                                && !vm.heap.functions[fidx].is_async
-                                && !vm.heap.functions[fidx].is_generator
-                            {
-                                let fn_cid = vm.heap.functions[fidx].chunk_id
-                                if ensure_reg_chunk(mut vm, fn_cid.to_u64())
-                                    && vm.reg_chunks[fn_cid.to_u64()].is_fast_frame
-                                    && vm.reg_chunks[fn_cid.to_u64()].this_slot.is_none()
-                                {
-                                    let entry_cd = vm.call_depth
-                                    vm.call_depth += 1u32
-                                    let penv = vm.heap.functions[fidx].env ?? vm.global_env
-                                    let r = try exec_reg_chunk_1arg(mut vm, fn_cid, settled_val.to_nan(), penv, entry_cd, mut dom, has_dom)
-                                    vm.call_depth = entry_cd
-                                    r
-                                } else {
-                                    try invoke_value(mut vm, cb, .Undefined, [settled_val], mut dom, has_dom)
-                                }
-                            } else {
-                                try invoke_value(mut vm, cb, .Undefined, [settled_val], mut dom, has_dom)
-                            }
-                        } else {
-                            try invoke_value(mut vm, cb, .Undefined, [settled_val], mut dom, has_dom)
-                        }
-                        vm.current_realm_global = prev_pr_rg
-                        match move res {
-                            .Ok(v) => {
-                                let rres = try resolve_promise_vm(mut vm, child, v, mut dom, has_dom)
-                                match move rres {
-                                    .Ok(_) => {}
-                                    .Err(.JsThrow(thrown)) => reject_promise(mut vm, child, thrown)
-                                    .Err(.VmError(e)) => fail e
-                                }
-                            }
-                            .Err(.JsThrow(thrown)) => reject_promise(mut vm, child, thrown)
-                            .Err(.VmError(e)) => fail e
-                        }
-                    }
-                    .None => {
-                        if is_reject {
-                            reject_promise(mut vm, child, settled_val)
-                        } else {
-                            let rres = try resolve_promise_vm(mut vm, child, settled_val, mut dom, has_dom)
-                            match move rres {
-                                .Ok(_) => {}
-                                .Err(.JsThrow(thrown)) => reject_promise(mut vm, child, thrown)
-                                .Err(.VmError(e)) => fail e
-                            }
-                        }
-                    }
-                }
-            }
-            .ResumeAsync { frame_id, value, is_throw } => {
-                let fidx = frame_id.to_u64()
-                if fidx < vm.async_frames.len() && vm.async_frames[fidx].alive {
-                    let frame = std.mem.replace(mut vm.async_frames[fidx], AsyncFrame {
-                        alive: false
-                        chunk_id: 0
-                        pc: 0
-                        cur_env: vm.global_env
-                        fn_env: vm.global_env
-                        promise: PromiseId { raw: 0 }
-                    })
-                    vm.gc_active_roots.push(.Promise(frame.promise))
-                    vm.gc_active_roots.push(value)
-                    let res = try run_async_frame(mut vm, move frame, .Some(value), is_throw, mut dom, has_dom)
-                    match move res {
-                        .Ok(_) => {}
-                        .Err(.VmError(e)) => fail e
-                        .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
-                    }
-                }
-            }
-            .ResumeAsyncGen { gid, value, is_throw } => {
-                vm.gc_active_roots.push(.Generator(gid))
-                vm.gc_active_roots.push(value)
-                let res = try async_gen_on_settled(mut vm, gid, value, is_throw, mut dom, has_dom)
-                match move res {
-                    .Ok(_) => {}
-                    .Err(.VmError(e)) => fail e
-                    .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
-                }
-            }
-            .DeliverMutationObserver(obs_id) => {
-                let res = try deliver_mutation_observer(mut vm, obs_id, mut dom, has_dom)
-                match move res {
-                    .Ok(_) => {}
-                    .Err(.VmError(e)) => fail e
-                    .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
-                }
-            }
-            .DeliverResizeObserver(obs_id) => {
-                let res = try deliver_resize_observer(mut vm, obs_id, mut dom, has_dom)
-                match move res {
-                    .Ok(_) => {}
-                    .Err(.VmError(e)) => fail e
-                    .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
-                }
-            }
-            .DeliverSlotChange(slot_raw) => {
-                let res = try s12_deliver_slot_change(mut vm, slot_raw, mut dom, has_dom)
-                match move res {
-                    .Ok(_) => {}
-                    .Err(.VmError(e)) => fail e
-                    .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
-                }
-            }
-            .DeliverIntersectionObserver(obs_id) => {
-                let res = try s12_deliver_intersection_observer(mut vm, obs_id, mut dom, has_dom)
-                match move res {
-                    .Ok(_) => {}
-                    .Err(.VmError(e)) => fail e
-                    .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
-                }
-            }
-        }
-    }
-    if has_dom {
-        s20_sync_viewport_scroll_snap_and_events(mut vm, mut dom)
-    }
-    if has_dom && vm.dom_mutation_epoch > 0
-        && (vm.tr_last_sync_epoch != .Some(vm.dom_mutation_epoch) || vm.anim_last_sync_epoch != .Some(vm.dom_mutation_epoch))
-    {
-        css_sync_transitions_all(mut vm, dom)
-        s16_sync_subroot_transitions(mut vm, dom)
-        s13_sync_css_animations_lifecycle(mut vm, dom)
-    }
-}
-
 priv fn s20_sync_viewport_scroll_snap_and_events(mut vm: Vm, mut dom: html.Arena) {
     let last_sx = (vm.heap.get_own_prop(vm.global_obj, "\0s20_last_vp_sx") ?? .Number(0.0)).to_number(vm.heap)
     let last_sy = (vm.heap.get_own_prop(vm.global_obj, "\0s20_last_vp_sy") ?? .Number(0.0)).to_number(vm.heap)
@@ -328,7 +144,7 @@ priv fn run_timer_task_fetch(
     owner_global: Option<ObjId>,
     mut dom: html.Arena,
     has_dom: bool,
-) -> Result<(), Error> needs { Fetch } {
+) -> Result<(), Error> needs { Fetch, HostBridge, WebDomSlot } {
     if has_dom && owner_iframe_raw is .Some(if_raw) {
         let if_nid = html.NodeId { raw: if_raw }
         let root = dom_get_root_node(vm, dom, if_nid, true)
@@ -348,13 +164,13 @@ priv fn run_timer_task_fetch(
             .None => vm.global_env
         }
         let sid = vm.heap.alloc_str(src)
-        try js_eval_in_env(mut vm, .Str(sid), eval_cur_env, eval_fn_env, false, [], mut dom, has_dom)
+        try dom_js_eval_in_env(mut vm, mut dom, .Str(sid), eval_cur_env, eval_fn_env, false, [])
     } else {
         let this_v: Value = match owner_global {
             .Some(goid) => .Object(goid)
             .None => .Object(vm.global_obj)
         }
-        try invoke_value(mut vm, cb, this_v, task_args, mut dom, has_dom)
+        try dom_invoke_value(mut vm, mut dom, cb, this_v, task_args)
     }
     vm.timer_nesting_level = prev_nest
     match move res {
@@ -372,8 +188,8 @@ priv fn run_timer_task_fetch(
     }
 }
 
-priv fn drain_event_loop(mut vm: Vm, mut dom: html.Arena, has_dom: bool) -> () needs { Fetch } fails { Error } {
-    drain_microtasks_fetch(mut vm, mut dom, has_dom)?
+priv fn drain_event_loop(mut vm: Vm, mut dom: html.Arena, has_dom: bool) -> () needs { Fetch, HostBridge, WebDomSlot } fails { Error } {
+    dom_drain_microtasks(mut vm, mut dom)?
     loop {
         // 1. Find earliest pending one-shot setTimeout
         let best_to: Option<u64> = .None
@@ -422,7 +238,7 @@ priv fn drain_event_loop(mut vm: Vm, mut dom: html.Arena, has_dom: bool) -> () n
             }
             if has_dom && !vm.load_dispatched && s14_needs_pre_load_transition_sync(vm) {
                 s13_animation_frame_step(mut vm, dom)
-                drain_microtasks_fetch(mut vm, mut dom, has_dom)?
+                dom_drain_microtasks(mut vm, mut dom)?
                 continue
             }
             if has_dom && !vm.test_rendered_fired {
@@ -454,7 +270,7 @@ priv fn drain_event_loop(mut vm: Vm, mut dom: html.Arena, has_dom: bool) -> () n
                             .Err(.VmError(e)) => fail e
                             .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
                         }
-                        drain_microtasks_fetch(mut vm, mut dom, has_dom)?
+                        dom_drain_microtasks(mut vm, mut dom)?
                         continue
                     }
                 }
@@ -479,7 +295,7 @@ priv fn drain_event_loop(mut vm: Vm, mut dom: html.Arena, has_dom: bool) -> () n
                     .Err(.VmError(e)) => fail e
                     .Err(.JsThrow(thrown)) => fail Error.Runtime(format_uncaught(vm.heap, thrown))
                 }
-                drain_microtasks_fetch(mut vm, mut dom, has_dom)?
+                dom_drain_microtasks(mut vm, mut dom)?
                 if idx >= vm.timers.len() || vm.timers[idx].cancelled {
                     continue
                 }
@@ -509,7 +325,7 @@ priv fn drain_event_loop(mut vm: Vm, mut dom: html.Arena, has_dom: bool) -> () n
             }
         }
         run_timer_task_fetch(mut vm, cb, code_opt, task_args, nest, owner_if, owner_g, mut dom, has_dom)?
-        drain_microtasks_fetch(mut vm, mut dom, has_dom)?
+        dom_drain_microtasks(mut vm, mut dom)?
         if has_dom {
             css_sync_transitions_all(mut vm, dom)
             s16_sync_subroot_transitions(mut vm, dom)
@@ -521,7 +337,7 @@ priv fn tick_event_loop_fetch(
     mut vm: Vm,
     mut dom: html.Arena,
     now_ms: u64,
-) -> TickReport needs { Fetch } {
+) -> TickReport needs { Fetch, HostBridge, WebDomSlot } {
     let start_dom_epoch = vm.dom_mutation_epoch
     let start_canvas_epoch = vm.canvas_mutation_epoch
     let fired_timers: u64 = 0
@@ -534,7 +350,8 @@ priv fn tick_event_loop_fetch(
     match try s14_blur_if_display_none(mut vm, mut dom) {
         .Ok(_) => {}
         .Err(.JsThrow(thrown)) => {
-            report_uncaught_error_in_realm(mut vm, vm.global_obj, thrown, mut dom, true)
+            let go = vm.global_obj
+            report_uncaught_error_in_realm(mut vm, go, thrown, mut dom, true)
         }
         .Err(.VmError(e)) => {
             errors.push(e.message())
@@ -542,7 +359,7 @@ priv fn tick_event_loop_fetch(
     }
 
     if !vm.microtasks.is_empty() && vm.instructions <= vm.max_instructions {
-        let mt_pre = try drain_microtasks_fetch(mut vm, mut dom, true)
+        let mt_pre = try dom_drain_microtasks(mut vm, mut dom)
         if mt_pre is .Err(e) {
             errors.push(e.message())
         }
@@ -598,7 +415,7 @@ priv fn tick_event_loop_fetch(
             errors.push(e.message())
             if e == .FuelExhausted { break }
         }
-        let mt = try drain_microtasks_fetch(mut vm, mut dom, true)
+        let mt = try dom_drain_microtasks(mut vm, mut dom)
         if mt is .Err(e) {
             errors.push(e.message())
             if e == .FuelExhausted { break }
@@ -644,14 +461,14 @@ priv fn tick_event_loop_fetch(
                 errors.push(e.message())
                 if e == .FuelExhausted { break }
             }
-            let mt_e = try drain_microtasks_fetch(mut vm, mut dom, true)
+            let mt_e = try dom_drain_microtasks(mut vm, mut dom)
             if mt_e is .Err(e) {
                 errors.push(e.message())
                 if e == .FuelExhausted { break }
             }
         }
         if !vm.microtasks.is_empty() && vm.instructions <= vm.max_instructions {
-            let mt_a = try drain_microtasks_fetch(mut vm, mut dom, true)
+            let mt_a = try dom_drain_microtasks(mut vm, mut dom)
             if mt_a is .Err(e) {
                 errors.push(e.message())
             }
@@ -672,7 +489,7 @@ priv fn tick_event_loop_fetch(
                         .Err(.VmError(e)) => errors.push(e.message())
                         .Err(.JsThrow(thrown)) => errors.push(format_uncaught(vm.heap, thrown))
                     }
-                    let mt_b = try drain_microtasks_fetch(mut vm, mut dom, true)
+                    let mt_b = try dom_drain_microtasks(mut vm, mut dom)
                     if mt_b is .Err(e) {
                         errors.push(e.message())
                     }
@@ -698,7 +515,7 @@ priv fn tick_event_loop_fetch(
             let prev_raf_rg = vm.current_realm_global
             let cb_raf_rg = s14_value_realm_global(vm, cb)
             if cb_raf_rg != vm.global_obj { vm.current_realm_global = .Some(cb_raf_rg) }
-            let res = try invoke_value(mut vm, cb, .Undefined, [ts_val], mut dom, true)
+            let res = try dom_invoke_value(mut vm, mut dom, cb, .Undefined, [ts_val])
             vm.current_realm_global = prev_raf_rg
             match move res {
                 .Ok(_) => {}
@@ -708,7 +525,7 @@ priv fn tick_event_loop_fetch(
                 }
                 .Err(.JsThrow(thrown)) => errors.push(format_uncaught(vm.heap, thrown))
             }
-            let mt = try drain_microtasks_fetch(mut vm, mut dom, true)
+            let mt = try dom_drain_microtasks(mut vm, mut dom)
             if mt is .Err(e) {
                 errors.push(e.message())
                 if e == .FuelExhausted { break }
@@ -746,7 +563,7 @@ priv fn tick_event_loop_fetch(
 
     // 4. Final microtask / MutationObserver checkpoint.
     if !vm.microtasks.is_empty() && vm.instructions <= vm.max_instructions {
-        let mt_end = try drain_microtasks_fetch(mut vm, mut dom, true)
+        let mt_end = try dom_drain_microtasks(mut vm, mut dom)
         if mt_end is .Err(e) {
             errors.push(e.message())
         }
@@ -808,18 +625,18 @@ priv fn parse_listener_opts_vm(
     default_passive: bool,
     mut dom: html.Arena,
     has_dom: bool,
-) -> ListenerOpts needs { Fetch } fails { ExecError } {
+) -> ListenerOpts needs { HostBridge, WebDomSlot } fails { ExecError } {
     if args.len() < 3 { return ListenerOpts { passive: default_passive } }
     match args[2] {
         .Object(_) | .Proxy(_) | .Function(_) => {
-            let cap = get_member(mut vm, args[2], "capture", mut dom, has_dom)?.is_truthy(vm.heap)
+            let cap = dom_get_member(mut vm, mut dom, args[2], "capture")?.is_truthy(vm.heap)
             if !for_add {
                 return ListenerOpts { capture: cap }
             }
-            let once = get_member(mut vm, args[2], "once", mut dom, has_dom)?.is_truthy(vm.heap)
-            let passive_v = get_member(mut vm, args[2], "passive", mut dom, has_dom)?
+            let once = dom_get_member(mut vm, mut dom, args[2], "once")?.is_truthy(vm.heap)
+            let passive_v = dom_get_member(mut vm, mut dom, args[2], "passive")?
             let passive = if passive_v is .Undefined { default_passive } else { passive_v.is_truthy(vm.heap) }
-            let sig_v = get_member(mut vm, args[2], "signal", mut dom, has_dom)?
+            let sig_v = dom_get_member(mut vm, mut dom, args[2], "signal")?
             let sig: Option<ObjId> = if sig_v is .Undefined {
                 .None
             } else if sig_v is .Object(soid) && vm.heap.get_proto(soid) == .Some(vm.abort_signal_proto) {
@@ -842,8 +659,9 @@ priv fn report_uncaught_event_error(
     thrown: Value,
     mut dom: html.Arena,
     has_dom: bool,
-) needs { Fetch } {
-    report_uncaught_error_in_realm(mut vm, vm.global_obj, thrown, mut dom, has_dom)
+) needs { Fetch, HostBridge, WebDomSlot } {
+    let go = vm.global_obj
+    report_uncaught_error_in_realm(mut vm, go, thrown, mut dom, has_dom)
 }
 
 priv fn report_uncaught_error_in_realm(
@@ -852,7 +670,7 @@ priv fn report_uncaught_error_in_realm(
     thrown: Value,
     mut dom: html.Arena,
     has_dom: bool,
-) needs { Fetch } {
+) needs { Fetch, HostBridge, WebDomSlot } {
     if (vm.heap.get_own_prop(target_global, "\0reporting_error") ?? .Bool(false)).is_truthy(vm.heap) {
         return
     }
@@ -913,15 +731,15 @@ priv fn invoke_event_listener(
     ev_val: Value,
     mut dom: html.Arena,
     has_dom: bool,
-) -> () needs { Fetch } fails { ExecError } {
+) -> () needs { Fetch, HostBridge, WebDomSlot } fails { ExecError } {
     if !s14_is_callback_fully_active(vm, cb) { return }
     let cb_realm = s14_value_realm_global(vm, cb)
     let call_res: Result<Value, ExecError> = if s16_is_revoked_proxy(vm, cb) {
         .Err(.JsThrow(s16_make_realm_type_error(mut vm, cb_realm, "Cannot perform operation on a revoked Proxy")))
     } else if cb is .Function(_) || is_callable_proxy(vm, cb) {
-        try invoke_value(mut vm, cb, this_val, [ev_val], mut dom, has_dom)
+        try dom_invoke_value(mut vm, mut dom, cb, this_val, [ev_val])
     } else if cb is .Object(_) || cb is .Proxy(_) || cb is .DomNode(_) {
-        let hres = try get_member(mut vm, cb, "handleEvent", mut dom, has_dom)
+        let hres = try dom_get_member(mut vm, mut dom, cb, "handleEvent")
         match move hres {
             .Ok(hfn) => {
                 if s16_is_revoked_proxy(vm, hfn) {
@@ -929,7 +747,7 @@ priv fn invoke_event_listener(
                 } else if !s14_is_callback_fully_active(vm, hfn) {
                     .Ok(.Undefined)
                 } else if hfn is .Function(_) || is_callable_proxy(vm, hfn) {
-                    try invoke_value(mut vm, hfn, cb, [ev_val], mut dom, has_dom)
+                    try dom_invoke_value(mut vm, mut dom, hfn, cb, [ev_val])
                 } else {
                     .Err(.JsThrow(s16_make_realm_type_error(mut vm, cb_realm, "EventListener.handleEvent is not a function")))
                 }
@@ -954,9 +772,9 @@ priv fn dom_add_event_listener(
     args: Vec<Value>,
     mut dom: html.Arena,
     has_dom: bool,
-) -> () needs { Fetch } fails { ExecError } {
+) -> () needs { HostBridge, WebDomSlot } fails { ExecError } {
     if args.len() < 2 { return }
-    let ev_type = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+    let ev_type = dom_to_string_vm(mut vm, mut dom, args[0])?
     let cb = args[1]
     // WebIDL converts options dictionary (including getters & AbortSignal check) before null-callback bailout.
     let def_pass = s13_is_default_passive_event(ev_type) && has_dom && s13_is_default_passive_node(vm, dom, target)
@@ -1001,9 +819,9 @@ priv fn dom_remove_event_listener(
     args: Vec<Value>,
     mut dom: html.Arena,
     has_dom: bool,
-) -> () needs { Fetch } fails { ExecError } {
+) -> () needs { HostBridge, WebDomSlot } fails { ExecError } {
     if args.len() < 2 { return }
-    let ev_type = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+    let ev_type = dom_to_string_vm(mut vm, mut dom, args[0])?
     let cb = args[1]
     let opts = parse_listener_opts_vm(mut vm, args, false, false, mut dom, has_dom)?
     let capture = opts.capture
@@ -1027,9 +845,9 @@ priv fn obj_add_event_listener(
     args: Vec<Value>,
     mut dom: html.Arena,
     has_dom: bool,
-) -> () needs { Fetch } fails { ExecError } {
+) -> () needs { HostBridge, WebDomSlot } fails { ExecError } {
     if args.len() < 2 { return }
-    let ev_type = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+    let ev_type = dom_to_string_vm(mut vm, mut dom, args[0])?
     let cb = args[1]
     let def_pass = s13_is_default_passive_event(ev_type)
         && (target_oid.raw == vm.global_obj.raw
@@ -1078,9 +896,9 @@ priv fn obj_remove_event_listener(
     args: Vec<Value>,
     mut dom: html.Arena,
     has_dom: bool,
-) -> () needs { Fetch } fails { ExecError } {
+) -> () needs { HostBridge, WebDomSlot } fails { ExecError } {
     if args.len() < 2 { return }
-    let ev_type = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+    let ev_type = dom_to_string_vm(mut vm, mut dom, args[0])?
     let cb = args[1]
     let opts = parse_listener_opts_vm(mut vm, args, false, false, mut dom, has_dom)?
     let capture = opts.capture
@@ -1186,7 +1004,7 @@ priv fn construct_event(
     is_custom: bool,
     mut dom: html.Arena,
     has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { HostBridge, WebDomSlot } fails { ExecError } {
     let ctor_name = if is_custom { "CustomEvent" } else { "Event" }
     if args.is_empty() {
         fail ExecError.JsThrow(make_js_error(
@@ -1195,7 +1013,7 @@ priv fn construct_event(
             "Failed to construct '$ctor_name': 1 argument required, but only 0 present",
         ))
     }
-    let ev_type = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+    let ev_type = dom_to_string_vm(mut vm, mut dom, args[0])?
     let bubbles = false
     let cancelable = false
     let composed = false
@@ -1205,11 +1023,11 @@ priv fn construct_event(
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "EventInit must be an object"))
         }
         // WebIDL dictionary members in alphabetical order: bubbles, cancelable, composed (+ detail).
-        bubbles = get_member(mut vm, args[1], "bubbles", mut dom, has_dom)?.is_truthy(vm.heap)
-        cancelable = get_member(mut vm, args[1], "cancelable", mut dom, has_dom)?.is_truthy(vm.heap)
-        composed = get_member(mut vm, args[1], "composed", mut dom, has_dom)?.is_truthy(vm.heap)
+        bubbles = dom_get_member(mut vm, mut dom, args[1], "bubbles")?.is_truthy(vm.heap)
+        cancelable = dom_get_member(mut vm, mut dom, args[1], "cancelable")?.is_truthy(vm.heap)
+        composed = dom_get_member(mut vm, mut dom, args[1], "composed")?.is_truthy(vm.heap)
         if is_custom {
-            let d = get_member(mut vm, args[1], "detail", mut dom, has_dom)?
+            let d = dom_get_member(mut vm, mut dom, args[1], "detail")?
             if !(d is .Undefined) {
                 detail = d
             }
@@ -1248,7 +1066,7 @@ priv fn obj_dispatch_event(
     args: Vec<Value>,
     mut dom: html.Arena,
     has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { Fetch, HostBridge, WebDomSlot } fails { ExecError } {
     let ev_oid = validate_dispatch_event_arg(mut vm, args)?
     let ev_type = vm.heap.get_prop(ev_oid, "type").to_display(vm.heap)
     if target_oid == vm.global_obj && ev_type == "load" {
@@ -1272,7 +1090,8 @@ priv fn obj_dispatch_event(
             match try s14_process_autofocus(mut vm, mut dom, true) {
                 .Ok(_) => {}
                 .Err(.JsThrow(thrown)) => {
-                    report_uncaught_error_in_realm(mut vm, vm.global_obj, thrown, mut dom, true)
+                    let go = vm.global_obj
+                    report_uncaught_error_in_realm(mut vm, go, thrown, mut dom, true)
                 }
                 .Err(.VmError(e)) => fail ExecError.VmError(e)
             }
@@ -1372,7 +1191,7 @@ priv fn obj_dispatch_event(
                         let prev_ev = vm.heap.get_own_prop(vm.global_obj, "event")
                         vm.heap.set_prop(vm.global_obj, "event", .Object(ev_oid))
                         let csid = vm.heap.alloc_str(onload_code)
-                        let _ = invoke_value(mut vm, eval_fn, .Object(vm.global_obj), [.Str(csid)], mut dom, has_dom)?
+                        let _ = dom_invoke_value(mut vm, mut dom, eval_fn, .Object(vm.global_obj), [.Str(csid)])?
                         match prev_ev {
                             .Some(pv) => vm.heap.set_prop(vm.global_obj, "event", pv)
                             .None => vm.heap.set_prop(vm.global_obj, "event", .Undefined)
@@ -1396,7 +1215,7 @@ priv fn invoke_obj_listeners_phase(
     phase: f64,
     mut dom: html.Arena,
     has_dom: bool,
-) -> () needs { Fetch } fails { ExecError } {
+) -> () needs { Fetch, HostBridge, WebDomSlot } fails { ExecError } {
     let snap: Vec<(Value, bool, bool)> = []
     if vm.obj_listeners.lookup(target_oid.raw) is .Some(list) {
         for l in list {
@@ -1450,7 +1269,7 @@ priv fn dom_dispatch_event(
     args: Vec<Value>,
     mut dom: html.Arena,
     has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { Fetch, HostBridge, WebDomSlot } fails { ExecError } {
     let ev_oid = validate_dispatch_event_arg(mut vm, args)?
     let ev_type = vm.heap.get_prop(ev_oid, "type").to_display(vm.heap)
     if has_dom && ev_type == "load" && target.index() < dom.nodes.len() && dom.tag_of(target) == .Some("iframe") {
@@ -1598,8 +1417,9 @@ priv fn dom_dispatch_event(
         }
         let win_cp = s12_build_composed_path_for(mut vm, dom, path_entries, include_window, .None)
         vm.heap.set_prop(ev_oid, "\0composedPath", .Array(win_cp))
-        vm.heap.set_prop(vm.global_obj, "event", .Object(ev_oid))
-        invoke_obj_listeners_phase(mut vm, vm.global_obj, ev_oid, ev_type, true, 1.0, mut dom, has_dom)?
+        let win_go = vm.global_obj
+        vm.heap.set_prop(win_go, "event", .Object(ev_oid))
+        invoke_obj_listeners_phase(mut vm, win_go, ev_oid, ev_type, true, 1.0, mut dom, has_dom)?
     }
     if path_entries.len() > 1 {
         loop (i: u64 = path_entries.len()) {
@@ -1812,10 +1632,11 @@ priv fn dom_dispatch_event(
             }
             let win_cp = s12_build_composed_path_for(mut vm, dom, path_entries, include_window, .None)
             vm.heap.set_prop(ev_oid, "\0composedPath", .Array(win_cp))
-            vm.heap.set_prop(vm.global_obj, "event", .Object(ev_oid))
-            invoke_obj_listeners_phase(mut vm, vm.global_obj, ev_oid, ev_type, false, 3.0, mut dom, has_dom)?
+            let win_go = vm.global_obj
+            vm.heap.set_prop(win_go, "event", .Object(ev_oid))
+            invoke_obj_listeners_phase(mut vm, win_go, ev_oid, ev_type, false, 3.0, mut dom, has_dom)?
             if !(vm.heap.get_own_prop(ev_oid, "\0immediateStopped") ?? .Bool(false)).is_truthy(vm.heap) {
-                s12_dispatch_evh_on_window(mut vm, vm.global_obj, ev_oid, ev_type, 3.0, mut dom, has_dom)?
+                s12_dispatch_evh_on_window(mut vm, win_go, ev_oid, ev_type, 3.0, mut dom, has_dom)?
             }
         }
     }
@@ -1823,7 +1644,7 @@ priv fn dom_dispatch_event(
     // WebIDL "clean up after running script": when host-dispatched (empty JS call stack),
     // perform a microtask checkpoint before restoring window.event.
     if vm.call_depth == 0 && !vm.microtasks.is_empty() {
-        match try drain_microtasks_fetch(mut vm, mut dom, has_dom) {
+        match try dom_drain_microtasks(mut vm, mut dom) {
             .Ok(_) => {}
             .Err(e) => fail ExecError.VmError(e)
         }
@@ -1900,15 +1721,15 @@ priv fn invoke_user_event_listener(
     ev_val: Value,
     mut dom: html.Arena,
     mut errors: Vec<str>,
-) -> bool needs { Fetch } {
+) -> bool needs { HostBridge, WebDomSlot } {
     let call_res: Result<Value, ExecError> = if cb is .Function(_) || is_callable_proxy(vm, cb) {
-        try invoke_value(mut vm, cb, this_val, [ev_val], mut dom, true)
+        try dom_invoke_value(mut vm, mut dom, cb, this_val, [ev_val])
     } else if cb is .Object(_) || cb is .Proxy(_) || cb is .DomNode(_) {
-        let hres = try get_member(mut vm, cb, "handleEvent", mut dom, true)
+        let hres = try dom_get_member(mut vm, mut dom, cb, "handleEvent")
         match move hres {
             .Ok(hfn) => {
                 if hfn is .Function(_) || is_callable_proxy(vm, hfn) {
-                    try invoke_value(mut vm, hfn, cb, [ev_val], mut dom, true)
+                    try dom_invoke_value(mut vm, mut dom, hfn, cb, [ev_val])
                 } else {
                     .Err(.JsThrow(make_js_error(mut vm.heap, "TypeError", "EventListener.handleEvent is not a function")))
                 }
@@ -1941,7 +1762,7 @@ priv fn invoke_user_obj_listeners_phase(
     mut dom: html.Arena,
     mut listeners_invoked: u64,
     mut errors: Vec<str>,
-) -> bool needs { Fetch } {
+) -> bool needs { HostBridge, WebDomSlot } {
     let snap: Vec<(Value, bool, bool)> = []
     if vm.obj_listeners.lookup(target_oid.raw) is .Some(list) {
         for l in list {
@@ -2002,7 +1823,7 @@ priv fn invoke_inline_event_handler(
     mut dom: html.Arena,
     mut listeners_invoked: u64,
     mut errors: Vec<str>,
-) -> bool needs { Fetch } {
+) -> bool needs { HostBridge, WebDomSlot } {
     if node.index() >= dom.nodes.len() { return false }
     // Check JS property override (`el.onclick = fn` or `el.onclick = null`) first.
     if vm.node_extra_props.lookup(node.raw) is .Some(ep) {
@@ -2012,7 +1833,7 @@ priv fn invoke_inline_event_handler(
                 vm.heap.set_prop(ev_oid, "eventPhase", .Number(phase))
                 vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
                 listeners_invoked += 1
-                let res = try invoke_value(mut vm, prop_val, node_val, [.Object(ev_oid)], mut dom, true)
+                let res = try dom_invoke_value(mut vm, mut dom, prop_val, node_val, [.Object(ev_oid)])
                 match move res {
                     .Ok(.Bool(false)) => {
                         if vm.heap.get_prop(ev_oid, "cancelable").is_truthy(vm.heap) {
@@ -2049,7 +1870,8 @@ priv fn invoke_inline_event_handler(
             return false
         }
     }
-    let fn_res = try run_chunk(mut vm, chunk_id, vm.global_env, vm.global_env, mut dom, true)
+    let ge = vm.global_env
+    let fn_res = try dom_run_chunk(mut vm, mut dom, chunk_id, ge, ge)
     let handler_fn = match move fn_res {
         .Ok(v) => v
         .Err(.JsThrow(thrown)) => {
@@ -2065,7 +1887,7 @@ priv fn invoke_inline_event_handler(
     vm.heap.set_prop(ev_oid, "eventPhase", .Number(phase))
     vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
     listeners_invoked += 1
-    let call_res = try invoke_value(mut vm, handler_fn, node_val, [.Object(ev_oid)], mut dom, true)
+    let call_res = try dom_invoke_value(mut vm, mut dom, handler_fn, node_val, [.Object(ev_oid)])
     match move call_res {
         .Ok(.Bool(false)) => {
             if vm.heap.get_prop(ev_oid, "cancelable").is_truthy(vm.heap) {
@@ -2092,7 +1914,7 @@ priv fn dispatch_user_event_fetch(
     event_type: str,
     key: str,
     value: str,
-) -> EventReport needs { Fetch } {
+) -> EventReport needs { HostBridge, WebDomSlot } {
     if target_id.index() >= dom.nodes.len() {
         return EventReport {}
     }
@@ -2144,8 +1966,9 @@ priv fn dispatch_user_event_fetch(
 
     // Phase 1: Capture (Window -> root -> ... -> parent).
     if include_window && !(vm.heap.get_own_prop(ev_oid, "\0stopProp") ?? .Bool(false)).is_truthy(vm.heap) {
+        let win_go = vm.global_obj
         fuel_stopped = invoke_user_obj_listeners_phase(
-            mut vm, vm.global_obj, ev_oid, event_type, true, 1.0, mut dom, mut listeners_invoked, mut errors,
+            mut vm, win_go, ev_oid, event_type, true, 1.0, mut dom, mut listeners_invoked, mut errors,
         )
     }
     if !fuel_stopped && path.len() > 1 {
@@ -2253,8 +2076,9 @@ priv fn dispatch_user_event_fetch(
             }
         }
         if !fuel_stopped && include_window && !(vm.heap.get_own_prop(ev_oid, "\0stopProp") ?? .Bool(false)).is_truthy(vm.heap) {
+            let win_go = vm.global_obj
             let _ = invoke_user_obj_listeners_phase(
-                mut vm, vm.global_obj, ev_oid, event_type, false, 3.0, mut dom, mut listeners_invoked, mut errors,
+                mut vm, win_go, ev_oid, event_type, false, 3.0, mut dom, mut listeners_invoked, mut errors,
             )
         }
     }
@@ -2268,7 +2092,7 @@ priv fn dispatch_user_event_fetch(
     let default_prevented = vm.heap.get_prop(ev_oid, "defaultPrevented").is_truthy(vm.heap)
 
     if !fuel_stopped && vm.instructions <= vm.max_instructions {
-        let mt = try drain_microtasks_fetch(mut vm, mut dom, true)
+        let mt = try dom_drain_microtasks(mut vm, mut dom)
         if mt is .Err(e) {
             errors.push(e.message())
         }
@@ -2341,21 +2165,21 @@ priv fn construct_message_event(
     args: Vec<Value>,
     mut dom: html.Arena,
     has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { HostBridge, WebDomSlot } fails { ExecError } {
     if args.is_empty() {
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to construct 'MessageEvent': 1 argument required"))
     }
-    let ev_type = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+    let ev_type = dom_to_string_vm(mut vm, mut dom, args[0])?
     let data: Value = .Null
     let origin = ""
     let last_event_id = ""
     if args.len() >= 2 && is_js_object_like(args[1]) {
-        let dv = get_member(mut vm, args[1], "data", mut dom, has_dom)?
+        let dv = dom_get_member(mut vm, mut dom, args[1], "data")?
         if !(dv is .Undefined) { data = dv }
-        let ov = get_member(mut vm, args[1], "origin", mut dom, has_dom)?
-        if !(ov is .Undefined) { origin = to_string_vm(mut vm, ov, mut dom, has_dom)? }
-        let lv = get_member(mut vm, args[1], "lastEventId", mut dom, has_dom)?
-        if !(lv is .Undefined) { last_event_id = to_string_vm(mut vm, lv, mut dom, has_dom)? }
+        let ov = dom_get_member(mut vm, mut dom, args[1], "origin")?
+        if !(ov is .Undefined) { origin = dom_to_string_vm(mut vm, mut dom, ov)? }
+        let lv = dom_get_member(mut vm, mut dom, args[1], "lastEventId")?
+        if !(lv is .Undefined) { last_event_id = dom_to_string_vm(mut vm, mut dom, lv)? }
     }
     .Object(make_message_event_object(mut vm, ev_type, data, origin, last_event_id, false))
 }
@@ -2365,20 +2189,20 @@ priv fn construct_close_event(
     args: Vec<Value>,
     mut dom: html.Arena,
     has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { HostBridge, WebDomSlot } fails { ExecError } {
     if args.is_empty() {
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to construct 'CloseEvent': 1 argument required"))
     }
-    let ev_type = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+    let ev_type = dom_to_string_vm(mut vm, mut dom, args[0])?
     let code = 0.0
     let reason = ""
     let was_clean = false
     if args.len() >= 2 && is_js_object_like(args[1]) {
-        let cv = get_member(mut vm, args[1], "code", mut dom, has_dom)?
-        if !(cv is .Undefined) { code = to_number_vm(mut vm, cv, mut dom, has_dom)? }
-        let rv = get_member(mut vm, args[1], "reason", mut dom, has_dom)?
-        if !(rv is .Undefined) { reason = to_string_vm(mut vm, rv, mut dom, has_dom)? }
-        let wv = get_member(mut vm, args[1], "wasClean", mut dom, has_dom)?
+        let cv = dom_get_member(mut vm, mut dom, args[1], "code")?
+        if !(cv is .Undefined) { code = dom_to_number_vm(mut vm, mut dom, cv)? }
+        let rv = dom_get_member(mut vm, mut dom, args[1], "reason")?
+        if !(rv is .Undefined) { reason = dom_to_string_vm(mut vm, mut dom, rv)? }
+        let wv = dom_get_member(mut vm, mut dom, args[1], "wasClean")?
         was_clean = wv.is_truthy(vm.heap)
     }
     let ev_oid = make_close_event_object(mut vm, code, reason, was_clean, false)
@@ -2391,11 +2215,11 @@ priv fn construct_websocket(
     args: Vec<Value>,
     mut dom: html.Arena,
     has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { HostBridge, WebDomSlot } fails { ExecError } {
     if args.is_empty() {
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to construct 'WebSocket': 1 argument required"))
     }
-    let raw_url = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+    let raw_url = dom_to_string_vm(mut vm, mut dom, args[0])?
     let url = if raw_url.starts_with("http://") {
         let rest_v: view str = raw_url[7..]
         "ws://${rest_v.to_owned()}"
@@ -2453,7 +2277,7 @@ priv fn ws_send(
     args: Vec<Value>,
     mut dom: html.Arena,
     has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { HostBridge, WebDomSlot } fails { ExecError } {
     let .Object(oid) = receiver else {
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on WebSocket"))
     }
@@ -2471,7 +2295,7 @@ priv fn ws_send(
         fail ExecError.JsThrow(make_dom_exception(mut vm, "InvalidStateError", "Failed to execute 'send' on 'WebSocket': Still in CONNECTING state."))
     }
     if st == 1 {
-        let data = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+        let data = dom_to_string_vm(mut vm, mut dom, args[0])?
         vm.web_sockets[idx].sent_messages.push(move data)
     }
     .Undefined
@@ -2483,7 +2307,7 @@ priv fn ws_close(
     args: Vec<Value>,
     mut dom: html.Arena,
     has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { Fetch, HostBridge, WebDomSlot } fails { ExecError } {
     let .Object(oid) = receiver else {
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on WebSocket"))
     }
@@ -2491,12 +2315,12 @@ priv fn ws_close(
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Illegal invocation on WebSocket"))
     }
     let code = if !args.is_empty() && !(args[0] is .Undefined) {
-        to_number_vm(mut vm, args[0], mut dom, has_dom)?
+        dom_to_number_vm(mut vm, mut dom, args[0])?
     } else {
         1000.0
     }
     let reason = if args.len() >= 2 && !(args[1] is .Undefined) {
-        to_string_vm(mut vm, args[1], mut dom, has_dom)?
+        dom_to_string_vm(mut vm, mut dom, args[1])?
     } else {
         ""
     }
@@ -2523,7 +2347,7 @@ priv fn ws_close(
             vm.heap.set_prop(ev_oid, "currentTarget", .Object(oid))
             vm.heap.set_prop(ev_oid, "eventPhase", .Number(2.0))
             vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
-            let _ = invoke_value(mut vm, onclose, .Object(oid), [.Object(ev_oid)], mut dom, has_dom)?
+            let _ = dom_invoke_value(mut vm, mut dom, onclose, .Object(oid), [.Object(ev_oid)])?
         }
     }
     if !(vm.heap.get_own_prop(ev_oid, "\0immediateStopped") ?? .Bool(false)).is_truthy(vm.heap) {
@@ -2543,13 +2367,13 @@ priv fn construct_event_source(
     args: Vec<Value>,
     mut dom: html.Arena,
     has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { HostBridge, WebDomSlot } fails { ExecError } {
     if args.is_empty() {
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to construct 'EventSource': 1 argument required"))
     }
-    let url = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+    let url = dom_to_string_vm(mut vm, mut dom, args[0])?
     let with_creds = if args.len() >= 2 && is_js_object_like(args[1]) {
-        get_member(mut vm, args[1], "withCredentials", mut dom, has_dom)?.is_truthy(vm.heap)
+        dom_get_member(mut vm, mut dom, args[1], "withCredentials")?.is_truthy(vm.heap)
     } else {
         false
     }
@@ -2593,7 +2417,7 @@ priv fn dispatch_target_event_fetch(
     target_oid: ObjId,
     ev_oid: ObjId,
     ev_type: str,
-) -> EventReport needs { Fetch } {
+) -> EventReport needs { HostBridge, WebDomSlot } {
     let start_dom_epoch = vm.dom_mutation_epoch
     let start_canvas_epoch = vm.canvas_mutation_epoch
     let listeners_invoked: u64 = 0
@@ -2637,7 +2461,7 @@ priv fn dispatch_target_event_fetch(
     let default_prevented = vm.heap.get_prop(ev_oid, "defaultPrevented").is_truthy(vm.heap)
 
     if !fuel_stopped && vm.instructions <= vm.max_instructions {
-        let mt = try drain_microtasks_fetch(mut vm, mut dom, true)
+        let mt = try dom_drain_microtasks(mut vm, mut dom)
         if mt is .Err(e) {
             errors.push(e.message())
         }
@@ -2652,7 +2476,7 @@ priv fn dispatch_target_event_fetch(
     }
 }
 
-priv fn ws_open_fetch(mut vm: Vm, mut dom: html.Arena, ws_id: u32) -> EventReport needs { Fetch } {
+priv fn ws_open_fetch(mut vm: Vm, mut dom: html.Arena, ws_id: u32) -> EventReport needs { HostBridge, WebDomSlot } {
     let .Some(idx) = ws_find_index(vm, ws_id) else {
         return EventReport {}
     }
@@ -2672,7 +2496,7 @@ priv fn ws_deliver_message_fetch(
     mut dom: html.Arena,
     ws_id: u32,
     data: str,
-) -> EventReport needs { Fetch } {
+) -> EventReport needs { HostBridge, WebDomSlot } {
     let .Some(idx) = ws_find_index(vm, ws_id) else {
         return EventReport {}
     }
@@ -2693,7 +2517,7 @@ priv fn sse_deliver_event_fetch(
     event_type: str,
     data: str,
     last_event_id: str,
-) -> EventReport needs { Fetch } {
+) -> EventReport needs { HostBridge, WebDomSlot } {
     let .Some(idx) = es_find_index(vm, es_id) else {
         return EventReport {}
     }
@@ -2764,15 +2588,15 @@ priv fn call_phase12_native(
     args: Vec<Value>,
     mut dom: html.Arena,
     has_dom: bool,
-) -> Option<Value> needs { Fetch } fails { ExecError } {
+) -> Option<Value> needs { Fetch, HostBridge, WebDomSlot } fails { ExecError } {
     if native_id == NAT_INTL_DTF_CTOR {
-        return .Some(construct_intl_dtf(mut vm, args, mut dom, has_dom)?)
+        return .Some(dom_construct_intl_dtf(mut vm, mut dom, args)?)
     }
     if native_id == NAT_INTL_DTF_RESOLVED_OPTIONS {
         return .Some(intl_dtf_resolved_options(mut vm, receiver)?)
     }
     if native_id == NAT_INTL_DTF_FORMAT {
-        return .Some(intl_dtf_format(mut vm, receiver, args, mut dom, has_dom)?)
+        return .Some(dom_intl_dtf_format(mut vm, mut dom, receiver, args)?)
     }
     if native_id == NAT_WEBSOCKET_CTOR {
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to construct 'WebSocket': Please use the 'new' operator"))
@@ -2879,13 +2703,13 @@ priv fn call_phase12_native(
         if args.len() >= 1 && args[0] is .Object(opts_oid) {
             let lv = vm.heap.get_prop(opts_oid, "left")
             let tv = vm.heap.get_prop(opts_oid, "top")
-            if !(lv is .Undefined) { dx = to_number_vm(mut vm, lv, mut dom, has_dom)? }
+            if !(lv is .Undefined) { dx = dom_to_number_vm(mut vm, mut dom, lv)? }
             else if native_id == NAT_WIN_SCROLL_TO { dx = vm.scroll_x }
-            if !(tv is .Undefined) { dy = to_number_vm(mut vm, tv, mut dom, has_dom)? }
+            if !(tv is .Undefined) { dy = dom_to_number_vm(mut vm, mut dom, tv)? }
             else if native_id == NAT_WIN_SCROLL_TO { dy = vm.scroll_y }
         } else {
-            if args.len() >= 1 { dx = to_number_vm(mut vm, args[0], mut dom, has_dom)? }
-            if args.len() >= 2 { dy = to_number_vm(mut vm, args[1], mut dom, has_dom)? }
+            if args.len() >= 1 { dx = dom_to_number_vm(mut vm, mut dom, args[0])? }
+            if args.len() >= 2 { dy = dom_to_number_vm(mut vm, mut dom, args[1])? }
         }
         if !std.f64.is_finite(dx) { dx = 0.0 }
         if !std.f64.is_finite(dy) { dy = 0.0 }
@@ -2987,13 +2811,13 @@ priv fn call_phase12_native(
             if !(bv is .Undefined) && std.text.ascii_lower_str(bv.to_display(vm.heap).trim()) == "smooth" {
                 is_smooth = true
             }
-            if !(lv is .Undefined) { dx = to_number_vm(mut vm, lv, mut dom, has_dom)? }
+            if !(lv is .Undefined) { dx = dom_to_number_vm(mut vm, mut dom, lv)? }
             else if native_id == NAT_EL_SCROLL_TO { dx = cur_x }
-            if !(tv is .Undefined) { dy = to_number_vm(mut vm, tv, mut dom, has_dom)? }
+            if !(tv is .Undefined) { dy = dom_to_number_vm(mut vm, mut dom, tv)? }
             else if native_id == NAT_EL_SCROLL_TO { dy = cur_y }
         } else {
-            if args.len() >= 1 { dx = to_number_vm(mut vm, args[0], mut dom, has_dom)? }
-            if args.len() >= 2 { dy = to_number_vm(mut vm, args[1], mut dom, has_dom)? }
+            if args.len() >= 1 { dx = dom_to_number_vm(mut vm, mut dom, args[0])? }
+            if args.len() >= 2 { dy = dom_to_number_vm(mut vm, mut dom, args[1])? }
         }
         if !std.f64.is_finite(dx) { dx = 0.0 }
         if !std.f64.is_finite(dy) { dy = 0.0 }
@@ -3229,11 +3053,11 @@ priv fn call_phase12_native(
                 disabled = dv.is_truthy(vm.heap)
             }
             if s12_dict_opt(mut vm, args[0], "media", mut dom, has_dom)? is .Some(mv) {
-                media_raw = to_string_vm(mut vm, mv, mut dom, has_dom)?
+                media_raw = dom_to_string_vm(mut vm, mut dom, mv)?
             }
             if s12_dict_opt(mut vm, args[0], "baseURL", mut dom, has_dom)? is .Some(bv) {
                 if !(bv is .Null) && !(bv is .Undefined) {
-                    let bu = to_string_vm(mut vm, bv, mut dom, has_dom)?
+                    let bu = dom_to_string_vm(mut vm, mut dom, bv)?
                     let loc_href = vm.heap.get_prop(vm.location_obj, "href").to_display(vm.heap)
                     let base_for_parse = if loc_href.is_empty() || loc_href == "about:blank" {
                         "file:///index.html"
@@ -3282,7 +3106,7 @@ priv fn call_phase12_native(
             }
             fail ExecError.JsThrow(err)
         }
-        let text = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+        let text = dom_to_string_vm(mut vm, mut dom, args[0])?
         let tsid = vm.heap.alloc_str(text)
         vm.heap.set_prop(soid, "\0css_text", .Str(tsid))
         css_stylesheet_sync_rules_from_text(mut vm, soid, text)
@@ -3292,7 +3116,7 @@ priv fn call_phase12_native(
         vm.dom_mutation_epoch += 1
         if native_id == NAT_CSS_STYLESHEET_REPLACE {
             let pid = vm.heap.alloc_promise()
-            resolve_promise_vm(mut vm, pid, .Object(soid), mut dom, has_dom)?
+            dom_resolve_promise_vm(mut vm, mut dom, pid, .Object(soid))?
             return .Some(.Promise(pid))
         }
         return .Some(.Undefined)
@@ -3307,7 +3131,7 @@ priv fn call_phase12_native(
         if args.is_empty() {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to execute 'insertRule' on 'CSSStyleSheet': 1 argument required, but only 0 present."))
         }
-        let rule_txt = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+        let rule_txt = dom_to_string_vm(mut vm, mut dom, args[0])?
         if vm.heap.get_own_prop(soid, "\0is_constructed_sheet") == .Some(.Bool(true)) && std.text.ascii_lower_str(rule_txt.trim()).starts_with("@import") {
             fail ExecError.JsThrow(make_dom_exception(mut vm, "SyntaxError", "@import rules are not allowed in constructed stylesheets"))
         }
@@ -3323,7 +3147,7 @@ priv fn call_phase12_native(
         let idx_u: u64 = if args.len() < 2 || args[1] is .Undefined {
             0
         } else {
-            let n = to_number_vm(mut vm, args[1], mut dom, has_dom)?
+            let n = dom_to_number_vm(mut vm, mut dom, args[1])?
             if !std.f64.is_finite(n) || n < 0.0 {
                 fail ExecError.JsThrow(make_dom_exception(mut vm, "IndexSizeError", "Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided is out of range."))
             }
@@ -3368,7 +3192,7 @@ priv fn call_phase12_native(
             }
         }
         let cur_len = vm.heap.array_len(rules_aid)
-        let n = to_number_vm(mut vm, args[0], mut dom, has_dom)?
+        let n = dom_to_number_vm(mut vm, mut dom, args[0])?
         if !std.f64.is_finite(n) || n < 0.0 {
             fail ExecError.JsThrow(make_dom_exception(mut vm, "IndexSizeError", "Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided is out of range."))
         }
@@ -3407,18 +3231,18 @@ priv fn call_phase12_native(
         let .Some(renv) = vm.realm_envs.lookup(goid.raw) else {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "ShadowRealm has no environment"))
         }
-        let src = if args.is_empty() { "" } else { to_string_vm(mut vm, args[0], mut dom, has_dom)? }
+        let src = if args.is_empty() { "" } else { dom_to_string_vm(mut vm, mut dom, args[0])? }
         let cid = try { compile_source(src, mut vm.ast, mut vm.chunks, mut vm.heap)? } catch {
             e => fail ExecError.JsThrow(make_js_error(mut vm.heap, "SyntaxError", e.message()))
         }
-        let val = run_chunk(mut vm, cid, renv, renv, mut dom, has_dom)?
+        let val = dom_run_chunk(mut vm, mut dom, cid, renv, renv)?
         return .Some(val)
     }
     if native_id == NAT_SHADOW_REALM_IMPORT_VALUE {
         let pid = vm.heap.alloc_promise()
-        let spec = if args.is_empty() { "" } else { to_string_vm(mut vm, args[0], mut dom, has_dom)? }
-        let exp_name = if args.len() < 2 { "default" } else { to_string_vm(mut vm, args[1], mut dom, has_dom)? }
-        let mod_res = try load_or_eval_module(mut vm, spec, mut dom, has_dom)
+        let spec = if args.is_empty() { "" } else { dom_to_string_vm(mut vm, mut dom, args[0])? }
+        let exp_name = if args.len() < 2 { "default" } else { dom_to_string_vm(mut vm, mut dom, args[1])? }
+        let mod_res = try dom_load_or_eval_module(mut vm, mut dom, spec)
         match move mod_res {
             .Ok(ns_oid) => {
                 let v = vm.heap.get_own_prop(ns_oid, exp_name) ?? .Undefined
@@ -3442,7 +3266,7 @@ priv fn call_phase12_native(
         let cid = try { compile_source(src, mut vm.ast, mut vm.chunks, mut vm.heap)? } catch {
             e => fail ExecError.JsThrow(make_js_error(mut vm.heap, "SyntaxError", e.message()))
         }
-        return .Some(run_chunk(mut vm, cid, renv, renv, mut dom, has_dom)?)
+        return .Some(dom_run_chunk(mut vm, mut dom, cid, renv, renv)?)
     }
     if native_id == NAT_REALM_OBJECT_CTOR {
         let proto = realm_ctor_proto(vm, fid) ?? vm.object_proto
@@ -3483,19 +3307,19 @@ priv fn call_phase12_native(
         } else {
             vm.global_env
         }
-        let body_s = if args.is_empty() { "" } else { to_string_vm(mut vm, args[args.len() - 1], mut dom, has_dom)? }
+        let body_s = if args.is_empty() { "" } else { dom_to_string_vm(mut vm, mut dom, args[args.len() - 1])? }
         let params_s = ""
         if args.len() > 1 {
             for i in 0..(args.len() - 1) {
                 if i > 0 { params_s.push(", ") }
-                params_s.push(to_string_vm(mut vm, args[i], mut dom, has_dom)?)
+                params_s.push(dom_to_string_vm(mut vm, mut dom, args[i])?)
             }
         }
         let src = "(function anonymous($params_s) {\n$body_s\n})"
         let cid = try { compile_source(src, mut vm.ast, mut vm.chunks, mut vm.heap)? } catch {
             e => fail ExecError.JsThrow(make_js_error(mut vm.heap, "SyntaxError", e.message()))
         }
-        return .Some(run_chunk(mut vm, cid, renv, renv, mut dom, has_dom)?)
+        return .Some(dom_run_chunk(mut vm, mut dom, cid, renv, renv)?)
     }
     if native_id == NAT_REALM_ERROR_CTOR {
         let proto = realm_ctor_proto(vm, fid) ?? vm.error_proto
@@ -3503,7 +3327,7 @@ priv fn call_phase12_native(
         vm.heap.set_prop(oid, "\0is_error", .Bool(true))
         vm.heap.set_prop_meta(oid, "\0is_error", PropMeta { writable: false, enumerable: false, configurable: false })
         if !args.is_empty() && !(args[0] is .Undefined) {
-            let msg = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+            let msg = dom_to_string_vm(mut vm, mut dom, args[0])?
             let msid = vm.heap.alloc_str(msg)
             vm.heap.set_prop(oid, "message", .Str(msid))
             vm.heap.set_prop_meta(oid, "message", PropMeta { writable: true, enumerable: false, configurable: true })
@@ -3511,10 +3335,10 @@ priv fn call_phase12_native(
         return .Some(.Object(oid))
     }
     if native_id == NAT_REALM_BIGINT_CTOR {
-        return call_es_native(mut vm, fid, NAT_BIGINT_CTOR, receiver, args, mut dom, has_dom)?
+        return dom_call_es_native(mut vm, mut dom, fid, NAT_BIGINT_CTOR, receiver, args)?
     }
     if native_id == NAT_REALM_PARSE_INT {
-        return call_es_native(mut vm, fid, NAT_PARSE_INT, receiver, args, mut dom, has_dom)?
+        return dom_call_es_native(mut vm, mut dom, fid, NAT_PARSE_INT, receiver, args)?
     }
     .None
 }
@@ -3525,9 +3349,9 @@ priv fn s12_dict_opt(
     key: str,
     mut dom: html.Arena,
     has_dom: bool,
-) -> Option<Value> needs { Fetch } fails { ExecError } {
+) -> Option<Value> needs { HostBridge, WebDomSlot } fails { ExecError } {
     if init_val is .Undefined || init_val is .Null { return .None }
-    let v = get_member(mut vm, init_val, key, mut dom, has_dom)?
+    let v = dom_get_member(mut vm, mut dom, init_val, key)?
     if v is .Undefined { .None } else { .Some(v) }
 }
 
@@ -3538,7 +3362,7 @@ priv fn s12_construct_event_sub(
     args: Vec<Value>,
     mut dom: html.Arena,
     has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { HostBridge, WebDomSlot } fails { ExecError } {
     let iface = if native_id == NAT_S12_UI_EVENT_CTOR { "UIEvent" }
         else if native_id == NAT_S12_MOUSE_EVENT_CTOR { "MouseEvent" }
         else if native_id == NAT_S12_POINTER_EVENT_CTOR { "PointerEvent" }
@@ -3566,7 +3390,7 @@ priv fn s12_construct_event_sub(
     if args.is_empty() {
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to construct '$iface': 1 argument required, but only 0 present"))
     }
-    let ev_type = to_string_vm(mut vm, args[0], mut dom, has_dom)?
+    let ev_type = dom_to_string_vm(mut vm, mut dom, args[0])?
     let init_val: Value = if args.len() >= 2 { args[1] } else { .Undefined }
     if !(init_val is .Undefined) && !(init_val is .Null) && !(init_val is .Object(_)) && !(init_val is .Proxy(_)) && !(init_val is .Function(_)) {
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "$iface init dictionary must be an object"))
@@ -3589,8 +3413,8 @@ priv fn s12_construct_event_sub(
         if !(view_v is .Null) && !(view_v is .Undefined) && !s13_is_window_value(vm, view_v) {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Failed to construct '$iface': member view is not of type Window."))
         }
-        let det_n = match s12_dict_opt(mut vm, init_val, "detail", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
-        let which_n = match s12_dict_opt(mut vm, init_val, "which", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
+        let det_n = match s12_dict_opt(mut vm, init_val, "detail", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
+        let which_n = match s12_dict_opt(mut vm, init_val, "which", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
         vm.heap.set_prop(ev_oid, "view", view_v)
         vm.heap.set_prop(ev_oid, "detail", .Number(det_n))
         vm.heap.set_prop(ev_oid, "which", .Number(which_n))
@@ -3599,19 +3423,19 @@ priv fn s12_construct_event_sub(
     let is_mouse = native_id == NAT_S12_MOUSE_EVENT_CTOR || native_id == NAT_S12_POINTER_EVENT_CTOR
         || native_id == NAT_S12_WHEEL_EVENT_CTOR || native_id == NAT_S12_DRAG_EVENT_CTOR
     if is_mouse {
-        let sx = match s12_dict_opt(mut vm, init_val, "screenX", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
-        let sy = match s12_dict_opt(mut vm, init_val, "screenY", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
-        let cx = match s12_dict_opt(mut vm, init_val, "clientX", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
-        let cy = match s12_dict_opt(mut vm, init_val, "clientY", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
+        let sx = match s12_dict_opt(mut vm, init_val, "screenX", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
+        let sy = match s12_dict_opt(mut vm, init_val, "screenY", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
+        let cx = match s12_dict_opt(mut vm, init_val, "clientX", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
+        let cy = match s12_dict_opt(mut vm, init_val, "clientY", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
         let ctrl = match s12_dict_opt(mut vm, init_val, "ctrlKey", mut dom, has_dom)? { .Some(v) => v.is_truthy(vm.heap), .None => false }
         let shift = match s12_dict_opt(mut vm, init_val, "shiftKey", mut dom, has_dom)? { .Some(v) => v.is_truthy(vm.heap), .None => false }
         let alt = match s12_dict_opt(mut vm, init_val, "altKey", mut dom, has_dom)? { .Some(v) => v.is_truthy(vm.heap), .None => false }
         let meta = match s12_dict_opt(mut vm, init_val, "metaKey", mut dom, has_dom)? { .Some(v) => v.is_truthy(vm.heap), .None => false }
-        let btn = match s12_dict_opt(mut vm, init_val, "button", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
-        let btns = match s12_dict_opt(mut vm, init_val, "buttons", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
+        let btn = match s12_dict_opt(mut vm, init_val, "button", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
+        let btns = match s12_dict_opt(mut vm, init_val, "buttons", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
         let rel = s12_dict_opt(mut vm, init_val, "relatedTarget", mut dom, has_dom)? ?? .Null
-        let mx = match s12_dict_opt(mut vm, init_val, "movementX", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
-        let my = match s12_dict_opt(mut vm, init_val, "movementY", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
+        let mx = match s12_dict_opt(mut vm, init_val, "movementX", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
+        let my = match s12_dict_opt(mut vm, init_val, "movementY", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
         vm.heap.set_prop(ev_oid, "screenX", .Number(sx))
         vm.heap.set_prop(ev_oid, "screenY", .Number(sy))
         vm.heap.set_prop(ev_oid, "clientX", .Number(cx))
@@ -3634,15 +3458,15 @@ priv fn s12_construct_event_sub(
     }
 
     if native_id == NAT_S12_POINTER_EVENT_CTOR {
-        let pid = match s12_dict_opt(mut vm, init_val, "pointerId", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
-        let pw = match s12_dict_opt(mut vm, init_val, "width", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 1.0 }
-        let ph = match s12_dict_opt(mut vm, init_val, "height", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 1.0 }
-        let pr = match s12_dict_opt(mut vm, init_val, "pressure", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
-        let tpr = match s12_dict_opt(mut vm, init_val, "tangentialPressure", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
-        let tx = match s12_dict_opt(mut vm, init_val, "tiltX", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
-        let ty = match s12_dict_opt(mut vm, init_val, "tiltY", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
-        let tw = match s12_dict_opt(mut vm, init_val, "twist", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
-        let pt = match s12_dict_opt(mut vm, init_val, "pointerType", mut dom, has_dom)? { .Some(v) => to_string_vm(mut vm, v, mut dom, has_dom)?, .None => "" }
+        let pid = match s12_dict_opt(mut vm, init_val, "pointerId", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
+        let pw = match s12_dict_opt(mut vm, init_val, "width", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 1.0 }
+        let ph = match s12_dict_opt(mut vm, init_val, "height", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 1.0 }
+        let pr = match s12_dict_opt(mut vm, init_val, "pressure", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
+        let tpr = match s12_dict_opt(mut vm, init_val, "tangentialPressure", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
+        let tx = match s12_dict_opt(mut vm, init_val, "tiltX", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
+        let ty = match s12_dict_opt(mut vm, init_val, "tiltY", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
+        let tw = match s12_dict_opt(mut vm, init_val, "twist", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
+        let pt = match s12_dict_opt(mut vm, init_val, "pointerType", mut dom, has_dom)? { .Some(v) => dom_to_string_vm(mut vm, mut dom, v)?, .None => "" }
         let isp = match s12_dict_opt(mut vm, init_val, "isPrimary", mut dom, has_dom)? { .Some(v) => v.is_truthy(vm.heap), .None => false }
         vm.heap.set_prop(ev_oid, "pointerId", .Number(pid))
         vm.heap.set_prop(ev_oid, "width", .Number(pw))
@@ -3657,10 +3481,10 @@ priv fn s12_construct_event_sub(
         vm.heap.set_prop(ev_oid, "pointerType", .Str(vm.heap.alloc_str(pt)))
         vm.heap.set_prop(ev_oid, "isPrimary", .Bool(isp))
     } else if native_id == NAT_S12_WHEEL_EVENT_CTOR {
-        let dx = match s12_dict_opt(mut vm, init_val, "deltaX", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
-        let dy = match s12_dict_opt(mut vm, init_val, "deltaY", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
-        let dz = match s12_dict_opt(mut vm, init_val, "deltaZ", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
-        let dm = match s12_dict_opt(mut vm, init_val, "deltaMode", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
+        let dx = match s12_dict_opt(mut vm, init_val, "deltaX", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
+        let dy = match s12_dict_opt(mut vm, init_val, "deltaY", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
+        let dz = match s12_dict_opt(mut vm, init_val, "deltaZ", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
+        let dm = match s12_dict_opt(mut vm, init_val, "deltaMode", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
         vm.heap.set_prop(ev_oid, "deltaX", .Number(dx))
         vm.heap.set_prop(ev_oid, "deltaY", .Number(dy))
         vm.heap.set_prop(ev_oid, "deltaZ", .Number(dz))
@@ -3669,17 +3493,17 @@ priv fn s12_construct_event_sub(
         let rel = s12_dict_opt(mut vm, init_val, "relatedTarget", mut dom, has_dom)? ?? .Null
         vm.heap.set_prop(ev_oid, "relatedTarget", rel)
     } else if native_id == NAT_S12_KEYBOARD_EVENT_CTOR {
-        let key = match s12_dict_opt(mut vm, init_val, "key", mut dom, has_dom)? { .Some(v) => to_string_vm(mut vm, v, mut dom, has_dom)?, .None => "" }
-        let code = match s12_dict_opt(mut vm, init_val, "code", mut dom, has_dom)? { .Some(v) => to_string_vm(mut vm, v, mut dom, has_dom)?, .None => "" }
-        let loc = match s12_dict_opt(mut vm, init_val, "location", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
+        let key = match s12_dict_opt(mut vm, init_val, "key", mut dom, has_dom)? { .Some(v) => dom_to_string_vm(mut vm, mut dom, v)?, .None => "" }
+        let code = match s12_dict_opt(mut vm, init_val, "code", mut dom, has_dom)? { .Some(v) => dom_to_string_vm(mut vm, mut dom, v)?, .None => "" }
+        let loc = match s12_dict_opt(mut vm, init_val, "location", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
         let ctrl = match s12_dict_opt(mut vm, init_val, "ctrlKey", mut dom, has_dom)? { .Some(v) => v.is_truthy(vm.heap), .None => false }
         let shift = match s12_dict_opt(mut vm, init_val, "shiftKey", mut dom, has_dom)? { .Some(v) => v.is_truthy(vm.heap), .None => false }
         let alt = match s12_dict_opt(mut vm, init_val, "altKey", mut dom, has_dom)? { .Some(v) => v.is_truthy(vm.heap), .None => false }
         let meta = match s12_dict_opt(mut vm, init_val, "metaKey", mut dom, has_dom)? { .Some(v) => v.is_truthy(vm.heap), .None => false }
         let rep = match s12_dict_opt(mut vm, init_val, "repeat", mut dom, has_dom)? { .Some(v) => v.is_truthy(vm.heap), .None => false }
         let comp = match s12_dict_opt(mut vm, init_val, "isComposing", mut dom, has_dom)? { .Some(v) => v.is_truthy(vm.heap), .None => false }
-        let cc = match s12_dict_opt(mut vm, init_val, "charCode", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
-        let kc = match s12_dict_opt(mut vm, init_val, "keyCode", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
+        let cc = match s12_dict_opt(mut vm, init_val, "charCode", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
+        let kc = match s12_dict_opt(mut vm, init_val, "keyCode", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
         vm.heap.set_prop(ev_oid, "key", .Str(vm.heap.alloc_str(key)))
         vm.heap.set_prop(ev_oid, "code", .Str(vm.heap.alloc_str(code)))
         vm.heap.set_prop(ev_oid, "location", .Number(loc))
@@ -3694,28 +3518,28 @@ priv fn s12_construct_event_sub(
     } else if native_id == NAT_S12_INPUT_EVENT_CTOR {
         let data_v: Value = match s12_dict_opt(mut vm, init_val, "data", mut dom, has_dom)? {
             .Some(.Null) | .None => .Null
-            .Some(v) => .Str(vm.heap.alloc_str(to_string_vm(mut vm, v, mut dom, has_dom)?))
+            .Some(v) => .Str(vm.heap.alloc_str(dom_to_string_vm(mut vm, mut dom, v)?))
         }
         let comp = match s12_dict_opt(mut vm, init_val, "isComposing", mut dom, has_dom)? { .Some(v) => v.is_truthy(vm.heap), .None => false }
-        let itype = match s12_dict_opt(mut vm, init_val, "inputType", mut dom, has_dom)? { .Some(v) => to_string_vm(mut vm, v, mut dom, has_dom)?, .None => "" }
+        let itype = match s12_dict_opt(mut vm, init_val, "inputType", mut dom, has_dom)? { .Some(v) => dom_to_string_vm(mut vm, mut dom, v)?, .None => "" }
         let dt = s12_dict_opt(mut vm, init_val, "dataTransfer", mut dom, has_dom)? ?? .Null
         vm.heap.set_prop(ev_oid, "data", data_v)
         vm.heap.set_prop(ev_oid, "isComposing", .Bool(comp))
         vm.heap.set_prop(ev_oid, "inputType", .Str(vm.heap.alloc_str(itype)))
         vm.heap.set_prop(ev_oid, "dataTransfer", dt)
     } else if native_id == NAT_S12_COMPOSITION_EVENT_CTOR {
-        let data = match s12_dict_opt(mut vm, init_val, "data", mut dom, has_dom)? { .Some(v) => to_string_vm(mut vm, v, mut dom, has_dom)?, .None => "" }
+        let data = match s12_dict_opt(mut vm, init_val, "data", mut dom, has_dom)? { .Some(v) => dom_to_string_vm(mut vm, mut dom, v)?, .None => "" }
         vm.heap.set_prop(ev_oid, "data", .Str(vm.heap.alloc_str(data)))
     } else if native_id == NAT_S12_DRAG_EVENT_CTOR {
         let dt = s12_dict_opt(mut vm, init_val, "dataTransfer", mut dom, has_dom)? ?? .Null
         vm.heap.set_prop(ev_oid, "dataTransfer", dt)
     } else if native_id == NAT_S12_ANIMATION_EVENT_CTOR {
-        let an = match s12_dict_opt(mut vm, init_val, "animationName", mut dom, has_dom)? { .Some(v) => to_string_vm(mut vm, v, mut dom, has_dom)?, .None => "" }
-        let et = match s12_dict_opt(mut vm, init_val, "elapsedTime", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
+        let an = match s12_dict_opt(mut vm, init_val, "animationName", mut dom, has_dom)? { .Some(v) => dom_to_string_vm(mut vm, mut dom, v)?, .None => "" }
+        let et = match s12_dict_opt(mut vm, init_val, "elapsedTime", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
         if !std.f64.is_finite(et) {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "elapsedTime must be a finite floating-point value"))
         }
-        let pe = match s12_dict_opt(mut vm, init_val, "pseudoElement", mut dom, has_dom)? { .Some(v) => to_string_vm(mut vm, v, mut dom, has_dom)?, .None => "" }
+        let pe = match s12_dict_opt(mut vm, init_val, "pseudoElement", mut dom, has_dom)? { .Some(v) => dom_to_string_vm(mut vm, mut dom, v)?, .None => "" }
         let anim_v: Value = match s12_dict_opt(mut vm, init_val, "animation", mut dom, has_dom)? {
             .Some(v) if !(v is .Undefined) => v
             _ => .Null
@@ -3725,12 +3549,12 @@ priv fn s12_construct_event_sub(
         vm.heap.set_prop(ev_oid, "\0ev_pseudo", .Str(vm.heap.alloc_str(pe)))
         vm.heap.set_prop(ev_oid, "\0ev_anim_obj", anim_v)
     } else if native_id == NAT_S12_TRANSITION_EVENT_CTOR {
-        let pn = match s12_dict_opt(mut vm, init_val, "propertyName", mut dom, has_dom)? { .Some(v) => to_string_vm(mut vm, v, mut dom, has_dom)?, .None => "" }
-        let et = match s12_dict_opt(mut vm, init_val, "elapsedTime", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
+        let pn = match s12_dict_opt(mut vm, init_val, "propertyName", mut dom, has_dom)? { .Some(v) => dom_to_string_vm(mut vm, mut dom, v)?, .None => "" }
+        let et = match s12_dict_opt(mut vm, init_val, "elapsedTime", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
         if !std.f64.is_finite(et) {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "elapsedTime must be a finite floating-point value"))
         }
-        let pe = match s12_dict_opt(mut vm, init_val, "pseudoElement", mut dom, has_dom)? { .Some(v) => to_string_vm(mut vm, v, mut dom, has_dom)?, .None => "" }
+        let pe = match s12_dict_opt(mut vm, init_val, "pseudoElement", mut dom, has_dom)? { .Some(v) => dom_to_string_vm(mut vm, mut dom, v)?, .None => "" }
         let anim_v: Value = match s12_dict_opt(mut vm, init_val, "animation", mut dom, has_dom)? {
             .Some(v) if !(v is .Undefined) => v
             _ => .Null
@@ -3740,10 +3564,10 @@ priv fn s12_construct_event_sub(
         vm.heap.set_prop(ev_oid, "\0ev_pseudo", .Str(vm.heap.alloc_str(pe)))
         vm.heap.set_prop(ev_oid, "\0ev_anim_obj", anim_v)
     } else if native_id == NAT_S12_ERROR_EVENT_CTOR {
-        let msg = match s12_dict_opt(mut vm, init_val, "message", mut dom, has_dom)? { .Some(v) => to_string_vm(mut vm, v, mut dom, has_dom)?, .None => "" }
-        let fn_s = match s12_dict_opt(mut vm, init_val, "filename", mut dom, has_dom)? { .Some(v) => to_string_vm(mut vm, v, mut dom, has_dom)?, .None => "" }
-        let ln = match s12_dict_opt(mut vm, init_val, "lineno", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
-        let cn = match s12_dict_opt(mut vm, init_val, "colno", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
+        let msg = match s12_dict_opt(mut vm, init_val, "message", mut dom, has_dom)? { .Some(v) => dom_to_string_vm(mut vm, mut dom, v)?, .None => "" }
+        let fn_s = match s12_dict_opt(mut vm, init_val, "filename", mut dom, has_dom)? { .Some(v) => dom_to_string_vm(mut vm, mut dom, v)?, .None => "" }
+        let ln = match s12_dict_opt(mut vm, init_val, "lineno", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
+        let cn = match s12_dict_opt(mut vm, init_val, "colno", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
         let err = s12_dict_opt(mut vm, init_val, "error", mut dom, has_dom)? ?? .Null
         vm.heap.set_prop(ev_oid, "message", .Str(vm.heap.alloc_str(msg)))
         vm.heap.set_prop(ev_oid, "filename", .Str(vm.heap.alloc_str(fn_s)))
@@ -3752,8 +3576,8 @@ priv fn s12_construct_event_sub(
         vm.heap.set_prop(ev_oid, "error", err)
     } else if native_id == NAT_S12_PROGRESS_EVENT_CTOR {
         let lc = match s12_dict_opt(mut vm, init_val, "lengthComputable", mut dom, has_dom)? { .Some(v) => v.is_truthy(vm.heap), .None => false }
-        let ld = match s12_dict_opt(mut vm, init_val, "loaded", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
-        let tot = match s12_dict_opt(mut vm, init_val, "total", mut dom, has_dom)? { .Some(v) => to_number_vm(mut vm, v, mut dom, has_dom)?, .None => 0.0 }
+        let ld = match s12_dict_opt(mut vm, init_val, "loaded", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
+        let tot = match s12_dict_opt(mut vm, init_val, "total", mut dom, has_dom)? { .Some(v) => dom_to_number_vm(mut vm, mut dom, v)?, .None => 0.0 }
         vm.heap.set_prop(ev_oid, "lengthComputable", .Bool(lc))
         vm.heap.set_prop(ev_oid, "loaded", .Number(ld))
         vm.heap.set_prop(ev_oid, "total", .Number(tot))
@@ -3761,8 +3585,8 @@ priv fn s12_construct_event_sub(
         let st = s12_dict_opt(mut vm, init_val, "state", mut dom, has_dom)? ?? .Null
         vm.heap.set_prop(ev_oid, "state", st)
     } else if native_id == NAT_S12_HASHCHANGE_EVENT_CTOR {
-        let ou = match s12_dict_opt(mut vm, init_val, "oldURL", mut dom, has_dom)? { .Some(v) => to_string_vm(mut vm, v, mut dom, has_dom)?, .None => "" }
-        let nu = match s12_dict_opt(mut vm, init_val, "newURL", mut dom, has_dom)? { .Some(v) => to_string_vm(mut vm, v, mut dom, has_dom)?, .None => "" }
+        let ou = match s12_dict_opt(mut vm, init_val, "oldURL", mut dom, has_dom)? { .Some(v) => dom_to_string_vm(mut vm, mut dom, v)?, .None => "" }
+        let nu = match s12_dict_opt(mut vm, init_val, "newURL", mut dom, has_dom)? { .Some(v) => dom_to_string_vm(mut vm, mut dom, v)?, .None => "" }
         vm.heap.set_prop(ev_oid, "oldURL", .Str(vm.heap.alloc_str(ou)))
         vm.heap.set_prop(ev_oid, "newURL", .Str(vm.heap.alloc_str(nu)))
     } else if native_id == NAT_S12_PAGETRANSITION_EVENT_CTOR {
@@ -3772,7 +3596,7 @@ priv fn s12_construct_event_sub(
         let key_v = s12_dict_opt(mut vm, init_val, "key", mut dom, has_dom)? ?? .Null
         let ov = s12_dict_opt(mut vm, init_val, "oldValue", mut dom, has_dom)? ?? .Null
         let nv = s12_dict_opt(mut vm, init_val, "newValue", mut dom, has_dom)? ?? .Null
-        let url = match s12_dict_opt(mut vm, init_val, "url", mut dom, has_dom)? { .Some(v) => to_string_vm(mut vm, v, mut dom, has_dom)?, .None => "" }
+        let url = match s12_dict_opt(mut vm, init_val, "url", mut dom, has_dom)? { .Some(v) => dom_to_string_vm(mut vm, mut dom, v)?, .None => "" }
         let sa = s12_dict_opt(mut vm, init_val, "storageArea", mut dom, has_dom)? ?? .Null
         vm.heap.set_prop(ev_oid, "key", key_v)
         vm.heap.set_prop(ev_oid, "oldValue", ov)
@@ -3791,15 +3615,15 @@ priv fn s12_construct_event_sub(
         let fd = s12_dict_opt(mut vm, init_val, "formData", mut dom, has_dom)? ?? .Null
         vm.heap.set_prop(ev_oid, "formData", fd)
     } else if native_id == NAT_S12_TOGGLE_EVENT_CTOR {
-        let os = match s12_dict_opt(mut vm, init_val, "oldState", mut dom, has_dom)? { .Some(v) => to_string_vm(mut vm, v, mut dom, has_dom)?, .None => "" }
-        let ns = match s12_dict_opt(mut vm, init_val, "newState", mut dom, has_dom)? { .Some(v) => to_string_vm(mut vm, v, mut dom, has_dom)?, .None => "" }
+        let os = match s12_dict_opt(mut vm, init_val, "oldState", mut dom, has_dom)? { .Some(v) => dom_to_string_vm(mut vm, mut dom, v)?, .None => "" }
+        let ns = match s12_dict_opt(mut vm, init_val, "newState", mut dom, has_dom)? { .Some(v) => dom_to_string_vm(mut vm, mut dom, v)?, .None => "" }
         let src = s12_dict_opt(mut vm, init_val, "source", mut dom, has_dom)? ?? .Null
         vm.heap.set_prop(ev_oid, "oldState", .Str(vm.heap.alloc_str(os)))
         vm.heap.set_prop(ev_oid, "newState", .Str(vm.heap.alloc_str(ns)))
         vm.heap.set_prop(ev_oid, "source", src)
     } else if native_id == NAT_S12_GENERIC_EVENT_SUB_CTOR && iface == "CommandEvent" {
         let src = s12_dict_opt(mut vm, init_val, "source", mut dom, has_dom)? ?? .Null
-        let cmd = match s12_dict_opt(mut vm, init_val, "command", mut dom, has_dom)? { .Some(v) => to_string_vm(mut vm, v, mut dom, has_dom)?, .None => "" }
+        let cmd = match s12_dict_opt(mut vm, init_val, "command", mut dom, has_dom)? { .Some(v) => dom_to_string_vm(mut vm, mut dom, v)?, .None => "" }
         vm.heap.set_prop(ev_oid, "source", src)
         vm.heap.set_prop(ev_oid, "command", .Str(vm.heap.alloc_str(cmd)))
     }
@@ -3870,7 +3694,7 @@ priv fn s12_evh_compile_code(
     raw_code: str,
     mut dom: html.Arena,
     has_dom: bool,
-) -> Option<Value> needs { Fetch } {
+) -> Option<Value> needs { HostBridge, WebDomSlot } {
     let wrapped = if attr_name == "onerror" {
         "(function(event, source, lineno, colno, error) {\n$raw_code\n})"
     } else {
@@ -3878,7 +3702,8 @@ priv fn s12_evh_compile_code(
     }
     let comp = try compile_source(wrapped, mut vm.ast, mut vm.chunks, mut vm.heap)
     let .Ok(cid) = comp else { return .None }
-    let res = try run_chunk(mut vm, cid, vm.global_env, vm.global_env, mut dom, has_dom)
+    let ge = vm.global_env
+    let res = try dom_run_chunk(mut vm, mut dom, cid, ge, ge)
     match res {
         .Ok(v) => .Some(v)
         .Err(_) => .None
@@ -3950,7 +3775,7 @@ priv fn s12_evh_get_handler_for_target(
     nid_opt: Option<html.NodeId>,
     attr_name: str,
     has_dom: bool,
-) -> Option<Value> needs { Fetch } {
+) -> Option<Value> needs { HostBridge, WebDomSlot } {
     let fn_key = "\0evh_fn_$attr_name"
     if vm.heap.get_own_prop(store_oid, fn_key) is .Some(v) {
         if v is .Function(_) || is_callable_proxy(vm, v) {
@@ -3987,7 +3812,7 @@ priv fn s12_dispatch_evh_on_node(
     phase: f64,
     mut dom: html.Arena,
     has_dom: bool,
-) -> () needs { Fetch } fails { ExecError } {
+) -> () needs { Fetch, HostBridge, WebDomSlot } fails { ExecError } {
     if !has_dom || node.index() >= dom.nodes.len() { return }
     let attr_name = "on${std.text.ascii_lower_str(ev_type)}"
     let nt = dom_node_type(vm, dom, node)
@@ -4018,7 +3843,7 @@ priv fn s12_dispatch_evh_on_node(
     vm.heap.set_prop(ev_oid, "currentTarget", node_val)
     vm.heap.set_prop(ev_oid, "eventPhase", .Number(phase))
     vm.heap.set_prop(ev_oid, "\0inPassive", .Bool(false))
-    let call_res = try invoke_value(mut vm, hval, node_val, [.Object(ev_oid)], mut dom, has_dom)
+    let call_res = try dom_invoke_value(mut vm, mut dom, hval, node_val, [.Object(ev_oid)])
     match move call_res {
         .Ok(r) => {
             if r is .Bool(false) && vm.heap.get_prop(ev_oid, "cancelable").is_truthy(vm.heap) {
@@ -4040,7 +3865,7 @@ priv fn s12_dispatch_evh_on_window(
     phase: f64,
     mut dom: html.Arena,
     has_dom: bool,
-) -> () needs { Fetch } fails { ExecError } {
+) -> () needs { Fetch, HostBridge, WebDomSlot } fails { ExecError } {
     let attr_name = "on${std.text.ascii_lower_str(ev_type)}"
     let h_opt: Option<Value> = match s12_evh_get_handler_for_target(mut vm, mut dom, win_oid, .None, attr_name, has_dom) {
         .Some(v) => .Some(v)
@@ -4073,7 +3898,7 @@ priv fn s12_dispatch_evh_on_window(
     let h_realm = s14_value_realm_global(vm, hval)
     let prev_h_ev = vm.heap.get_own_prop(h_realm, "event")
     vm.heap.set_prop(h_realm, "event", .Object(ev_oid))
-    let call_res = try invoke_value(mut vm, hval, .Object(win_oid), ev_args, mut dom, has_dom)
+    let call_res = try dom_invoke_value(mut vm, mut dom, hval, .Object(win_oid), ev_args)
     match move call_res {
         .Ok(r) => {
             let cancel_ret = if ev_type == "error" { r is .Bool(true) } else { r is .Bool(false) }

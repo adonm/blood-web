@@ -30,14 +30,35 @@ priv fn js_pow(base: f64, exp: f64) -> f64 {
 // Property Descriptors, Getters/Setters, & Object.* Helpers
 // =========================================================================
 
+priv fn set_to_string_tag(mut heap: Heap, obj: ObjId, sym_tag: SymId, tag: str) {
+    let key = "\0sym:${sym_tag.raw}"
+    let sid = heap.alloc_str(tag)
+    heap.set_prop(obj, key, .Str(sid))
+    heap.set_prop_meta(obj, key, PropMeta {
+        writable: false
+        enumerable: false
+        configurable: true
+        is_accessor: false
+    })
+}
+
+priv fn walk_proto_has_prop(vm: Vm, start_proto: ObjId, key: str) -> bool {
+    let cur: Option<ObjId> = .Some(start_proto)
+    let steps: u32 = 0
+    while cur is .Some(cid) && steps < 32 {
+        if vm.heap.has_prop(cid, key) { return true }
+        cur = vm.heap.get_proto(cid)
+        steps += 1
+    }
+    false
+}
+
 priv fn lookup_object_prop_with_accessors(
     mut vm: Vm,
     oid: ObjId,
     receiver: Value,
     key: str,
-    mut dom: html.Arena,
-    has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { HostBridge } fails { ExecError } {
     let cur: Option<ObjId> = .Some(oid)
     let steps: u32 = 0
     while cur is .Some(cid) && steps < 64 {
@@ -45,74 +66,23 @@ priv fn lookup_object_prop_with_accessors(
         if idx >= vm.heap.objects.len() || !vm.heap.objects[idx].alive { return .Undefined }
         if vm.heap.get_prop_meta(cid, key) is .Some(meta) && meta.is_accessor {
             return match meta.getter {
-                .Some(gfn) => invoke_value(mut vm, gfn, receiver, [], mut dom, has_dom)?
+                .Some(gfn) => invoke_value(mut vm, gfn, receiver, [])?
                 .None => .Undefined
             }
         }
         if vm.heap.get_own_prop(cid, key) is .Some(v) {
             return v
         }
-        if has_dom && vm.heap.get_own_prop(cid, "\0cs_nid") is .Some(.Number(cs_n)) {
-            if !key.starts_with("\0")
-                && key != "getPropertyValue" && key != "setProperty" && key != "removeProperty"
-                && key != "getPropertyPriority" && key != "item" && key != "toString" && key != "valueOf"
-                && key != "constructor"
-            {
-                let nid = html.NodeId { raw: cs_n.to_u32() }
-                let pseudo_opt: Option<str> = match vm.heap.get_own_prop(cid, "\0cs_pseudo") {
-                    .Some(.Str(psid)) => .Some(vm.heap.get_str(psid).clone())
-                    _ => .None
-                }
-                let bad_pseudo = match pseudo_opt {
-                    .Some(ps) => !s13_is_valid_pseudo_arg(ps)
-                    .None => false
-                }
-                if key == "cssText" { return .Str(vm.heap.alloc_str("")) }
-                if key == "parentRule" { return .Null }
-                if key == "length" {
-                    if bad_pseudo { return .Number(0.0) }
-                    return .Number(s13_computed_style_prop_names(vm, dom, nid).len().to_f64())
-                }
-                if to_array_index(.Str(vm.heap.alloc_str(key)), vm.heap) is .Some(arr_idx) {
-                    if bad_pseudo { return .Undefined }
-                    let names = s13_computed_style_prop_names(vm, dom, nid)
-                    return if arr_idx < names.len() { .Str(vm.heap.alloc_str(names[arr_idx].clone())) } else { .Undefined }
-                }
-                if bad_pseudo || !s13_is_node_in_document(vm, dom, nid) {
-                    return .Str(vm.heap.alloc_str(""))
-                }
-                let tree_root = dom_get_root_node(vm, dom, nid, false)
-                s13_ensure_rules_cache(mut vm, dom, tree_root)
-                if pseudo_opt.is_none() {
-                    css_snapshot_prop_for_transition(mut vm, dom, nid, key)
-                }
-                let resolved = compute_element_css_prop(vm, dom, nid, pseudo_opt, key)
-                return .Str(vm.heap.alloc_str(resolved))
-            }
-        }
-        if has_dom && vm.heap.get_own_prop(cid, "\0hc_id") is .Some(.Number(hc_n)) {
-            let hc_id = hc_n.to_u64()
-            if to_array_index(.Str(vm.heap.alloc_str(key)), vm.heap) is .Some(arr_idx) {
-                let elems = hc_eval_elements(vm, dom, hc_id)
-                if arr_idx < elems.len() {
-                    return .DomNode(node_to_host(elems[arr_idx]))
-                }
-            } else {
-                let proto_v = lookup_object_prop_with_accessors(mut vm, vm.html_collection_proto, receiver, key, mut dom, has_dom)?
-                if !(proto_v is .Undefined) {
-                    return proto_v
-                }
-                if hc_named_item(vm, dom, hc_id, key) is .Some(nid) {
-                    return .DomNode(node_to_host(nid))
-                }
-                return .Undefined
+        if vm.has_host && vm.heap.obj_is_exotic(cid) {
+            if HostBridge.host_get_member(mut vm, .Object(cid), receiver, key, 2u8)? is .Some(hv) {
+                return hv
             }
         }
         if vm.heap.objects[idx].proto_proxy is .Some(ppid) {
-            return proxy_get_prop(mut vm, ppid, key, receiver, mut dom, has_dom)?
+            return proxy_get_prop(mut vm, ppid, key, receiver)?
         }
         if vm.heap.objects[idx].proto_arr is .Some(paid) {
-            return get_member(mut vm, .Array(paid), key, mut dom, has_dom)?
+            return get_member(mut vm, .Array(paid), key)?
         }
         cur = vm.heap.objects[idx].proto
         steps += 1
@@ -126,36 +96,10 @@ priv fn set_object_prop_with_accessors(
     receiver: Value,
     key: str,
     val: Value,
-    mut dom: html.Arena,
-    has_dom: bool,
-) -> bool needs { Fetch } fails { ExecError } {
-    // Handle URL instance setters (live searchParams sync & read-only searchParams/origin).
-    if vm.heap.get_proto(oid) == .Some(vm.url_proto) {
-        if handle_url_prop_set(mut vm, oid, key, val, mut dom, has_dom)? is .Some(handled) {
+) -> bool needs { HostBridge } fails { ExecError } {
+    if vm.has_host && (vm.heap.obj_is_exotic(oid) || receiver is .DomNode(_)) {
+        if HostBridge.host_set_member(mut vm, .Object(oid), receiver, key, val, 1u8)? is .Some(handled) {
             return handled
-        }
-    }
-    // Handle DOM prototype accessors (e.g. HTMLTableElement caption/tHead/tFoot setters)
-    // when vm.blood routes `.DomNode(nid)` writes to its extra-props object.
-    if has_dom && receiver is .DomNode(h_nid) && !vm.heap.has_prop(oid, key) && vm.heap.get_proto(oid).is_none() {
-        let nid = host_to_node(h_nid)
-        let proto = dom_prototype_for_node(vm, dom, has_dom, nid)
-        let pcur: Option<ObjId> = .Some(proto)
-        let psteps: u32 = 0
-        while pcur is .Some(pcid) && psteps < 32 {
-            let pidx = pcid.raw.to_u64()
-            if pidx >= vm.heap.objects.len() || !vm.heap.objects[pidx].alive { break }
-            if vm.heap.get_prop_meta(pcid, key) is .Some(pmeta) {
-                if pmeta.is_accessor {
-                    if pmeta.setter is .Some(sfn) {
-                        let _ = invoke_value(mut vm, sfn, receiver, [val], mut dom, has_dom)?
-                        return true
-                    }
-                    return false
-                }
-            }
-            pcur = vm.heap.objects[pidx].proto
-            psteps += 1
         }
     }
     // Walk prototype chain to find inherited or own setter / non-writable property.
@@ -167,7 +111,7 @@ priv fn set_object_prop_with_accessors(
         if vm.heap.get_prop_meta(cid, key) is .Some(meta) {
             if meta.is_accessor {
                 if meta.setter is .Some(sfn) {
-                    let _ = invoke_value(mut vm, sfn, receiver, [val], mut dom, has_dom)?
+                    let _ = invoke_value(mut vm, sfn, receiver, [val])?
                     return true
                 }
                 return false
@@ -187,11 +131,8 @@ priv fn set_object_prop_with_accessors(
     if !vm.heap.has_prop(oid, key) && oidx < vm.heap.objects.len() && !vm.heap.objects[oidx].extensible {
         return false
     }
-    // Preserve absolute Document.URL when assigned before Object.defineProperty(iframe, "contentDocument", ...)
-    if key == "URL" && is_js_document_obj(vm, oid).is_some() {
-        if val is .Str(sid) && vm.heap.get_str(sid).contains("://") {
-            vm.heap.set_prop(oid, "\0resolved_doc_url", val)
-        }
+    if vm.has_host && vm.heap.obj_is_exotic(oid) {
+        let _ = HostBridge.host_set_member(mut vm, .Object(oid), receiver, key, val, 2u8)?
     }
     vm.heap.set_prop(oid, key, val)
     true
@@ -385,7 +326,7 @@ priv fn object_define_property(
     args[0]
 }
 
-priv fn object_get_own_property_names(mut vm: Vm, args: Vec<Value>) -> Value {
+priv fn object_get_own_property_names(mut vm: Vm, args: Vec<Value>) -> Value needs { HostBridge } {
     if args.is_empty() { return .Array(vm.heap.alloc_array()) }
     match args[0] {
         .Object(oid) => {
@@ -395,38 +336,10 @@ priv fn object_get_own_property_names(mut vm: Vm, args: Vec<Value>) -> Value {
                 for k in keys { items.push(.Str(vm.heap.alloc_str(k))) }
                 return .Array(vm.heap.alloc_array_with(move items))
             }
-            if vm.heap.get_own_prop(oid, "\0nnm_el") is .Some(.Number(el_n)) {
-                let el_nid = html.NodeId { raw: el_n.to_u32() }
-                let html_filter = (vm.heap.get_own_prop(oid, "\0nnm_html_filter") ?? .Bool(false)).is_truthy(vm.heap)
-                let entries = vm.node_attrs.lookup(el_nid.raw) ?? []
-                let len = entries.len()
-                let items: Vec<Value> = Vec.with_capacity(len * 2)
-                for i in 0..len { items.push(.Str(vm.heap.alloc_str("$i"))) }
-                let seen_names: Vec<str> = []
-                for e in entries {
-                    let skip = if html_filter {
-                        for bi in 0..e.name.len() {
-                            let b = e.name.byte(bi)
-                            if b >= 'A' && b <= 'Z' {
-                                break true
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                    if !skip && !seen_names.contains(e.name) {
-                        seen_names.push(e.name.clone())
-                        items.push(.Str(vm.heap.alloc_str(e.name)))
-                    }
+            if vm.has_host && vm.heap.obj_is_exotic(oid) {
+                if HostBridge.host_enum_keys(mut vm, args[0], "", 2u8) is .Some(hv) {
+                    return hv
                 }
-                for k in vm.heap.object_own_prop_names(oid) {
-                    if k != "length" && !k.starts_with("\0") && to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap).is_none() && !seen_names.contains(k) {
-                        items.push(.Str(vm.heap.alloc_str(k)))
-                    }
-                }
-                return .Array(vm.heap.alloc_array_with(move items))
             }
             let keys = vm.heap.object_own_prop_names(oid)
             let items: Vec<Value> = Vec.with_capacity(keys.len())
@@ -564,18 +477,16 @@ priv fn object_has_own(mut vm: Vm, target: Value, key_val: Value) -> bool {
 priv fn object_from_entries(
     mut vm: Vm,
     args: Vec<Value>,
-    mut dom: html.Arena,
-    has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { HostBridge } fails { ExecError } {
     if args.is_empty() || args[0] is .Null || args[0] is .Undefined {
         fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Object.fromEntries requires an iterable"))
     }
-    let items = iterable_to_values(mut vm, args[0], mut dom, has_dom)?
+    let items = iterable_to_values(mut vm, args[0])?
     let out_oid = vm.heap.alloc_object()
     for entry in items {
-        let k = get_index(mut vm, entry, .Number(0.0), mut dom, has_dom)?
-        let v = get_index(mut vm, entry, .Number(1.0), mut dom, has_dom)?
-        let pk = to_prop_key_vm(mut vm, k, mut dom, has_dom)?
+        let k = get_index(mut vm, entry, .Number(0.0))?
+        let v = get_index(mut vm, entry, .Number(1.0))?
+        let pk = to_prop_key_vm(mut vm, k)?
         vm.heap.set_prop(out_oid, pk, v)
     }
     .Object(out_oid)
@@ -588,9 +499,7 @@ priv fn object_from_entries(
 priv fn string_from_char_code(
     mut vm: Vm,
     args: Vec<Value>,
-    mut dom: html.Arena,
-    has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { HostBridge } fails { ExecError } {
     if args.len() == 1 && args[0] is .Number(n) {
         let u = js_to_uint32(n) & 0xFFFFu32
         let out = ""
@@ -603,7 +512,7 @@ priv fn string_from_char_code(
     }
     let units: Vec<u32> = Vec.with_capacity(args.len())
     for a in args {
-        let n = to_number_vm(mut vm, a, mut dom, has_dom)?
+        let n = to_number_vm(mut vm, a)?
         units.push(js_to_uint32(n) & 0xFFFFu32)
     }
     let out = ""
@@ -639,12 +548,10 @@ priv fn string_from_char_code(
 priv fn string_from_code_point(
     mut vm: Vm,
     args: Vec<Value>,
-    mut dom: html.Arena,
-    has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { HostBridge } fails { ExecError } {
     let out = ""
     for a in args {
-        let n = to_number_vm(mut vm, a, mut dom, has_dom)?
+        let n = to_number_vm(mut vm, a)?
         if !std.f64.is_finite(n) || std.f64.floor(n) != n || n < 0.0 || n > 1_114_111.0 {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "RangeError", "Invalid code point"))
         }
@@ -675,9 +582,7 @@ priv fn generator_step(
     sent: Value,
     is_throw: bool,
     is_return: bool,
-    mut dom: html.Arena,
-    has_dom: bool,
-) -> (Value, bool) needs { Fetch } fails { ExecError } {
+) -> (Value, bool) needs { HostBridge } fails { ExecError } {
     let idx = gid.raw.to_u64()
     if idx >= vm.heap.generators.len() || !vm.heap.generators[idx].alive {
         return (.Undefined, true)
@@ -752,8 +657,6 @@ priv fn generator_step(
         fn_env,
         false,
         true,
-        mut dom,
-        has_dom,
     )
     match move outcome {
         .Ok(.Yielded { value, pc: next_pc, stack: next_stack, handlers: next_handlers, cur_env: next_env }) => {
@@ -788,9 +691,7 @@ priv fn async_gen_enqueue(
     gid: GeneratorId,
     kind: AsyncGenReqKind,
     val: Value,
-    mut dom: html.Arena,
-    has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { HostBridge } fails { ExecError } {
     let gidx = gid.raw.to_u64()
     let pid = vm.heap.alloc_promise()
     if gidx >= vm.heap.generators.len() || !vm.heap.generators[gidx].alive {
@@ -800,7 +701,7 @@ priv fn async_gen_enqueue(
     vm.heap.generators[gidx].queue.push(AsyncGenReq { kind, value: val, promise: pid })
     let st = vm.heap.generators[gidx].state
     if st != .Executing && st != .AwaitingReturn {
-        async_gen_resume_next(mut vm, gid, mut dom, has_dom)?
+        async_gen_resume_next(mut vm, gid)?
     }
     .Promise(pid)
 }
@@ -810,29 +711,25 @@ priv fn async_gen_resolve(
     gid: GeneratorId,
     val: Value,
     done: bool,
-    mut dom: html.Arena,
-    has_dom: bool,
-) -> () needs { Fetch } fails { ExecError } {
+) -> () needs { HostBridge } fails { ExecError } {
     let gidx = gid.raw.to_u64()
     if gidx >= vm.heap.generators.len() || !vm.heap.generators[gidx].alive { return }
     let .Some(req) = vm.heap.generators[gidx].queue.try_remove(0) else { return }
     let ir = make_iter_result(mut vm.heap, val, done)
     fulfill_promise(mut vm, req.promise, ir)
-    async_gen_resume_next(mut vm, gid, mut dom, has_dom)?
+    async_gen_resume_next(mut vm, gid)?
 }
 
 priv fn async_gen_reject(
     mut vm: Vm,
     gid: GeneratorId,
     reason: Value,
-    mut dom: html.Arena,
-    has_dom: bool,
-) -> () needs { Fetch } fails { ExecError } {
+) -> () needs { HostBridge } fails { ExecError } {
     let gidx = gid.raw.to_u64()
     if gidx >= vm.heap.generators.len() || !vm.heap.generators[gidx].alive { return }
     let .Some(req) = vm.heap.generators[gidx].queue.try_remove(0) else { return }
     reject_promise(mut vm, req.promise, reason)
-    async_gen_resume_next(mut vm, gid, mut dom, has_dom)?
+    async_gen_resume_next(mut vm, gid)?
 }
 
 priv fn async_gen_await_value(
@@ -840,11 +737,9 @@ priv fn async_gen_await_value(
     gid: GeneratorId,
     awaited: Value,
     mode: u8,
-    mut dom: html.Arena,
-    has_dom: bool,
-) -> () needs { Fetch } fails { ExecError } {
+) -> () needs { HostBridge } fails { ExecError } {
     let gidx = gid.raw.to_u64()
-    let p_res = try promise_resolve_intrinsic_vm(mut vm, awaited, mut dom, has_dom)
+    let p_res = try promise_resolve_intrinsic_vm(mut vm, awaited)
     match move p_res {
         .Ok(apid) => {
             vm.heap.generators[gidx].await_mode = mode
@@ -861,9 +756,9 @@ priv fn async_gen_await_value(
         .Err(.JsThrow(thrown)) => {
             if mode == 2u8 {
                 vm.heap.generators[gidx].state = .Completed
-                async_gen_reject(mut vm, gid, thrown, mut dom, has_dom)?
+                async_gen_reject(mut vm, gid, thrown)?
             } else {
-                async_gen_run_step(mut vm, gid, .Some(thrown), true, false, mut dom, has_dom)?
+                async_gen_run_step(mut vm, gid, .Some(thrown), true, false)?
             }
         }
         .Err(.VmError(e)) => fail ExecError.VmError(e)
@@ -873,9 +768,7 @@ priv fn async_gen_await_value(
 priv fn async_gen_resume_next(
     mut vm: Vm,
     gid: GeneratorId,
-    mut dom: html.Arena,
-    has_dom: bool,
-) -> () needs { Fetch } fails { ExecError } {
+) -> () needs { HostBridge } fails { ExecError } {
     let gidx = gid.raw.to_u64()
     while gidx < vm.heap.generators.len()
         && vm.heap.generators[gidx].alive
@@ -887,7 +780,7 @@ priv fn async_gen_resume_next(
         if st == .SuspendedStart {
             if req.kind == .Return {
                 vm.heap.generators[gidx].state = .AwaitingReturn
-                async_gen_await_value(mut vm, gid, req.value, 2u8, mut dom, has_dom)?
+                async_gen_await_value(mut vm, gid, req.value, 2u8)?
                 return
             }
             if req.kind == .Throw {
@@ -896,13 +789,13 @@ priv fn async_gen_resume_next(
                 reject_promise(mut vm, req.promise, req.value)
                 continue
             }
-            async_gen_run_step(mut vm, gid, .None, false, false, mut dom, has_dom)?
+            async_gen_run_step(mut vm, gid, .None, false, false)?
             return
         }
         if st == .Completed {
             if req.kind == .Return {
                 vm.heap.generators[gidx].state = .AwaitingReturn
-                async_gen_await_value(mut vm, gid, req.value, 2u8, mut dom, has_dom)?
+                async_gen_await_value(mut vm, gid, req.value, 2u8)?
                 return
             }
             let _ = vm.heap.generators[gidx].queue.try_remove(0)
@@ -917,14 +810,14 @@ priv fn async_gen_resume_next(
         // SuspendedYield
         if req.kind == .Return {
             vm.heap.generators[gidx].state = .Executing
-            async_gen_await_value(mut vm, gid, req.value, 1u8, mut dom, has_dom)?
+            async_gen_await_value(mut vm, gid, req.value, 1u8)?
             return
         }
         if req.kind == .Throw {
-            async_gen_run_step(mut vm, gid, .Some(req.value), true, false, mut dom, has_dom)?
+            async_gen_run_step(mut vm, gid, .Some(req.value), true, false)?
             return
         }
-        async_gen_run_step(mut vm, gid, .Some(req.value), false, false, mut dom, has_dom)?
+        async_gen_run_step(mut vm, gid, .Some(req.value), false, false)?
         return
     }
 }
@@ -935,9 +828,7 @@ priv fn async_gen_run_step(
     sent_opt: Option<Value>,
     is_throw: bool,
     is_return: bool,
-    mut dom: html.Arena,
-    has_dom: bool,
-) -> () needs { Fetch } fails { ExecError } {
+) -> () needs { HostBridge } fails { ExecError } {
     let idx = gid.raw.to_u64()
     if idx >= vm.heap.generators.len() || !vm.heap.generators[idx].alive { return }
     let chunk_id = vm.heap.generators[idx].chunk_id
@@ -963,7 +854,7 @@ priv fn async_gen_run_step(
         }
         if !found_fin {
             vm.heap.generators[idx].state = .Completed
-            async_gen_resolve(mut vm, gid, ret_val, true, mut dom, has_dom)?
+            async_gen_resolve(mut vm, gid, ret_val, true)?
             return
         }
     } else if is_throw {
@@ -975,7 +866,7 @@ priv fn async_gen_run_step(
             pc = h.catch_pc.to_u64()
         } else {
             vm.heap.generators[idx].state = .Completed
-            async_gen_reject(mut vm, gid, err, mut dom, has_dom)?
+            async_gen_reject(mut vm, gid, err)?
             return
         }
     } else if sent_opt is .Some(v) {
@@ -992,8 +883,6 @@ priv fn async_gen_run_step(
         fn_env,
         true,
         true,
-        mut dom,
-        has_dom,
     )
     match move outcome {
         .Ok(.Suspended { awaited, pc: next_pc, stack: next_stack, handlers: next_handlers, cur_env: next_env }) => {
@@ -1002,7 +891,7 @@ priv fn async_gen_run_step(
             vm.heap.generators[idx].handlers = move next_handlers
             vm.heap.generators[idx].cur_env = next_env
             vm.heap.generators[idx].state = .Executing
-            async_gen_await_value(mut vm, gid, awaited, 0u8, mut dom, has_dom)?
+            async_gen_await_value(mut vm, gid, awaited, 0u8)?
         }
         .Ok(.Yielded { value, pc: next_pc, stack: next_stack, handlers: next_handlers, cur_env: next_env }) => {
             vm.heap.generators[idx].pc = next_pc
@@ -1010,15 +899,15 @@ priv fn async_gen_run_step(
             vm.heap.generators[idx].handlers = move next_handlers
             vm.heap.generators[idx].cur_env = next_env
             vm.heap.generators[idx].state = .SuspendedYield
-            async_gen_resolve(mut vm, gid, value, false, mut dom, has_dom)?
+            async_gen_resolve(mut vm, gid, value, false)?
         }
         .Ok(.Returned(v)) => {
             vm.heap.generators[idx].state = .Completed
-            async_gen_resolve(mut vm, gid, v, true, mut dom, has_dom)?
+            async_gen_resolve(mut vm, gid, v, true)?
         }
         .Err(.JsThrow(thrown)) => {
             vm.heap.generators[idx].state = .Completed
-            async_gen_reject(mut vm, gid, thrown, mut dom, has_dom)?
+            async_gen_reject(mut vm, gid, thrown)?
         }
         .Err(.VmError(e)) => {
             vm.heap.generators[idx].state = .Completed
@@ -1032,30 +921,28 @@ priv fn async_gen_on_settled(
     gid: GeneratorId,
     val: Value,
     is_reject: bool,
-    mut dom: html.Arena,
-    has_dom: bool,
-) -> () needs { Fetch } fails { ExecError } {
+) -> () needs { HostBridge } fails { ExecError } {
     let idx = gid.raw.to_u64()
     if idx >= vm.heap.generators.len() || !vm.heap.generators[idx].alive { return }
     let mode = vm.heap.generators[idx].await_mode
     if mode == 2u8 {
         vm.heap.generators[idx].state = .Completed
         if is_reject {
-            async_gen_reject(mut vm, gid, val, mut dom, has_dom)?
+            async_gen_reject(mut vm, gid, val)?
         } else {
-            async_gen_resolve(mut vm, gid, val, true, mut dom, has_dom)?
+            async_gen_resolve(mut vm, gid, val, true)?
         }
         return
     }
     if mode == 1u8 {
         if is_reject {
-            async_gen_run_step(mut vm, gid, .Some(val), true, false, mut dom, has_dom)?
+            async_gen_run_step(mut vm, gid, .Some(val), true, false)?
         } else {
-            async_gen_run_step(mut vm, gid, .Some(val), false, true, mut dom, has_dom)?
+            async_gen_run_step(mut vm, gid, .Some(val), false, true)?
         }
         return
     }
-    async_gen_run_step(mut vm, gid, .Some(val), is_reject, false, mut dom, has_dom)?
+    async_gen_run_step(mut vm, gid, .Some(val), is_reject, false)?
 }
 
 priv fn call_generator_method(
@@ -1063,9 +950,7 @@ priv fn call_generator_method(
     gid: GeneratorId,
     method: str,
     args: Vec<Value>,
-    mut dom: html.Arena,
-    has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { HostBridge } fails { ExecError } {
     let gidx = gid.raw.to_u64()
     let is_async = gidx < vm.heap.generators.len() && vm.heap.generators[gidx].alive && vm.heap.generators[gidx].is_async
     if is_async && (method == "next" || method == "return" || method == "throw") {
@@ -1073,21 +958,21 @@ priv fn call_generator_method(
             else if method == "return" { .Return }
             else { .Throw }
         let v = if args.is_empty() { Value.Undefined } else { args[0] }
-        return async_gen_enqueue(mut vm, gid, kind, v, mut dom, has_dom)?
+        return async_gen_enqueue(mut vm, gid, kind, v)?
     }
     if method == "next" {
         let sent = if args.is_empty() { Value.Undefined } else { args[0] }
-        let (val, done) = generator_step(mut vm, gid, sent, false, false, mut dom, has_dom)?
+        let (val, done) = generator_step(mut vm, gid, sent, false, false)?
         return make_iter_result(mut vm.heap, val, done)
     }
     if method == "return" {
         let v = if args.is_empty() { Value.Undefined } else { args[0] }
-        let (val, done) = generator_step(mut vm, gid, v, false, true, mut dom, has_dom)?
+        let (val, done) = generator_step(mut vm, gid, v, false, true)?
         return make_iter_result(mut vm.heap, val, done)
     }
     if method == "throw" {
         let err = if args.is_empty() { Value.Undefined } else { args[0] }
-        let (val, done) = generator_step(mut vm, gid, err, true, false, mut dom, has_dom)?
+        let (val, done) = generator_step(mut vm, gid, err, true, false)?
         return make_iter_result(mut vm.heap, val, done)
     }
     if method == "toString" {
@@ -1129,36 +1014,34 @@ priv fn weak_map_set_entry(mut vm: Vm, wmid: WeakMapId, key: Value, val: Value) 
 priv fn construct_weak_map(
     mut vm: Vm,
     args: Vec<Value>,
-    mut dom: html.Arena,
-    has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { HostBridge } fails { ExecError } {
     let wmid = vm.heap.alloc_weak_map()
     if !args.is_empty() && !(args[0] is .Undefined) && !(args[0] is .Null) {
-        let adder = get_member(mut vm, .WeakMap(wmid), "set", mut dom, has_dom)?
+        let adder = get_member(mut vm, .WeakMap(wmid), "set")?
         if !is_callable_value(vm, adder) {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "WeakMap.prototype.set is not a function"))
         }
-        let (iter, next_fn) = get_iterator_record(mut vm, args[0], mut dom, has_dom)?
+        let (iter, next_fn) = get_iterator_record(mut vm, args[0])?
         loop {
             tick(mut vm)?
-            let step = invoke_value(mut vm, next_fn, iter, [], mut dom, has_dom)?
+            let step = invoke_value(mut vm, next_fn, iter, [])?
             if !is_js_object_like(step) {
                 fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
             }
-            if get_member(mut vm, step, "done", mut dom, has_dom)?.is_truthy(vm.heap) { break }
-            let pair = get_member(mut vm, step, "value", mut dom, has_dom)?
+            if get_member(mut vm, step, "done")?.is_truthy(vm.heap) { break }
+            let pair = get_member(mut vm, step, "value")?
             let step_res: Result<(), ExecError> = try {
                 if !is_js_object_like(pair) {
                     fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator value is not an entry object"))
                 }
-                let k = get_index(mut vm, pair, .Number(0.0), mut dom, has_dom)?
-                let v = get_index(mut vm, pair, .Number(1.0), mut dom, has_dom)?
-                let _ = invoke_value(mut vm, adder, .WeakMap(wmid), [k, v], mut dom, has_dom)?
+                let k = get_index(mut vm, pair, .Number(0.0))?
+                let v = get_index(mut vm, pair, .Number(1.0))?
+                let _ = invoke_value(mut vm, adder, .WeakMap(wmid), [k, v])?
             }
             match move step_res {
                 .Ok(_) => {}
                 .Err(.JsThrow(thrown)) => {
-                    iterator_close_on_error(mut vm, iter, mut dom, has_dom)
+                    iterator_close_on_error(mut vm, iter)
                     fail ExecError.JsThrow(thrown)
                 }
                 .Err(.VmError(e)) => fail ExecError.VmError(e)
@@ -1228,31 +1111,29 @@ priv fn weak_set_add_item(mut vm: Vm, wsid: WeakSetId, val: Value) -> () fails {
 priv fn construct_weak_set(
     mut vm: Vm,
     args: Vec<Value>,
-    mut dom: html.Arena,
-    has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { HostBridge } fails { ExecError } {
     let wsid = vm.heap.alloc_weak_set()
     if !args.is_empty() && !(args[0] is .Undefined) && !(args[0] is .Null) {
-        let adder = get_member(mut vm, .WeakSet(wsid), "add", mut dom, has_dom)?
+        let adder = get_member(mut vm, .WeakSet(wsid), "add")?
         if !is_callable_value(vm, adder) {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "WeakSet.prototype.add is not a function"))
         }
-        let (iter, next_fn) = get_iterator_record(mut vm, args[0], mut dom, has_dom)?
+        let (iter, next_fn) = get_iterator_record(mut vm, args[0])?
         loop {
             tick(mut vm)?
-            let step = invoke_value(mut vm, next_fn, iter, [], mut dom, has_dom)?
+            let step = invoke_value(mut vm, next_fn, iter, [])?
             if !is_js_object_like(step) {
                 fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Iterator result is not an object"))
             }
-            if get_member(mut vm, step, "done", mut dom, has_dom)?.is_truthy(vm.heap) { break }
-            let item = get_member(mut vm, step, "value", mut dom, has_dom)?
+            if get_member(mut vm, step, "done")?.is_truthy(vm.heap) { break }
+            let item = get_member(mut vm, step, "value")?
             let step_res: Result<(), ExecError> = try {
-                let _ = invoke_value(mut vm, adder, .WeakSet(wsid), [item], mut dom, has_dom)?
+                let _ = invoke_value(mut vm, adder, .WeakSet(wsid), [item])?
             }
             match move step_res {
                 .Ok(_) => {}
                 .Err(.JsThrow(thrown)) => {
-                    iterator_close_on_error(mut vm, iter, mut dom, has_dom)
+                    iterator_close_on_error(mut vm, iter)
                     fail ExecError.JsThrow(thrown)
                 }
                 .Err(.VmError(e)) => fail ExecError.VmError(e)
@@ -1308,15 +1189,13 @@ priv fn call_es_ext_native(
     native_id: u32,
     receiver: Value,
     args: Vec<Value>,
-    mut dom: html.Arena,
-    has_dom: bool,
-) -> Option<Value> needs { Fetch } fails { ExecError } {
+) -> Option<Value> needs { HostBridge } fails { ExecError } {
     if native_id == NAT_OBJECT_DEFINE_PROPERTY {
-        return .Some(object_define_property_full(mut vm, args, mut dom, has_dom)?)
+        return .Some(object_define_property_full(mut vm, args)?)
     }
     if native_id == NAT_OBJECT_GET_OWN_PROP_NAMES {
         if !args.is_empty() && args[0] is .Proxy(pid) {
-            let keys_val = proxy_own_keys(mut vm, pid, mut dom, has_dom)?
+            let keys_val = proxy_own_keys(mut vm, pid)?
             let out_items: Vec<Value> = []
             if keys_val is .Array(kaid) {
                 let n = vm.heap.array_len(kaid)
@@ -1327,62 +1206,9 @@ priv fn call_es_ext_native(
             }
             return .Some(.Array(vm.heap.alloc_array_with(move out_items)))
         }
-        if !args.is_empty() && has_dom {
-            if args[0] is .DomDataset(h_nid) {
-                let nid = host_to_node(h_nid)
-                let ks = dataset_keys(dom, nid)
-                let items: Vec<Value> = Vec.with_capacity(ks.len())
-                for k in ks { items.push(.Str(vm.heap.alloc_str(k))) }
-                return .Some(.Array(vm.heap.alloc_array_with(move items)))
-            }
-            if args[0] is .DomClassList(h_nid) {
-                let nid = host_to_node(h_nid)
-                let toks = parse_class_tokens(dom.get_element_attr(nid, "class") ?? "")
-                let items: Vec<Value> = Vec.with_capacity(toks.len())
-                for i in 0..toks.len() { items.push(.Str(vm.heap.alloc_str("$i"))) }
-                return .Some(.Array(vm.heap.alloc_array_with(move items)))
-            }
-            if args[0] is .Object(oid) {
-                if vm.heap.get_own_prop(oid, "\0hc_id") is .Some(.Number(hc_n)) {
-                    let hc_id = hc_n.to_u64()
-                    let elems = hc_eval_elements(vm, dom, hc_id)
-                    let names = hc_exposed_names(vm, dom, hc_id)
-                    let items: Vec<Value> = []
-                    for i in 0..elems.len() { items.push(.Str(vm.heap.alloc_str("$i"))) }
-                    for nm in names { items.push(.Str(vm.heap.alloc_str(nm))) }
-                    for k in vm.heap.object_own_prop_names(oid) {
-                        if !k.starts_with("\0") && !names.contains(k) {
-                            items.push(.Str(vm.heap.alloc_str(k)))
-                        }
-                    }
-                    return .Some(.Array(vm.heap.alloc_array_with(move items)))
-                }
-                if vm.heap.get_own_prop(oid, "\0nnm_el") is .Some(.Number(en)) {
-                    let el_nid = html.NodeId { raw: en.to_u32() }
-                    let attrs = dom_sync_attrs_read(mut vm, dom, el_nid)
-                    let names = nnm_exposed_names(mut vm, dom, el_nid)
-                    let items: Vec<Value> = []
-                    for i in 0..attrs.len() { items.push(.Str(vm.heap.alloc_str("$i"))) }
-                    for nm in names { items.push(.Str(vm.heap.alloc_str(nm))) }
-                    for k in vm.heap.object_own_prop_names(oid) {
-                        if !k.starts_with("\0") && !names.contains(k) {
-                            items.push(.Str(vm.heap.alloc_str(k)))
-                        }
-                    }
-                    return .Some(.Array(vm.heap.alloc_array_with(move items)))
-                }
-                if vm.heap.get_own_prop(oid, "\0nl_parent") is .Some(.Number(pn)) {
-                    let pid = html.NodeId { raw: pn.to_u32() }
-                    let items: Vec<Value> = []
-                    if pid.index() < dom.nodes.len() {
-                        let cnt = dom.children_ids(pid).len()
-                        for i in 0..cnt { items.push(.Str(vm.heap.alloc_str("$i"))) }
-                    }
-                    for k in vm.heap.object_own_prop_names(oid) {
-                        if !k.starts_with("\0") { items.push(.Str(vm.heap.alloc_str(k))) }
-                    }
-                    return .Some(.Array(vm.heap.alloc_array_with(move items)))
-                }
+        if !args.is_empty() && vm.has_host {
+            if HostBridge.host_enum_keys(mut vm, args[0], "", 2u8) is .Some(hv) {
+                return .Some(hv)
             }
         }
         return .Some(object_get_own_property_names(mut vm, args))
@@ -1391,54 +1217,22 @@ priv fn call_es_ext_native(
         let target = if args.is_empty() { Value.Undefined } else { args[0] }
         require_object_coercible(mut vm, target, "Object.hasOwn")?
         let kv = if args.len() < 2 { Value.Undefined } else { args[1] }
-        let k = to_prop_key_vm(mut vm, kv, mut dom, has_dom)?
-        if has_dom && target is .Object(oid) {
-            if vm.heap.get_own_prop(oid, "\0hc_id") is .Some(.Number(hc_n)) {
-                let hc_id = hc_n.to_u64()
-                if to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap) is .Some(idx) {
-                    if idx < hc_eval_elements(vm, dom, hc_id).len() { return .Some(.Bool(true)) }
-                }
-                if hc_named_item(vm, dom, hc_id, k).is_some() { return .Some(.Bool(true)) }
+        let k = to_prop_key_vm(mut vm, kv)?
+        if vm.has_host {
+            if HostBridge.host_enum_keys(mut vm, target, k, 3u8) is .Some(hv) {
+                return .Some(hv)
             }
-            if vm.heap.get_own_prop(oid, "\0nnm_el") is .Some(.Number(en)) {
-                let el_nid = html.NodeId { raw: en.to_u32() }
-                let attrs = dom_sync_attrs_read(mut vm, dom, el_nid)
-                if to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap) is .Some(idx) {
-                    if idx < attrs.len() { return .Some(.Bool(true)) }
-                }
-                if nnm_find_named_attr_idx(mut vm, dom, el_nid, k).is_some() { return .Some(.Bool(true)) }
-            }
-            if vm.heap.get_own_prop(oid, "\0nl_parent") is .Some(.Number(pn)) {
-                if to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap) is .Some(idx) {
-                    let pid = html.NodeId { raw: pn.to_u32() }
-                    if pid.index() < dom.nodes.len() && idx < dom.children_ids(pid).len() { return .Some(.Bool(true)) }
-                }
-            }
-        }
-        if has_dom && target is .DomDataset(h_nid) {
-            let nid = host_to_node(h_nid)
-            if dataset_key_to_attr(k) is .Some(an) && dom.get_element_attr(nid, an).is_some() {
-                return .Some(.Bool(true))
-            }
-            return .Some(.Bool(false))
-        }
-        if target is .DomNode(h_nid) {
-            let nid = host_to_node(h_nid)
-            if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
-                return .Some(.Bool(vm.heap.has_prop(ep, k)))
-            }
-            return .Some(.Bool(false))
         }
         if target is .Proxy(pid) {
             let k_val = prop_key_to_value(mut vm.heap, k)
-            let desc = proxy_get_own_prop_desc(mut vm, pid, k_val, mut dom, has_dom)?
+            let desc = proxy_get_own_prop_desc(mut vm, pid, k_val)?
             return .Some(.Bool(!(desc is .Undefined)))
         }
         let k_val = prop_key_to_value(mut vm.heap, k)
         return .Some(.Bool(object_has_own(mut vm, target, k_val)))
     }
     if native_id == NAT_OBJECT_FROM_ENTRIES {
-        return .Some(object_from_entries(mut vm, args, mut dom, has_dom)?)
+        return .Some(object_from_entries(mut vm, args)?)
     }
     if native_id == NAT_OBJECT_IS {
         let a = if args.is_empty() { Value.Undefined } else { args[0] }
@@ -1446,69 +1240,37 @@ priv fn call_es_ext_native(
         return .Some(.Bool(a.same_value(b, vm.heap)))
     }
     if native_id == NAT_OBJECT_PROTO_TO_STRING {
-        let tag = object_proto_to_string_vm(mut vm, receiver, mut dom, has_dom)?
+        let tag = object_proto_to_string_vm(mut vm, receiver)?
         return .Some(.Str(vm.heap.alloc_str(tag)))
     }
     if native_id == NAT_OBJECT_PROTO_HAS_OWN {
         let key = if args.is_empty() { Value.Undefined } else { args[0] }
-        let k = to_prop_key_vm(mut vm, key, mut dom, has_dom)?
+        let k = to_prop_key_vm(mut vm, key)?
         require_object_coercible(mut vm, receiver, "Object.prototype.hasOwnProperty")?
-        if has_dom && receiver is .Object(oid) {
-            if vm.heap.get_own_prop(oid, "\0hc_id") is .Some(.Number(hc_n)) {
-                let hc_id = hc_n.to_u64()
-                if to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap) is .Some(idx) {
-                    if idx < hc_eval_elements(vm, dom, hc_id).len() { return .Some(.Bool(true)) }
-                }
-                if hc_named_item(vm, dom, hc_id, k).is_some() { return .Some(.Bool(true)) }
+        if vm.has_host {
+            if HostBridge.host_enum_keys(mut vm, receiver, k, 3u8) is .Some(hv) {
+                return .Some(hv)
             }
-            if vm.heap.get_own_prop(oid, "\0nnm_el") is .Some(.Number(en)) {
-                let el_nid = html.NodeId { raw: en.to_u32() }
-                let attrs = dom_sync_attrs_read(mut vm, dom, el_nid)
-                if to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap) is .Some(idx) {
-                    if idx < attrs.len() { return .Some(.Bool(true)) }
-                }
-                if nnm_find_named_attr_idx(mut vm, dom, el_nid, k).is_some() { return .Some(.Bool(true)) }
-            }
-            if vm.heap.get_own_prop(oid, "\0nl_parent") is .Some(.Number(pn)) {
-                if to_array_index(.Str(vm.heap.alloc_str(k)), vm.heap) is .Some(idx) {
-                    let pid = html.NodeId { raw: pn.to_u32() }
-                    if pid.index() < dom.nodes.len() && idx < dom.children_ids(pid).len() { return .Some(.Bool(true)) }
-                }
-            }
-        }
-        if has_dom && receiver is .DomDataset(h_nid) {
-            let nid = host_to_node(h_nid)
-            if dataset_key_to_attr(k) is .Some(an) && dom.get_element_attr(nid, an).is_some() {
-                return .Some(.Bool(true))
-            }
-            return .Some(.Bool(false))
-        }
-        if receiver is .DomNode(h_nid) {
-            let nid = host_to_node(h_nid)
-            if vm.node_extra_props.lookup(nid.raw) is .Some(ep) {
-                return .Some(.Bool(vm.heap.has_prop(ep, k)))
-            }
-            return .Some(.Bool(false))
         }
         if receiver is .Proxy(pid) {
             let k_val = prop_key_to_value(mut vm.heap, k)
-            let desc = proxy_get_own_prop_desc(mut vm, pid, k_val, mut dom, has_dom)?
+            let desc = proxy_get_own_prop_desc(mut vm, pid, k_val)?
             return .Some(.Bool(!(desc is .Undefined)))
         }
         let k_val = prop_key_to_value(mut vm.heap, k)
         return .Some(.Bool(object_has_own(mut vm, receiver, k_val)))
     }
     if native_id == NAT_STRING_FROM_CHAR_CODE {
-        return .Some(string_from_char_code(mut vm, args, mut dom, has_dom)?)
+        return .Some(string_from_char_code(mut vm, args)?)
     }
     if native_id == NAT_STRING_FROM_CODE_POINT {
-        return .Some(string_from_code_point(mut vm, args, mut dom, has_dom)?)
+        return .Some(string_from_code_point(mut vm, args)?)
     }
     if native_id == NAT_WEAK_MAP_CTOR {
-        return .Some(construct_weak_map(mut vm, args, mut dom, has_dom)?)
+        return .Some(construct_weak_map(mut vm, args)?)
     }
     if native_id == NAT_WEAK_SET_CTOR {
-        return .Some(construct_weak_set(mut vm, args, mut dom, has_dom)?)
+        return .Some(construct_weak_set(mut vm, args)?)
     }
     .None
 }
