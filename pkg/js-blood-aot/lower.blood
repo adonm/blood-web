@@ -1153,6 +1153,231 @@ priv fn is_self_recursive_call_var(
     false
 }
 
+/// General CFG-SSA whole-function Tier-2 lowerer.
+///
+/// Lowers arbitrary numeric/control-flow/object-property functions from a live
+/// `js.RegChunk` through `lower_reg_chunk_to_t2fn` -> AV range analysis -> PEA ->
+/// VecPlan vectorization -> verified `FnSpec`, with exact-PC deopt on unsupported
+/// ops/guards. Returns `.None` when the function is outside the supported subset so
+/// callers can fall back to the legacy snapshot lowerer or Tier-0.
+priv fn try_lower_general_ssa_fn(
+    vm: js.Vm,
+    cid: u64,
+    arg_samples: [js.NanVal],
+) -> Option<LiveFnPlan> {
+    if cid >= vm.reg_chunks.len() || cid >= vm.chunks.len() {
+        return .None
+    }
+    let rc = vm.reg_chunks[cid]
+    let ch = vm.chunks[cid]
+    let n_ops = rc.ops.len()
+    if n_ops == 0u64 || !rc.is_fast_frame || rc.this_slot.is_some() {
+        return .None
+    }
+    let orig_regs = rc.num_regs.to_u32()
+    let num_params = rc.num_params.to_u32()
+    if orig_regs == 0u32 || orig_regs > 128u32 || num_params > orig_regs {
+        return .None
+    }
+
+    // 1. Opcode eligibility scan (any unsupported side-effect op bails to legacy/Tier-0).
+    let mutates_objects = false
+    for pc in 0u64..n_ops {
+        let ok = match rc.ops[pc] {
+            .LoadSmi(_, _)
+            | .LoadUndef(_)
+            | .LoadNull(_)
+            | .LoadBool(_, _)
+            | .Move(_, _)
+            | .CheckInit(_)
+            | .SetResult(_)
+            | .GuardLoopHoist(_, _)
+            | .GuardVarMut(_, _, _)
+            | .AddRR(_, _, _)
+            | .AddRI(_, _, _)
+            | .AddI32RR(_, _, _)
+            | .AddI32RI(_, _, _)
+            | .MulAddI32RI(_, _, _, _)
+            | .SubRR(_, _, _)
+            | .SubRI(_, _, _)
+            | .MulRR(_, _, _)
+            | .MulRI(_, _, _)
+            | .DivRR(_, _, _)
+            | .BitAndRR(_, _, _)
+            | .BitAndRI(_, _, _)
+            | .BitOrRR(_, _, _)
+            | .BitOrRI(_, _, _)
+            | .BitXorRR(_, _, _)
+            | .ShlRR(_, _, _)
+            | .ShrRR(_, _, _)
+            | .UshrRR(_, _, _)
+            | .UshrRI(_, _, _)
+            | .NegR(_, _)
+            | .NotR(_, _)
+            | .BitNotR(_, _)
+            | .IncR(_)
+            | .DecR(_)
+            | .LtRR(_, _, _)
+            | .LeRR(_, _, _)
+            | .StrictEqRR(_, _, _)
+            | .ReturnR(_)
+            | .ReturnUndef
+            | .AddReturnR(_, _)
+            | .NewObjectR(_) => true,
+            .LoadConst(_, ci) => {
+                let cidx = ci.to_u64()
+                cidx < rc.consts.len() && (rc.consts[cidx].is_smi() || rc.consts[cidx].is_number())
+            }
+            .Jump(t)
+            | .JumpIfFalse(_, t)
+            | .JumpIfTrue(_, t)
+            | .LtRIJumpFalse(_, _, t)
+            | .LeRIJumpFalse(_, _, t)
+            | .LtRRJumpFalse(_, _, t)
+            | .StrictEqRIJumpFalse(_, _, t)
+            | .IncRJump(_, t)
+            | .IncRLtRIJump(_, _, t)
+            | .IncRLtRRJump(_, _, t) => t.to_u64() < n_ops,
+            .GetPropR(_, obj_r, _, ic_i) => {
+                let ou = obj_r.to_u32()
+                let ic_u = ic_i.to_u64()
+                ou < orig_regs
+                    && ic_u < rc.ics.len()
+                    && rc.ics[ic_u].kind == js.IC_KIND_OWN_PROP
+                    && rc.ics[ic_u].count == 1u8
+            }
+            .SetPropR(obj_r, _, _, ic_i) => {
+                let ou = obj_r.to_u32()
+                let ic_u = ic_i.to_u64()
+                mutates_objects = true
+                ou < orig_regs
+                    && ic_u < rc.ics.len()
+                    && rc.ics[ic_u].kind == js.IC_KIND_OWN_PROP
+                    && rc.ics[ic_u].count == 1u8
+            }
+            _ => false,
+        }
+        if !ok {
+            return .None
+        }
+    }
+
+    // 2. Entry reg hints + guards from argument samples.
+    let reg_hints: Map<u32, RegInitHint> = Map.new()
+    let ic_guards: Vec<IcGuard> = []
+    let live_in_regs: Vec<u32> = []
+    for p in 0u32..num_params {
+        live_in_regs.push(p)
+        let pu = p.to_u64()
+        if pu < arg_samples.len {
+            let av = arg_samples[pu]
+            if av.is_smi() {
+                reg_hints.insert(p, .Int32)
+                ic_guards.push(IcGuard { kind: .Int32, reg: p, deopt_pc: 0u32 })
+            } else if av.is_f64() {
+                reg_hints.insert(p, .Float64)
+                ic_guards.push(IcGuard { kind: .Float64, reg: p, deopt_pc: 0u32 })
+            } else if av.is_obj() {
+                let oid = av.as_obj()
+                if !vm.object_is_plain_dense(oid) {
+                    return .None
+                }
+                let shape = vm.object_shape_raw(oid).to_u64()
+                reg_hints.insert(p, .Object { shape })
+                ic_guards.push(IcGuard { kind: .Shape { expected_shape: shape }, reg: p, deopt_pc: 0u32 })
+            } else if av.is_bool() || av.is_null() || av.is_undef() {
+                // Tagged lane: arithmetic will emit a checked Unbox/Deopt.
+            } else {
+                return .None
+            }
+        }
+    }
+    let read_before_write: Set<u32> = Set.new()
+    let seen_write: Set<u32> = Set.new()
+    for pc in 0u64..n_ops {
+        let op_r: Set<u32> = Set.new()
+        let op_w: Set<u32> = Set.new()
+        reg_op_io_regs(rc.ops[pc], mut op_r, mut op_w)
+        for r in op_r.items_view() {
+            if !seen_write.contains(r) {
+                read_before_write.insert(r)
+            }
+        }
+        for w in op_w.items_view() {
+            seen_write.insert(w)
+        }
+    }
+    for r in read_before_write.items_view() {
+        if r >= num_params && r < orig_regs && !og_contains_u32(live_in_regs, r) {
+            live_in_regs.push(r)
+        }
+    }
+
+    let empty_env_regs: Map<u16, u32> = Map.new()
+    let empty_env_f64: Map<u16, (u32, u32)> = Map.new()
+    let (src_h, ic_h) = hash_reg_chunk_code(rc, 0u64, n_ops)
+    let fn_name = sanitize_t2_ident("live_fn_", ch.name, cid)
+    let .Some(t2) = lower_reg_chunk_to_t2fn(
+        fn_name,
+        rc,
+        0u64,
+        n_ops - 1u64,
+        n_ops,
+        orig_regs,
+        reg_hints,
+        empty_env_regs,
+        empty_env_f64,
+        live_in_regs,
+        [],
+        src_h,
+        ic_h,
+        true,
+        num_params,
+    ) else {
+        return .None
+    }
+
+    let av = analyze_av(t2)
+    let _ = apply_av_rewrites(mut t2, av)
+    let _ = run_pea(mut t2)
+    let _ = plan_vectorize_t2fn(mut t2, av)
+    if (try verify_t2fn(t2)).is_err() {
+        return .None
+    }
+    let .Some(spec) = lower_t2fn_to_fn_spec(t2, ic_guards) else {
+        return .None
+    }
+    if (try verify_fn(spec)).is_err() {
+        return .None
+    }
+    let obj_param_regs: Vec<u32> = []
+    for p in 0u32..num_params {
+        if reg_hints.get_cloned(p) is .Some(.Object { .. }) {
+            obj_param_regs.push(p)
+        }
+    }
+    .Some(LiveFnPlan {
+        spec
+        cid
+        num_regs: orig_regs
+        num_params
+        obj_param_regs
+        mutates_objects
+        is_self_recursive: false
+        has_this_param: false
+        returns_object: false
+    })
+}
+
+priv fn og_contains_u32(xs: [u32], v: u32) -> bool {
+    for x in xs {
+        if x == v {
+            return true
+        }
+    }
+    false
+}
+
 /// Automatically lower a real live `js.Vm` `RegChunk` (with warmed `IcEntry` feedback)
 /// into a verified Tier-2 `FnSpec` + `LiveFnPlan`.
 /// Returns `.None` cleanly for unsupported opcodes (closures, DOM, exceptions, cold ICs).
@@ -1196,6 +1421,11 @@ priv fn lower_live_reg_fn_impl(
     }
     if !allow_this && rc.this_slot.is_some() {
         return .None
+    }
+    if !allow_this {
+        if try_lower_general_ssa_fn(vm, cid, arg_samples) is .Some(plan) {
+            return .Some(plan)
+        }
     }
     let this_slot_u: Option<u32> = if allow_this {
         match rc.this_slot {
@@ -2238,6 +2468,8 @@ priv fn try_lower_general_ssa_loop(
         all_out,
         src_h,
         ic_h,
+        false,
+        0u32,
     ) else {
         return .None
     }

@@ -175,6 +175,17 @@ pub enum T2Op {
     StoreElem { arr: u32, idx: u32, val: u32, base_offset: u32, deopt_id: u32, bounds_checked: bool }
     LoadTyped { base_offset: u32, idx: u32, kind: TypedKind, len_val: Option<u32>, deopt_id: u32, bounds_checked: bool }
     StoreTyped { base_offset: u32, idx: u32, val: u32, kind: TypedKind, len_val: Option<u32>, deopt_id: u32, bounds_checked: bool }
+    /// Brand-guarded direct host getter/method entry (`Op.CallHostDirect`).
+    CallHostDirect {
+        receiver: u32
+        args: Vec<u32>
+        native_id: u32
+        member_name: str
+        brand_min: u32
+        brand_max: u32
+        inline_slot: Option<u32>
+        deopt_id: u32
+    }
 
     // Side-exit / writeback / SLP markers
     WriteBack { reg: u32, val: u32, kind: ReturnKind }
@@ -421,6 +432,12 @@ pub fn t2_op_operands(op: T2Op) -> Vec<u32> {
                 out.push(lv)
             }
         }
+        .CallHostDirect { receiver, args, .. } => {
+            out.push(receiver)
+            for a in args {
+                out.push(a)
+            }
+        }
         .WriteBack { val, .. } => {
             out.push(val)
         }
@@ -450,6 +467,7 @@ pub fn t2_op_deopt_id(op: T2Op) -> Option<u32> {
         | .StoreElem { deopt_id, .. }
         | .LoadTyped { deopt_id, .. }
         | .StoreTyped { deopt_id, .. }
+        | .CallHostDirect { deopt_id, .. }
         | .GenericDeopt { deopt_id, .. }
         | .SlpF64x4 { deopt_id, .. } => .Some(deopt_id)
         _ => .None
@@ -834,7 +852,8 @@ priv fn is_op_liftable_to_t2(op: Op) -> bool {
         | .LoadTypedF64 { .. }
         | .StoreTypedF64 { .. }
         | .AllocObjSlots { .. }
-        | .WriteBackReg { .. } => true
+        | .WriteBackReg { .. }
+        | .CallHostDirect { .. } => true
         _ => false
     }
 }
@@ -1500,6 +1519,36 @@ priv fn lift_single_reg_op(
             let v = t2_add_val(mut f, .Undef, .WriteBack { reg, val: vv, kind }, 0u32, .None)
             f.blocks[bu].ops.push(v)
         }
+        .CallHostDirect {
+            dst,
+            native_id,
+            member_name,
+            receiver_reg,
+            arg_regs,
+            brand_min,
+            brand_max,
+            inline_slot,
+            deopt_pc,
+        } => {
+            let rv = env.get_cloned(lane_key(0u32, receiver_reg)) ?? zero_tag
+            let avs: Vec<u32> = []
+            for a in arg_regs {
+                avs.push(env.get_cloned(lane_key(0u32, a)) ?? zero_tag)
+            }
+            let did = t2_add_deopt(mut f, deopt_pc, .Eager, build_deopt_recipes_from_env(env, f), false)
+            let v = t2_add_val(mut f, .Tagged, .CallHostDirect {
+                receiver: rv
+                args: avs
+                native_id
+                member_name: member_name.clone()
+                brand_min
+                brand_max
+                inline_slot
+                deopt_id: did
+            }, deopt_pc, .Some(dst))
+            f.blocks[bu].ops.push(v)
+            env.insert(lane_key(0u32, dst), v)
+        }
         _ => {}
     }
 }
@@ -1698,6 +1747,8 @@ pub fn lower_reg_chunk_to_t2fn(
     live_out_regs: [u32],
     source_hash: u64,
     feedback_hash: u64,
+    whole_fn: bool,
+    fn_arg_count: u32,
 ) -> Option<T2Fn> {
     if rc.ops.is_empty() || start_pc > end_pc || end_pc >= rc.ops.len() {
         return .None
@@ -1735,6 +1786,14 @@ pub fn lower_reg_chunk_to_t2fn(
             if pc + 1u64 <= end_pc {
                 leaders.insert(pc + 1u64)
             }
+        }
+        match rc.ops[pc] {
+            .ReturnR(_) | .AddReturnR(_, _) | .ReturnUndef => {
+                if pc + 1u64 <= end_pc {
+                    leaders.insert(pc + 1u64)
+                }
+            },
+            _ => (),
         }
     }
 
@@ -1780,7 +1839,7 @@ pub fn lower_reg_chunk_to_t2fn(
 
     let f = T2Fn {
         name: name.clone()
-        arg_count: orig_regs
+        arg_count: if whole_fn { fn_arg_count } else { orig_regs }
         orig_reg_count: orig_regs
         values: []
         blocks: []
@@ -1967,6 +2026,11 @@ pub fn lower_reg_chunk_to_t2fn(
                 .LoadUndef(dst) => {
                     env.insert(dst.to_u32(), undef_v)
                 }
+                .LoadNull(dst) => {
+                    let v = t2_add_val(mut f, .Tagged, .ConstTagged { bits: VAL_NULL }, pc32, .Some(dst.to_u32()))
+                    f.blocks[bu].ops.push(v)
+                    env.insert(dst.to_u32(), v)
+                }
                 .LoadBool(dst, bv) => {
                     let v = t2_add_val(mut f, .Bool, .ConstBool { val: bv }, pc32, .Some(dst.to_u32()))
                     f.blocks[bu].ops.push(v)
@@ -2028,14 +2092,14 @@ pub fn lower_reg_chunk_to_t2fn(
                     env.insert(dst.to_u32(), v)
                 }
                 .AddI32RR(dst, a, b) => {
-                    let av = env.get_cloned(a.to_u32()) ?? zero_i32
-                    let bv = env.get_cloned(b.to_u32()) ?? zero_i32
+                    let av = coerce_t2_i32(mut f, bu, env.get_cloned(a.to_u32()) ?? zero_i32, pc32, env)
+                    let bv = coerce_t2_i32(mut f, bu, env.get_cloned(b.to_u32()) ?? zero_i32, pc32, env)
                     let v = t2_add_val(mut f, .I32, .AddI32Wrap { lhs: av, rhs: bv }, pc32, .Some(dst.to_u32()))
                     f.blocks[bu].ops.push(v)
                     env.insert(dst.to_u32(), v)
                 }
                 .AddI32RI(dst, a, imm) => {
-                    let av = env.get_cloned(a.to_u32()) ?? zero_i32
+                    let av = coerce_t2_i32(mut f, bu, env.get_cloned(a.to_u32()) ?? zero_i32, pc32, env)
                     let iv = t2_add_val(mut f, .I32, .ConstI32 { val: imm }, pc32, .None)
                     f.blocks[bu].ops.push(iv)
                     let v = t2_add_val(mut f, .I32, .AddI32Wrap { lhs: av, rhs: iv }, pc32, .Some(dst.to_u32()))
@@ -2043,7 +2107,7 @@ pub fn lower_reg_chunk_to_t2fn(
                     env.insert(dst.to_u32(), v)
                 }
                 .MulAddI32RI(dst, a, k1, k2) => {
-                    let av = env.get_cloned(a.to_u32()) ?? zero_i32
+                    let av = coerce_t2_i32(mut f, bu, env.get_cloned(a.to_u32()) ?? zero_i32, pc32, env)
                     let c1 = t2_add_val(mut f, .I32, .ConstI32 { val: k1 }, pc32, .None)
                     let c2 = t2_add_val(mut f, .I32, .ConstI32 { val: k2 }, pc32, .None)
                     f.blocks[bu].ops.push(c1)
@@ -2088,68 +2152,68 @@ pub fn lower_reg_chunk_to_t2fn(
                     env.insert(dst.to_u32(), v)
                 }
                 .BitAndRR(dst, a, b) => {
-                    let v = emit_t2_bit_binop(mut f, bu, 0u8, env.get_cloned(a.to_u32()) ?? zero_i32, env.get_cloned(b.to_u32()) ?? zero_i32, dst.to_u32(), pc32)
+                    let v = emit_t2_bit_binop(mut f, bu, 0u8, env.get_cloned(a.to_u32()) ?? zero_i32, env.get_cloned(b.to_u32()) ?? zero_i32, dst.to_u32(), pc32, env)
                     env.insert(dst.to_u32(), v)
                 }
                 .BitAndRI(dst, a, imm) => {
                     let iv = t2_add_val(mut f, .I32, .ConstI32 { val: imm }, pc32, .None)
                     f.blocks[bu].ops.push(iv)
-                    let v = emit_t2_bit_binop(mut f, bu, 0u8, env.get_cloned(a.to_u32()) ?? zero_i32, iv, dst.to_u32(), pc32)
+                    let v = emit_t2_bit_binop(mut f, bu, 0u8, env.get_cloned(a.to_u32()) ?? zero_i32, iv, dst.to_u32(), pc32, env)
                     env.insert(dst.to_u32(), v)
                 }
                 .BitOrRR(dst, a, b) => {
-                    let v = emit_t2_bit_binop(mut f, bu, 1u8, env.get_cloned(a.to_u32()) ?? zero_i32, env.get_cloned(b.to_u32()) ?? zero_i32, dst.to_u32(), pc32)
+                    let v = emit_t2_bit_binop(mut f, bu, 1u8, env.get_cloned(a.to_u32()) ?? zero_i32, env.get_cloned(b.to_u32()) ?? zero_i32, dst.to_u32(), pc32, env)
                     env.insert(dst.to_u32(), v)
                 }
                 .BitOrRI(dst, a, imm) => {
                     let iv = t2_add_val(mut f, .I32, .ConstI32 { val: imm }, pc32, .None)
                     f.blocks[bu].ops.push(iv)
-                    let v = emit_t2_bit_binop(mut f, bu, 1u8, env.get_cloned(a.to_u32()) ?? zero_i32, iv, dst.to_u32(), pc32)
+                    let v = emit_t2_bit_binop(mut f, bu, 1u8, env.get_cloned(a.to_u32()) ?? zero_i32, iv, dst.to_u32(), pc32, env)
                     env.insert(dst.to_u32(), v)
                 }
                 .BitXorRR(dst, a, b) => {
-                    let v = emit_t2_bit_binop(mut f, bu, 2u8, env.get_cloned(a.to_u32()) ?? zero_i32, env.get_cloned(b.to_u32()) ?? zero_i32, dst.to_u32(), pc32)
+                    let v = emit_t2_bit_binop(mut f, bu, 2u8, env.get_cloned(a.to_u32()) ?? zero_i32, env.get_cloned(b.to_u32()) ?? zero_i32, dst.to_u32(), pc32, env)
                     env.insert(dst.to_u32(), v)
                 }
                 .ShlRR(dst, a, b) => {
-                    let v = emit_t2_bit_binop(mut f, bu, 3u8, env.get_cloned(a.to_u32()) ?? zero_i32, env.get_cloned(b.to_u32()) ?? zero_i32, dst.to_u32(), pc32)
+                    let v = emit_t2_bit_binop(mut f, bu, 3u8, env.get_cloned(a.to_u32()) ?? zero_i32, env.get_cloned(b.to_u32()) ?? zero_i32, dst.to_u32(), pc32, env)
                     env.insert(dst.to_u32(), v)
                 }
                 .ShrRR(dst, a, b) => {
-                    let v = emit_t2_bit_binop(mut f, bu, 4u8, env.get_cloned(a.to_u32()) ?? zero_i32, env.get_cloned(b.to_u32()) ?? zero_i32, dst.to_u32(), pc32)
+                    let v = emit_t2_bit_binop(mut f, bu, 4u8, env.get_cloned(a.to_u32()) ?? zero_i32, env.get_cloned(b.to_u32()) ?? zero_i32, dst.to_u32(), pc32, env)
                     env.insert(dst.to_u32(), v)
                 }
                 .UshrRR(dst, a, b) => {
-                    let v = emit_t2_bit_binop(mut f, bu, 5u8, env.get_cloned(a.to_u32()) ?? zero_i32, env.get_cloned(b.to_u32()) ?? zero_i32, dst.to_u32(), pc32)
+                    let v = emit_t2_bit_binop(mut f, bu, 5u8, env.get_cloned(a.to_u32()) ?? zero_i32, env.get_cloned(b.to_u32()) ?? zero_i32, dst.to_u32(), pc32, env)
                     env.insert(dst.to_u32(), v)
                 }
                 .UshrRI(dst, a, sh) => {
                     let iv = t2_add_val(mut f, .I32, .ConstI32 { val: sh.to_i32() }, pc32, .None)
                     f.blocks[bu].ops.push(iv)
-                    let v = emit_t2_bit_binop(mut f, bu, 5u8, env.get_cloned(a.to_u32()) ?? zero_i32, iv, dst.to_u32(), pc32)
+                    let v = emit_t2_bit_binop(mut f, bu, 5u8, env.get_cloned(a.to_u32()) ?? zero_i32, iv, dst.to_u32(), pc32, env)
                     env.insert(dst.to_u32(), v)
                 }
                 .NegR(dst, a) => {
-                    let av = env.get_cloned(a.to_u32()) ?? zero_i32
+                    let av = coerce_t2_i32(mut f, bu, env.get_cloned(a.to_u32()) ?? zero_i32, pc32, env)
                     let did = t2_add_deopt(mut f, pc32, .Eager, build_reg_recipes(env, f), false)
                     let v = t2_add_val(mut f, .I32, .NegI32Ovf { src: av, deopt_id: did }, pc32, .Some(dst.to_u32()))
                     f.blocks[bu].ops.push(v)
                     env.insert(dst.to_u32(), v)
                 }
                 .NotR(dst, a) => {
-                    let av = env.get_cloned(a.to_u32()) ?? zero_i32
+                    let av = coerce_t2_i32(mut f, bu, env.get_cloned(a.to_u32()) ?? zero_i32, pc32, env)
                     let v = t2_add_val(mut f, .I32, .NotI32 { src: av }, pc32, .Some(dst.to_u32()))
                     f.blocks[bu].ops.push(v)
                     env.insert(dst.to_u32(), v)
                 }
                 .BitNotR(dst, a) => {
-                    let av = env.get_cloned(a.to_u32()) ?? zero_i32
+                    let av = coerce_t2_i32(mut f, bu, env.get_cloned(a.to_u32()) ?? zero_i32, pc32, env)
                     let v = t2_add_val(mut f, .I32, .BitNot { src: av }, pc32, .Some(dst.to_u32()))
                     f.blocks[bu].ops.push(v)
                     env.insert(dst.to_u32(), v)
                 }
                 .IncR(r) => {
-                    let av = env.get_cloned(r.to_u32()) ?? zero_i32
+                    let av = coerce_t2_i32(mut f, bu, env.get_cloned(r.to_u32()) ?? zero_i32, pc32, env)
                     let one = t2_add_val(mut f, .I32, .ConstI32 { val: 1i32 }, pc32, .None)
                     f.blocks[bu].ops.push(one)
                     let did = t2_add_deopt(mut f, pc32, .Eager, build_reg_recipes(env, f), false)
@@ -2158,7 +2222,7 @@ pub fn lower_reg_chunk_to_t2fn(
                     env.insert(r.to_u32(), v)
                 }
                 .DecR(r) => {
-                    let av = env.get_cloned(r.to_u32()) ?? zero_i32
+                    let av = coerce_t2_i32(mut f, bu, env.get_cloned(r.to_u32()) ?? zero_i32, pc32, env)
                     let one = t2_add_val(mut f, .I32, .ConstI32 { val: 1i32 }, pc32, .None)
                     f.blocks[bu].ops.push(one)
                     let did = t2_add_deopt(mut f, pc32, .Eager, build_reg_recipes(env, f), false)
@@ -2167,22 +2231,22 @@ pub fn lower_reg_chunk_to_t2fn(
                     env.insert(r.to_u32(), v)
                 }
                 .LtRR(dst, a, b) => {
-                    let av = env.get_cloned(a.to_u32()) ?? zero_i32
-                    let bv = env.get_cloned(b.to_u32()) ?? zero_i32
+                    let av = coerce_t2_i32(mut f, bu, env.get_cloned(a.to_u32()) ?? zero_i32, pc32, env)
+                    let bv = coerce_t2_i32(mut f, bu, env.get_cloned(b.to_u32()) ?? zero_i32, pc32, env)
                     let v = t2_add_val(mut f, .I32, .LtI32 { lhs: av, rhs: bv }, pc32, .Some(dst.to_u32()))
                     f.blocks[bu].ops.push(v)
                     env.insert(dst.to_u32(), v)
                 }
                 .LeRR(dst, a, b) => {
-                    let av = env.get_cloned(a.to_u32()) ?? zero_i32
-                    let bv = env.get_cloned(b.to_u32()) ?? zero_i32
+                    let av = coerce_t2_i32(mut f, bu, env.get_cloned(a.to_u32()) ?? zero_i32, pc32, env)
+                    let bv = coerce_t2_i32(mut f, bu, env.get_cloned(b.to_u32()) ?? zero_i32, pc32, env)
                     let v = t2_add_val(mut f, .I32, .LeI32 { lhs: av, rhs: bv }, pc32, .Some(dst.to_u32()))
                     f.blocks[bu].ops.push(v)
                     env.insert(dst.to_u32(), v)
                 }
                 .StrictEqRR(dst, a, b) => {
-                    let av = env.get_cloned(a.to_u32()) ?? zero_i32
-                    let bv = env.get_cloned(b.to_u32()) ?? zero_i32
+                    let av = coerce_t2_i32(mut f, bu, env.get_cloned(a.to_u32()) ?? zero_i32, pc32, env)
+                    let bv = coerce_t2_i32(mut f, bu, env.get_cloned(b.to_u32()) ?? zero_i32, pc32, env)
                     let v = t2_add_val(mut f, .I32, .EqI32 { lhs: av, rhs: bv }, pc32, .Some(dst.to_u32()))
                     f.blocks[bu].ops.push(v)
                     env.insert(dst.to_u32(), v)
@@ -2314,7 +2378,7 @@ pub fn lower_reg_chunk_to_t2fn(
                     break
                 }
                 .JumpIfFalse(c, t) => {
-                    let cv = env.get_cloned(c.to_u32()) ?? zero_i32
+                    let cv = coerce_t2_i32(mut f, bu, env.get_cloned(c.to_u32()) ?? zero_i32, pc32, env)
                     let else_bb = resolve_bb_target(t.to_u64(), exit_pc, exit_bb, pc_to_bb)
                     let then_bb = if pc + 1u64 <= end_pc { pc_to_bb.get_cloned(pc + 1u64) ?? exit_bb } else { exit_bb }
                     f.blocks[bu].term = .Branch { cond: cv, then_bb, else_bb }
@@ -2324,7 +2388,7 @@ pub fn lower_reg_chunk_to_t2fn(
                     break
                 }
                 .JumpIfTrue(c, t) => {
-                    let cv = env.get_cloned(c.to_u32()) ?? zero_i32
+                    let cv = coerce_t2_i32(mut f, bu, env.get_cloned(c.to_u32()) ?? zero_i32, pc32, env)
                     let then_bb = resolve_bb_target(t.to_u64(), exit_pc, exit_bb, pc_to_bb)
                     let else_bb = if pc + 1u64 <= end_pc { pc_to_bb.get_cloned(pc + 1u64) ?? exit_bb } else { exit_bb }
                     f.blocks[bu].term = .Branch { cond: cv, then_bb, else_bb }
@@ -2334,7 +2398,7 @@ pub fn lower_reg_chunk_to_t2fn(
                     break
                 }
                 .LtRIJumpFalse(a, imm, t) => {
-                    let av = env.get_cloned(a.to_u32()) ?? zero_i32
+                    let av = coerce_t2_i32(mut f, bu, env.get_cloned(a.to_u32()) ?? zero_i32, pc32, env)
                     let iv = t2_add_val(mut f, .I32, .ConstI32 { val: imm }, pc32, .None)
                     f.blocks[bu].ops.push(iv)
                     let cv = t2_add_val(mut f, .I32, .LtI32 { lhs: av, rhs: iv }, pc32, .None)
@@ -2348,7 +2412,7 @@ pub fn lower_reg_chunk_to_t2fn(
                     break
                 }
                 .LeRIJumpFalse(a, imm, t) => {
-                    let av = env.get_cloned(a.to_u32()) ?? zero_i32
+                    let av = coerce_t2_i32(mut f, bu, env.get_cloned(a.to_u32()) ?? zero_i32, pc32, env)
                     let iv = t2_add_val(mut f, .I32, .ConstI32 { val: imm }, pc32, .None)
                     f.blocks[bu].ops.push(iv)
                     let cv = t2_add_val(mut f, .I32, .LeI32 { lhs: av, rhs: iv }, pc32, .None)
@@ -2362,8 +2426,8 @@ pub fn lower_reg_chunk_to_t2fn(
                     break
                 }
                 .LtRRJumpFalse(a, b, t) => {
-                    let av = env.get_cloned(a.to_u32()) ?? zero_i32
-                    let bv = env.get_cloned(b.to_u32()) ?? zero_i32
+                    let av = coerce_t2_i32(mut f, bu, env.get_cloned(a.to_u32()) ?? zero_i32, pc32, env)
+                    let bv = coerce_t2_i32(mut f, bu, env.get_cloned(b.to_u32()) ?? zero_i32, pc32, env)
                     let cv = t2_add_val(mut f, .I32, .LtI32 { lhs: av, rhs: bv }, pc32, .None)
                     f.blocks[bu].ops.push(cv)
                     let else_bb = resolve_bb_target(t.to_u64(), exit_pc, exit_bb, pc_to_bb)
@@ -2375,7 +2439,7 @@ pub fn lower_reg_chunk_to_t2fn(
                     break
                 }
                 .StrictEqRIJumpFalse(a, imm, t) => {
-                    let av = env.get_cloned(a.to_u32()) ?? zero_i32
+                    let av = coerce_t2_i32(mut f, bu, env.get_cloned(a.to_u32()) ?? zero_i32, pc32, env)
                     let iv = t2_add_val(mut f, .I32, .ConstI32 { val: imm }, pc32, .None)
                     f.blocks[bu].ops.push(iv)
                     let cv = t2_add_val(mut f, .I32, .EqI32 { lhs: av, rhs: iv }, pc32, .None)
@@ -2389,7 +2453,7 @@ pub fn lower_reg_chunk_to_t2fn(
                     break
                 }
                 .IncRJump(r, t) => {
-                    let av = env.get_cloned(r.to_u32()) ?? zero_i32
+                    let av = coerce_t2_i32(mut f, bu, env.get_cloned(r.to_u32()) ?? zero_i32, pc32, env)
                     let one = t2_add_val(mut f, .I32, .ConstI32 { val: 1i32 }, pc32, .None)
                     f.blocks[bu].ops.push(one)
                     let did = t2_add_deopt(mut f, pc32, .Eager, build_reg_recipes(env, f), false)
@@ -2403,7 +2467,7 @@ pub fn lower_reg_chunk_to_t2fn(
                     break
                 }
                 .IncRLtRIJump(r, lim, t) => {
-                    let av = env.get_cloned(r.to_u32()) ?? zero_i32
+                    let av = coerce_t2_i32(mut f, bu, env.get_cloned(r.to_u32()) ?? zero_i32, pc32, env)
                     let one = t2_add_val(mut f, .I32, .ConstI32 { val: 1i32 }, pc32, .None)
                     f.blocks[bu].ops.push(one)
                     let did = t2_add_deopt(mut f, pc32, .Eager, build_reg_recipes(env, f), false)
@@ -2423,7 +2487,7 @@ pub fn lower_reg_chunk_to_t2fn(
                     break
                 }
                 .IncRLtRRJump(r, lim_r, t) => {
-                    let av = env.get_cloned(r.to_u32()) ?? zero_i32
+                    let av = coerce_t2_i32(mut f, bu, env.get_cloned(r.to_u32()) ?? zero_i32, pc32, env)
                     let one = t2_add_val(mut f, .I32, .ConstI32 { val: 1i32 }, pc32, .None)
                     f.blocks[bu].ops.push(one)
                     let did = t2_add_deopt(mut f, pc32, .Eager, build_reg_recipes(env, f), false)
@@ -2438,6 +2502,28 @@ pub fn lower_reg_chunk_to_t2fn(
                     f.blocks[bu].term = .Branch { cond: cv, then_bb, else_bb }
                     incoming_edges[then_bb.to_u64()].push(bid)
                     incoming_edges[else_bb.to_u64()].push(bid)
+                    term_set = true
+                    break
+                }
+                .ReturnR(r) => {
+                    let raw_v = env.get_cloned(r.to_u32()) ?? undef_v
+                    let rv = t2_resolve_copy(f, raw_v)
+                    let repr = if rv.to_u64() < f.values.len() { f.values[rv.to_u64()].repr } else { Repr.Tagged }
+                    f.blocks[bu].term = .Return { val: rv, repr }
+                    term_set = true
+                    break
+                }
+                .ReturnUndef => {
+                    f.blocks[bu].term = .Return { val: undef_v, repr: .Tagged }
+                    term_set = true
+                    break
+                }
+                .AddReturnR(a, b) => {
+                    let av = env.get_cloned(a.to_u32()) ?? zero_i32
+                    let bv = env.get_cloned(b.to_u32()) ?? zero_i32
+                    let rv = emit_t2_num_binop(mut f, bu, 0u8, av, bv, 0u32, pc32, env)
+                    let repr = if rv.to_u64() < f.values.len() { f.values[rv.to_u64()].repr } else { Repr.I32 }
+                    f.blocks[bu].term = .Return { val: rv, repr }
                     term_set = true
                     break
                 }
@@ -2527,19 +2613,25 @@ pub fn lower_reg_chunk_to_t2fn(
     } else {
         out_envs[0]
     }
-    for lr in live_out_regs {
-        if exit_env.get_cloned(lr) is .Some(raw_vv) {
-            let vv = t2_resolve_copy(f, raw_vv)
-            let kind: ReturnKind = match f.values[vv.to_u64()].repr {
-                .I32 => .Int32
-                .F64 => .Float64
-                _ => .Tagged
+    if !whole_fn {
+        for lr in live_out_regs {
+            if exit_env.get_cloned(lr) is .Some(raw_vv) {
+                let vv = t2_resolve_copy(f, raw_vv)
+                let kind: ReturnKind = match f.values[vv.to_u64()].repr {
+                    .I32 => .Int32
+                    .F64 => .Float64
+                    _ => .Tagged
+                }
+                let wb = t2_add_val(mut f, .Undef, .WriteBack { reg: lr, val: vv, kind }, exit_pc.to_u32(), .None)
+                f.blocks[exit_bb.to_u64()].ops.push(wb)
             }
-            let wb = t2_add_val(mut f, .Undef, .WriteBack { reg: lr, val: vv, kind }, exit_pc.to_u32(), .None)
-            f.blocks[exit_bb.to_u64()].ops.push(wb)
         }
     }
-    f.blocks[exit_bb.to_u64()].term = .Return { val: zero_i32, repr: .I32 }
+    if whole_fn {
+        f.blocks[exit_bb.to_u64()].term = .Return { val: undef_v, repr: .Tagged }
+    } else {
+        f.blocks[exit_bb.to_u64()].term = .Return { val: zero_i32, repr: .I32 }
+    }
     t2_cleanup_phis(mut f)
     .Some(f)
 }
@@ -2680,6 +2772,25 @@ priv fn coerce_t2_f64(mut f: T2Fn, bu: u64, val_id: u32, pc32: u32) -> u32 {
     }
 }
 
+priv fn coerce_t2_i32(
+    mut f: T2Fn,
+    bu: u64,
+    val_id: u32,
+    pc32: u32,
+    env: Map<u32, u32>,
+) -> u32 {
+    if val_id.to_u64() < f.values.len() {
+        let r = f.values[val_id.to_u64()].repr
+        if r == .Tagged {
+            let did = t2_add_deopt(mut f, pc32, .Eager, build_reg_recipes(env, f), false)
+            let uv = t2_add_val(mut f, .I32, .Unbox { src: val_id, to: .I32, deopt_id: did }, pc32, .None)
+            f.blocks[bu].ops.push(uv)
+            return uv
+        }
+    }
+    val_id
+}
+
 priv fn emit_t2_num_binop(
     mut f: T2Fn,
     bu: u64,
@@ -2706,13 +2817,15 @@ priv fn emit_t2_num_binop(
         f.blocks[bu].ops.push(v)
         return v
     }
+    let av_i = coerce_t2_i32(mut f, bu, av, pc32, env)
+    let bv_i = coerce_t2_i32(mut f, bu, bv, pc32, env)
     let did = t2_add_deopt(mut f, pc32, .Eager, build_reg_recipes(env, f), false)
     let op: T2Op = if kind == 0u8 {
-        .AddI32Ovf { lhs: av, rhs: bv, deopt_id: did }
+        .AddI32Ovf { lhs: av_i, rhs: bv_i, deopt_id: did }
     } else if kind == 1u8 {
-        .SubI32Ovf { lhs: av, rhs: bv, deopt_id: did }
+        .SubI32Ovf { lhs: av_i, rhs: bv_i, deopt_id: did }
     } else {
-        .MulI32Ovf { lhs: av, rhs: bv, deopt_id: did }
+        .MulI32Ovf { lhs: av_i, rhs: bv_i, deopt_id: did }
     }
     let v = t2_add_val(mut f, .I32, op, pc32, .Some(dst_reg))
     f.blocks[bu].ops.push(v)
@@ -2727,19 +2840,22 @@ priv fn emit_t2_bit_binop(
     bv: u32,
     dst_reg: u32,
     pc32: u32,
+    env: Map<u32, u32>,
 ) -> u32 {
+    let av_i = coerce_t2_i32(mut f, bu, av, pc32, env)
+    let bv_i = coerce_t2_i32(mut f, bu, bv, pc32, env)
     let op: T2Op = if kind == 0u8 {
-        .BitAnd { lhs: av, rhs: bv }
+        .BitAnd { lhs: av_i, rhs: bv_i }
     } else if kind == 1u8 {
-        .BitOr { lhs: av, rhs: bv }
+        .BitOr { lhs: av_i, rhs: bv_i }
     } else if kind == 2u8 {
-        .BitXor { lhs: av, rhs: bv }
+        .BitXor { lhs: av_i, rhs: bv_i }
     } else if kind == 3u8 {
-        .Shl { lhs: av, rhs: bv }
+        .Shl { lhs: av_i, rhs: bv_i }
     } else if kind == 4u8 {
-        .Shr { lhs: av, rhs: bv }
+        .Shr { lhs: av_i, rhs: bv_i }
     } else {
-        .Ushr { lhs: av, rhs: bv }
+        .Ushr { lhs: av_i, rhs: bv_i }
     }
     let v = t2_add_val(mut f, .I32, op, pc32, .Some(dst_reg))
     f.blocks[bu].ops.push(v)
@@ -2782,6 +2898,7 @@ priv fn op_has_side_effect(op: T2Op) -> bool {
         | .StoreSlot { .. }
         | .StoreElem { .. }
         | .StoreTyped { .. }
+        | .CallHostDirect { .. }
         | .WriteBack { .. }
         | .GenericDeopt { .. }
         | .SlpF64x4 { .. } => true
@@ -3392,6 +3509,23 @@ priv fn lower_t2_op_into(
             } else {
                 ops.push(.StoreTypedF64Unchecked { idx_reg: ir, base_offset, src: sr })
             }
+        }
+        .CallHostDirect { receiver, args, native_id, member_name, brand_min, brand_max, inline_slot, deopt_id } => {
+            let arg_regs: Vec<u32> = []
+            for a in args {
+                arg_regs.push(val_reg_of(val_regs, a))
+            }
+            ops.push(.CallHostDirect {
+                dst
+                native_id
+                member_name: member_name.clone()
+                receiver_reg: val_reg_of(val_regs, receiver)
+                arg_regs
+                brand_min
+                brand_max
+                inline_slot
+                deopt_pc: deopt_pc_of(f, deopt_id)
+            })
         }
         .WriteBack { reg, val, kind } => {
             let vr = val_reg_of(val_regs, val)
