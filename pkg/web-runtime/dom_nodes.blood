@@ -2755,6 +2755,12 @@ priv fn make_static_node_list(mut vm: js.Vm, mut web: WebState, nodes: Vec<web_h
     let arr_id = vm.heap.alloc_array_with(move items)
     vm.heap.set_prop(oid, "\0nl_nodes", .Array(arr_id))
     vm.heap.set_prop_meta(oid, "\0nl_nodes", js.PropMeta { writable: false, enumerable: false, configurable: false })
+    vm.heap.set_prop(oid, "\0nl_len", .Number(len.to_f64()))
+    vm.heap.set_prop_meta(oid, "\0nl_len", js.PropMeta { writable: false, enumerable: false, configurable: false })
+    // Static NodeList needs no host exotic interception: indexed entries are
+    // ordinary own properties and `length` lives on NodeList.prototype.
+    let oidx = oid.raw.to_u64()
+    if oidx < vm.heap.objects.len() { vm.heap.objects[oidx].is_exotic = false }
     .Object(oid)
 }
 
@@ -3055,6 +3061,8 @@ priv fn dom_attrs_set_simple(
     } else if eff == "type" && dom.tag_of(nid) == .Some("input") {
         opaque_ranges_disconnect_for_el(mut vm, mut web, nid)
     } else if eff == "src" && dom.tag_of(nid) == .Some("iframe") {
+        let ep_src = ce_ensure_extra_props(mut vm, mut web, nid)
+        vm.heap.set_prop(ep_src, "\0iframe_load_scheduled", .Bool(false))
         if !iframe_maybe_load_data_url(mut vm, mut web, mut dom, nid, val) && !val.trim().is_empty() {
             s12_schedule_iframe_load(mut vm, mut web, mut dom, nid, false)
         }
@@ -3065,6 +3073,15 @@ priv fn dom_attrs_set_simple(
             if other != nid && dom.get_element_attr(other, "checked").is_some() {
                 dom_attrs_remove_by_name(mut vm, mut web, mut dom, other, "checked", false)
             }
+        }
+    }
+    if eff == "form" && dom.nodes[nid.index()].kind is .Element(el) {
+        let tlw = std.text.ascii_lower_str(el.tag)
+        if tlw == "input" || tlw == "button" || tlw == "select" || tlw == "textarea"
+            || tlw == "fieldset" || tlw == "object" || tlw == "output" || tlw == "img"
+        {
+            dom.nodes[nid.index()].form_owner = .None
+            dom.nodes[nid.index()].parser_inserted = false
         }
     }
     if eff == "name" || eff == "id" || eff == "form" {
@@ -3324,6 +3341,9 @@ priv fn dom_replace_iframe_document(
 ) -> (js.ObjId, web_html.NodeId) {
     if web.iframe_docs.lookup(iframe_nid.raw) is .Some(old_doc_oid) {
         vm.heap.set_prop(old_doc_oid, "\0not_fully_active", .Bool(true))
+        if is_js_document_obj(vm, web, old_doc_oid) is .Some(old_doc_nid) {
+            s14_mark_subtree_iframes_inactive(mut vm, mut web, dom, old_doc_nid)
+        }
     }
     let (new_doc_oid, new_doc_nid) = alloc_sub_document(mut vm, mut web, mut dom, is_xml, content_type, new_url)
     vm.heap.set_prop(new_doc_oid, "\0default_view", .Object(win_oid))
@@ -3700,6 +3720,18 @@ priv fn dom_get_or_create_iframe_ctx(
     let nav_seq = (vm.heap.get_own_prop(vm.global_obj, "\0nav_order_seq") ?? .Number(0.0)).to_number(vm.heap) + 1.0
     vm.heap.set_prop(vm.global_obj, "\0nav_order_seq", .Number(nav_seq))
     vm.heap.set_prop(win_oid, "\0nav_order", .Number(nav_seq))
+    let nav_oid = vm.heap.alloc_object_with_proto(.Some(web.event_target_proto))
+    vm.heap.set_prop(nav_oid, "\0s22_is_navigation", .Bool(true))
+    vm.heap.set_prop(nav_oid, "\0nav_win", .Object(win_oid))
+    vm.heap.set_prop(nav_oid, "\0nav_doc", .Object(doc_oid))
+    let nav_holder = vm.heap.alloc_object_with_proto(.None)
+    vm.heap.set_prop(nav_holder, "\0s22_tag", .Str(vm.heap.alloc_str("nav_navigate")))
+    vm.heap.set_prop(nav_holder, "\0nav_obj", .Object(nav_oid))
+    vm.heap.set_prop(nav_holder, "\0nav_win", .Object(win_oid))
+    let nav_fn = vm.heap.alloc_bound_native_fn(NAT_S14_EVENT_TIMESTAMP_GET, "navigate", .Some(.Object(nav_holder)))
+    vm.heap.set_prop(nav_oid, "navigate", .Function(nav_fn))
+    vm.heap.set_prop(win_oid, "navigation", .Object(nav_oid))
+    vm.heap.env_define(renv, "navigation", .Object(nav_oid))
     web.iframe_docs.insert(iframe_nid.raw, doc_oid)
     web.iframe_wins.insert(iframe_nid.raw, win_oid)
     let owner_doc_id = dom_owner_doc_oid(vm, web, iframe_nid)
@@ -5013,6 +5045,13 @@ priv fn call_dom_native(
         let oid = vm.heap.alloc_object_with_proto(.Some(web.event_target_proto))
         if vm.current_realm_global is .Some(rg) {
             vm.heap.set_prop(oid, "\0realm_global", .Object(rg))
+            if vm.heap.get_own_prop(rg, "document") is .Some(.Object(rd)) {
+                vm.heap.set_prop(oid, "\0realm_doc", .Object(rd))
+            } else {
+                vm.heap.set_prop(oid, "\0realm_doc", .Object(web.document_obj))
+            }
+        } else {
+            vm.heap.set_prop(oid, "\0realm_doc", .Object(web.document_obj))
         }
         return .Some(.Object(oid))
     }
@@ -8260,6 +8299,85 @@ priv fn s12_shadow_including_root(vm: js.Vm, web: WebState, dom: web_html.Arena,
     cur
 }
 
+priv fn s12_move_before_validate(
+    mut vm: js.Vm, mut web: WebState,
+    dom: web_html.Arena,
+    parent_nid: web_html.NodeId,
+    node_id: web_html.NodeId,
+    ref_opt: Option<web_html.NodeId>,
+) -> () fails { js.ExecError } {
+    let ptype = dom_node_type(vm, web, dom, parent_nid)
+    if ptype != 9 && ptype != 11 && ptype != 1 {
+        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "HierarchyRequestError", "Invalid parent for moveBefore"))
+    }
+    if dom_is_ancestor_or_self(dom, node_id, parent_nid) {
+        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "HierarchyRequestError", "The node to move is an ancestor of the destination"))
+    }
+    if dom.nodes[node_id.index()].parent is .None {
+        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "HierarchyRequestError", "The node to move has no parent"))
+    }
+    if ref_opt is .Some(rid) {
+        if rid.index() >= dom.nodes.len() || dom.nodes[rid.index()].parent != .Some(parent_nid) {
+            fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotFoundError", "The reference child is not a child of this parent"))
+        }
+    }
+    let ntype = dom_node_type(vm, web, dom, node_id)
+    if ntype != 1 && ntype != 3 && ntype != 4 && ntype != 7 && ntype != 8 && ntype != 10 {
+        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "HierarchyRequestError", "Cannot move this node type"))
+    }
+    let p_root = s12_shadow_including_root(vm, web, dom, parent_nid)
+    let n_root = s12_shadow_including_root(vm, web, dom, node_id)
+    if p_root.raw != n_root.raw {
+        let p_conn = dom_is_shadow_connected(vm, web, dom, parent_nid)
+        let same_doc = dom_owner_doc_oid(vm, web, parent_nid).raw == dom_owner_doc_oid(vm, web, node_id).raw
+        if p_conn || !same_doc {
+            fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "HierarchyRequestError", "Parent and node must share the same shadow-including root"))
+        }
+    }
+    if ptype == 9 && (ntype == 3 || ntype == 4 || ntype == 1) {
+        if ntype == 3 || ntype == 4 {
+            fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "HierarchyRequestError", "Cannot move text into Document"))
+        }
+        for c in dom.children_ids(parent_nid) {
+            if c.raw != node_id.raw && dom_node_type(vm, web, dom, c) == 1 {
+                fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "HierarchyRequestError", "Document already has an Element child"))
+            }
+        }
+    }
+    if ptype != 9 && ntype == 10 {
+        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "HierarchyRequestError", "Cannot move DocumentType into non-Document"))
+    }
+}
+
+priv fn s12_move_before_predisconnect_iframes(
+    mut vm: js.Vm, mut web: WebState,
+    mut dom: web_html.Arena,
+    node_id: web_html.NodeId,
+) -> () needs { Fetch, js.HostBridge, WebHostSlot } fails { js.ExecError } {
+    let iframes: Vec<web_html.NodeId> = []
+    let stack: Vec<web_html.NodeId> = [node_id]
+    let guard: u32 = 0
+    while !stack.is_empty() && guard < 16384 {
+        guard += 1
+        let last = stack.len() - 1
+        let cur = stack[last]
+        stack.truncate(last)
+        if cur.index() >= dom.nodes.len() { continue }
+        if dom.tag_of(cur) == .Some("iframe") || dom.tag_of(cur) == .Some("frame") {
+            iframes.push(cur)
+        }
+        let kids = dom.children_ids(cur)
+        let ki = kids.len()
+        while ki > 0 { ki -= 1; stack.push(kids[ki]) }
+        if dom_shadow_root_of_host(vm, web, dom, cur) is .Some(sr) {
+            stack.push(sr)
+        }
+    }
+    for ifn in iframes {
+        s14_fire_navigateerror_for_iframe(mut vm, mut web, mut dom, ifn)?
+    }
+}
+
 priv fn s12_parent_move_before(
     mut vm: js.Vm, mut web: WebState,
     mut dom: web_html.Arena,
@@ -8279,41 +8397,16 @@ priv fn s12_parent_move_before(
     } else {
         fail js.ExecError.JsThrow(js.new_js_error(mut vm.heap, "TypeError", "Failed to execute 'moveBefore': parameter 2 is not of type 'Node'."))
     }
-    // Pre-move validity
-    let ptype = dom_node_type(vm, web, dom, parent_nid)
-    if ptype != 9 && ptype != 11 && ptype != 1 {
-        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "HierarchyRequestError", "Invalid parent for moveBefore"))
-    }
-    if dom_is_ancestor_or_self(dom, node_id, parent_nid) {
-        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "HierarchyRequestError", "The node to move is an ancestor of the destination"))
-    }
-    if ref_opt is .Some(rid) {
-        if rid.index() >= dom.nodes.len() || dom.nodes[rid.index()].parent != .Some(parent_nid) {
-            fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "NotFoundError", "The reference child is not a child of this parent"))
+    s12_move_before_validate(mut vm, mut web, dom, parent_nid, node_id, ref_opt)?
+    let dest_connected = dom_is_shadow_connected(vm, web, dom, parent_nid)
+    if !dest_connected && parent_nid.index() < dom.nodes.len() && node_id.index() < dom.nodes.len() {
+        // Moving into a disconnecting/disconnected subtree: synchronously disconnect subframes
+        // (firing navigateerror handlers which may mutate DOM), then re-validate preconditions.
+        s12_move_before_predisconnect_iframes(mut vm, mut web, mut dom, node_id)?
+        if parent_nid.index() >= dom.nodes.len() || node_id.index() >= dom.nodes.len() {
+            fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "HierarchyRequestError", "Invalid moveBefore state"))
         }
-    }
-    let ntype = dom_node_type(vm, web, dom, node_id)
-    if ntype != 1 && ntype != 3 && ntype != 4 && ntype != 7 && ntype != 8 && ntype != 10 {
-        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "HierarchyRequestError", "Cannot move this node type"))
-    }
-    let p_root = s12_shadow_including_root(vm, web, dom, parent_nid)
-    let n_root = s12_shadow_including_root(vm, web, dom, node_id)
-    if p_root.raw != n_root.raw {
-        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "HierarchyRequestError", "Parent and node must share the same shadow-including root"))
-    }
-    if ptype == 9 && (ntype == 3 || ntype == 4 || ntype == 1) {
-        if ntype == 3 || ntype == 4 {
-            fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "HierarchyRequestError", "Cannot move text into Document"))
-        }
-        // Check if document already has another element
-        for c in dom.children_ids(parent_nid) {
-            if c.raw != node_id.raw && dom_node_type(vm, web, dom, c) == 1 {
-                fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "HierarchyRequestError", "Document already has an Element child"))
-            }
-        }
-    }
-    if ptype != 9 && ntype == 10 {
-        fail js.ExecError.JsThrow(make_dom_exception(mut vm, mut web, "HierarchyRequestError", "Cannot move DocumentType into non-Document"))
+        s12_move_before_validate(mut vm, mut web, dom, parent_nid, node_id, ref_opt)?
     }
     // Atomic move (no disconnect/reconnect)
     // Persist effective selectedness on any moved <option> before detaching from its old <select>
@@ -8435,6 +8528,39 @@ priv fn s12_parent_move_before(
         let ep_i = ce_ensure_extra_props(mut vm, mut web, node_id)
         vm.heap.set_prop(ep_i, "\0img_load_scheduled", .Bool(false))
         s14_schedule_img_load_if_ready(mut vm, mut web, dom, node_id)
+    }
+    // HTML form moving steps for parser-associated form owners
+    let move_root = node_id
+    let moved_nodes: Vec<web_html.NodeId> = dom_preorder_subtree(dom, move_root)
+    for d in moved_nodes {
+        if d.index() >= dom.nodes.len() { continue }
+        let dtag = match dom.tag_of(d) { .Some(t) => std.text.ascii_lower_str(t), .None => "" }
+        if dtag == "form" {
+            for i in 0..dom.nodes.len() {
+                let en = web_html.NodeId { raw: i.to_u32() }
+                if dom.nodes[i].form_owner == .Some(d) {
+                    if !s12_is_shadow_including_ancestor(vm, web, dom, move_root, en) {
+                        dom.nodes[i].form_owner = .None
+                        dom.nodes[i].parser_inserted = false
+                    }
+                }
+            }
+        }
+        if dtag == "input" || dtag == "button" || dtag == "select" || dtag == "textarea"
+            || dtag == "fieldset" || dtag == "object" || dtag == "output" || dtag == "img"
+        {
+            if dom.nodes[d.index()].parser_inserted {
+                let owner_opt = dom.nodes[d.index()].form_owner
+                let keep = match owner_opt {
+                    .Some(fo) => s12_is_shadow_including_ancestor(vm, web, dom, move_root, fo),
+                    .None => false
+                }
+                if !keep {
+                    dom.nodes[d.index()].form_owner = .None
+                    dom.nodes[d.index()].parser_inserted = false
+                }
+            }
+        }
     }
     // Fire connectedMoveCallback (or disconnected+connected fallback) across moved subtree ONLY when connected
     if !dom_is_shadow_connected(vm, web, dom, parent_nid) {
