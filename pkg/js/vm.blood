@@ -1710,6 +1710,7 @@ pub fn Vm.new() -> Vm {
     heap.set_prop_meta(global_obj, "undefined", PropMeta { writable: false, enumerable: false, configurable: false })
 
     let _ = bind_native_global_meta(mut heap, global_env, "eval", NAT_EVAL, 1, false)
+    let _ = bind_native_global_meta(mut heap, global_env, "__vixen_eval_script", NAT_EVAL_SCRIPT, 1, false)
     let parse_int_fn = bind_native_global_meta(mut heap, global_env, "parseInt", NAT_PARSE_INT, 2, false)
     let parse_float_fn = bind_native_global_meta(mut heap, global_env, "parseFloat", NAT_PARSE_FLOAT, 1, false)
     let _ = bind_native_global_meta(mut heap, global_env, "isNaN", NAT_IS_NAN, 1, false)
@@ -2981,6 +2982,9 @@ priv fn Vm.eval_with_dom_fetch(
     mut dom: web_html.Arena,
     has_dom: bool,
 ) -> Value needs { Fetch } fails { Error } {
+    if !has_dom {
+        let _ = vm.heap.delete_prop(vm.global_obj, "length")
+    }
     let chunk_id = compile_source(source, mut vm.ast, mut vm.chunks, mut vm.heap)?
     let res = try run_chunk(mut vm, chunk_id, vm.global_lex_env, vm.global_env, mut dom, has_dom)
     let val = match move res {
@@ -3739,6 +3743,73 @@ priv fn set_prop_init_define_slow(
     mut dom: web_html.Arena,
     has_dom: bool,
 ) -> () needs { Fetch } fails { ExecError } {
+    if key == "__proto__" {
+        match obj {
+            .Object(oid) => {
+                let oidx = oid.raw.to_u64()
+                if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive {
+                    if val is .Object(poid) {
+                        vm.heap.set_proto(oid, .Some(poid))
+                    } else if val is .Null {
+                        vm.heap.set_proto(oid, .None)
+                    } else if val is .Proxy(ppid) {
+                        vm.heap.objects[oidx].proto_proxy = .Some(ppid)
+                    }
+                }
+            }
+            _ => {}
+        }
+        return
+    }
+    if key.starts_with("\0priv:") || key.starts_with("\0priv_brand:") {
+        let dup_err = false
+        match obj {
+            .Object(oid) => {
+                let oidx = oid.raw.to_u64()
+                if vm.heap.has_prop(oid, key) {
+                    dup_err = true
+                } else if oidx < vm.heap.objects.len() && !vm.heap.objects[oidx].extensible {
+                    fail ExecError.JsThrow(make_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot add private member to non-extensible object"))
+                } else {
+                    vm.heap.set_prop(oid, key, val)
+                }
+            }
+            .Proxy(pid) => {
+                let pidx = pid.raw.to_u64()
+                if pidx < vm.heap.proxies.len() && vm.heap.proxies[pidx].alive {
+                    let poid = match vm.heap.proxies[pidx].priv_obj {
+                        .Some(existing) => existing
+                        .None => {
+                            let fresh = vm.heap.alloc_object_with_proto(.None)
+                            vm.heap.proxies[pidx].priv_obj = .Some(fresh)
+                            fresh
+                        }
+                    }
+                    if vm.heap.has_prop(poid, key) {
+                        dup_err = true
+                    } else {
+                        vm.heap.set_prop(poid, key, val)
+                    }
+                }
+            }
+            .Function(fid) => {
+                let poid = vm.heap.ensure_fn_props(fid)
+                let foidx = poid.raw.to_u64()
+                if vm.heap.has_prop(poid, key) {
+                    dup_err = true
+                } else if foidx < vm.heap.objects.len() && !vm.heap.objects[foidx].extensible {
+                    fail ExecError.JsThrow(make_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot add private member to non-extensible object"))
+                } else {
+                    vm.heap.set_prop(poid, key, val)
+                }
+            }
+            _ => { dup_err = true }
+        }
+        if dup_err {
+            fail ExecError.JsThrow(make_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot initialize private member twice"))
+        }
+        return
+    }
     match obj {
         .Proxy(pid) => {
             let desc_oid = vm.heap.alloc_object()
@@ -4157,6 +4228,83 @@ priv fn build_ascii_fast_re_result(mut vm: Vm, rid: RegExpId, sid: StrId, s_len:
     .Null
 }
 
+priv fn global_decl_has_binding(vm: Vm, name: str) -> bool {
+    let idx = vm.global_lex_env.raw.to_u64()
+    idx < vm.heap.envs.len() && vm.heap.envs[idx].alive
+        && vm.heap.envs[idx].bindings.contains(name)
+}
+
+priv fn global_obj_has_own(vm: Vm, name: str) -> bool {
+    let gidx = vm.global_env.raw.to_u64()
+    let in_env = gidx < vm.heap.envs.len() && vm.heap.envs[gidx].alive
+        && vm.heap.envs[gidx].bindings.contains(name)
+    in_env || vm.heap.has_prop(vm.global_obj, name)
+}
+
+priv fn global_own_meta(vm: Vm, name: str) -> PropMeta {
+    vm.heap.get_prop_meta(vm.global_obj, name) ?? PropMeta { writable: true, enumerable: true, configurable: true }
+}
+
+priv fn global_has_restricted_prop(vm: Vm, name: str) -> bool {
+    if !global_obj_has_own(vm, name) { return false }
+    !global_own_meta(vm, name).configurable
+}
+
+priv fn can_declare_global_var(vm: Vm, name: str) -> bool {
+    if global_obj_has_own(vm, name) { return true }
+    let gidx = vm.global_obj.raw.to_u64()
+    gidx < vm.heap.objects.len() && vm.heap.objects[gidx].extensible
+}
+
+priv fn can_declare_global_function(vm: Vm, name: str) -> bool {
+    if !global_obj_has_own(vm, name) {
+        let gidx = vm.global_obj.raw.to_u64()
+        return gidx < vm.heap.objects.len() && vm.heap.objects[gidx].extensible
+    }
+    let m = global_own_meta(vm, name)
+    if m.configurable { return true }
+    !m.is_accessor && m.writable && m.enumerable
+}
+
+priv fn validate_global_declaration_instantiation(mut vm: Vm, chunk_id: u32) -> () fails { ExecError } {
+    let cid = chunk_id.to_u64()
+    if cid >= vm.chunks.len() { return }
+    if vm.chunks[cid].script_lex_names.is_empty()
+        && vm.chunks[cid].script_var_names.is_empty()
+        && vm.chunks[cid].script_fn_names.is_empty()
+    {
+        return
+    }
+    let lex = vm.chunks[cid].script_lex_names.clone()
+    let vars = vm.chunks[cid].script_var_names.clone()
+    let fns = vm.chunks[cid].script_fn_names.clone()
+    for name in lex {
+        if global_decl_has_binding(vm, name) || global_has_restricted_prop(vm, name) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "SyntaxError", "Identifier '$name' has already been declared"))
+        }
+    }
+    for name in vars {
+        if global_decl_has_binding(vm, name) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "SyntaxError", "Identifier '$name' has already been declared"))
+        }
+    }
+    let fn_names: Vec<str> = []
+    for name in fns {
+        if !fn_names.contains(name) {
+            fn_names.push(name.clone())
+            if !can_declare_global_function(vm, name) {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot declare global function '$name'"))
+            }
+        }
+    }
+    for name in vars {
+        if fn_names.contains(name) { continue }
+        if !can_declare_global_var(vm, name) {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot declare global var '$name' on non-extensible global"))
+        }
+    }
+}
+
 priv fn run_chunk(
     mut vm: Vm,
     chunk_id: u32,
@@ -4169,6 +4317,13 @@ priv fn run_chunk(
         vm.global_lex_env
     } else {
         start_env
+    }
+    let is_global_script = fn_env == vm.global_env
+        && eff_start_env == vm.global_lex_env
+        && chunk_id.to_u64() < vm.chunks.len()
+        && !vm.chunks[chunk_id.to_u64()].is_eval
+    if is_global_script {
+        validate_global_declaration_instantiation(mut vm, chunk_id)?
     }
     let outcome = run_chunk_from(
         mut vm,
@@ -10322,7 +10477,7 @@ priv fn run_chunk_from(
                 let fidx = fn_env.raw.to_u64()
                 if fidx < vm.heap.envs.len() && vm.heap.envs[fidx].alive {
                     if !vm.heap.envs[fidx].bindings.contains(name) {
-                        if fn_env == vm.global_env && vm.heap.has_prop(vm.global_obj, name) {
+                        if fn_env == vm.global_env && global_obj_has_own(vm, name) {
                             // Existing own global property: CreateGlobalVarBinding preserves its value & descriptor
                         } else {
                             let init_val: Value = if vm.heap.envs[fidx].parent is .Some(peid) {
@@ -10430,7 +10585,11 @@ priv fn run_chunk_from(
                 let val = if slen > 0 { stack[slen - 1] } else { Value.Undefined }
                 if slen > 0 { stack.truncate(slen - 1) }
                 let obj = if slen >= 2 { stack[slen - 2] } else { Value.Undefined }
-                if obj is .Object(oid) && !(val is .Function(_)) {
+                let raw_key_fast = vm.chunks[cid].names[ni.to_u64()]
+                let is_special_init_key = raw_key_fast == "__proto__"
+                    || raw_key_fast.starts_with("\0priv:")
+                    || raw_key_fast.starts_with("\0priv_brand:")
+                if !is_special_init_key && obj is .Object(oid) && !(val is .Function(_)) {
                     let oidx = oid.raw.to_u64()
                     if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive && vm.heap.objects[oidx].extensible && !vm.heap.objects[oidx].has_meta {
                         let obj_shape = vm.heap.objects[oidx].shape.raw
@@ -10460,8 +10619,11 @@ priv fn run_chunk_from(
                     let dup_err = false
                     match obj {
                         .Object(oid) => {
+                            let oidx = oid.raw.to_u64()
                             if vm.heap.has_prop(oid, key) {
                                 dup_err = true
+                            } else if oidx < vm.heap.objects.len() && !vm.heap.objects[oidx].extensible {
+                                fail ExecError.JsThrow(make_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot add private member to non-extensible object"))
                             } else {
                                 vm.heap.set_prop(oid, key, val)
                             }
@@ -10486,8 +10648,11 @@ priv fn run_chunk_from(
                         }
                         .Function(fid) => {
                             let poid = vm.heap.ensure_fn_props(fid)
+                            let foidx = poid.raw.to_u64()
                             if vm.heap.has_prop(poid, key) {
                                 dup_err = true
+                            } else if foidx < vm.heap.objects.len() && !vm.heap.objects[foidx].extensible {
+                                fail ExecError.JsThrow(make_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot add private member to non-extensible object"))
                             } else {
                                 vm.heap.set_prop(poid, key, val)
                             }

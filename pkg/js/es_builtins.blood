@@ -5043,6 +5043,15 @@ priv fn call_es_native(
         }
         fail ExecError.JsThrow(make_realm_js_error(mut vm, r_global, "TypeError", "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"))
     }
+    if native_id == NAT_EVAL_SCRIPT {
+        if args.is_empty() { return .Some(.Undefined) }
+        let src = if args[0] is .Str(sid0) { vm.heap.get_str(sid0) } else { to_string_vm(mut vm, args[0], mut dom, has_dom)? }
+        let cid = try { compile_source(src, mut vm.ast, mut vm.chunks, mut vm.heap)? } catch {
+            e => fail ExecError.JsThrow(make_js_error(mut vm.heap, "SyntaxError", e.message()))
+        }
+        vm.chunks[cid.to_u64()].is_eval = false
+        return .Some(run_chunk(mut vm, cid, vm.global_lex_env, vm.global_env, mut dom, has_dom)?)
+    }
     if native_id == NAT_EVAL {
         if args.is_empty() { return .Some(.Undefined) }
         let r_global = fn_realm_global(vm, fid)
@@ -5259,7 +5268,19 @@ priv fn call_es_native(
         return .Some(.Function(bound_fid))
     }
     if native_id == NAT_FN_PROTO_TO_STRING {
-        if receiver is .Function(_) {
+        if receiver is .Function(rfid) {
+            let fidx = rfid.raw.to_u64()
+            if fidx < vm.heap.functions.len() && vm.heap.functions[fidx].alive {
+                if !vm.heap.functions[fidx].source_text.is_empty() {
+                    return .Some(.Str(vm.heap.alloc_str(vm.heap.functions[fidx].source_text.clone())))
+                }
+                if vm.heap.functions[fidx].native_id == 0u32 {
+                    let fcid = vm.heap.functions[fidx].chunk_id.to_u64()
+                    if fcid < vm.chunks.len() && !vm.chunks[fcid].source_text.is_empty() {
+                        return .Some(.Str(vm.heap.alloc_str(vm.chunks[fcid].source_text.clone())))
+                    }
+                }
+            }
             return .Some(.Str(vm.heap.alloc_str(receiver.to_display(vm.heap))))
         }
         if is_callable_proxy(vm, receiver) {
@@ -5756,8 +5777,9 @@ priv fn call_es_native(
         if native_id == NAT_REGEXP_TO_STRING {
             return .Some(.Str(vm.heap.alloc_str(Value.RegExp(rid).to_display(vm.heap))))
         }
+        let real_pua = if !args.is_empty() && args[0] is .Str(sid0) { vm.heap.str_real_unicode.contains(sid0.raw) } else { false }
         let input = if args.is_empty() { "undefined" } else { to_string_vm(mut vm, args[0], mut dom, has_dom)? }
-        return .Some(regexp_builtin_exec_spec(mut vm, rid, input, native_id == NAT_REGEXP_TEST, mut dom, has_dom)?)
+        return .Some(regexp_builtin_exec_spec(mut vm, rid, input, native_id == NAT_REGEXP_TEST, real_pua, mut dom, has_dom)?)
     }
     if native_id >= NAT_MAP_GET && native_id <= NAT_MAP_SIZE_GET {
         let .Map(mid) = receiver else {
@@ -6336,6 +6358,13 @@ priv fn eval_binary_op_vm(
             if lp is .Str(_) || rp is .Str(_) {
                 let ls = to_string_vm(mut vm, lp, mut dom, has_dom)?
                 let rs = to_string_vm(mut vm, rp, mut dom, has_dom)?
+                let is_real = (l is .Str(lsid) && vm.heap.str_real_unicode.contains(lsid.raw))
+                    || (r is .Str(rsid) && vm.heap.str_real_unicode.contains(rsid.raw))
+                    || (lp is .Str(lsid2) && vm.heap.str_real_unicode.contains(lsid2.raw))
+                    || (rp is .Str(rsid2) && vm.heap.str_real_unicode.contains(rsid2.raw))
+                if is_real {
+                    return .Str(vm.heap.alloc_str_real_unicode("$ls$rs"))
+                }
                 return .Str(vm.heap.alloc_str(concat_wtf8_str(ls, rs)))
             }
             let ln = to_numeric_vm(mut vm, lp, mut dom, has_dom)?
@@ -8108,16 +8137,17 @@ priv fn uri_hex_nibble(b: u8) -> Option<u8> {
 }
 
 priv fn uri_decode(mut vm: Vm, s: str, preserve_reserved: bool) -> str fails { ExecError } {
-    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
-    while i < s.len() {
+    while i < n {
         let b = s.byte(i)
         if b != '%' {
             out.push_byte(b)
             i += 1
             continue
         }
-        if i + 2 >= s.len() {
+        if i + 2 >= n {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "URIError", "URI malformed"))
         }
         let .Some(hi) = uri_hex_nibble(s.byte(i + 1)) else {
@@ -8126,28 +8156,31 @@ priv fn uri_decode(mut vm: Vm, s: str, preserve_reserved: bool) -> str fails { E
         let .Some(lo) = uri_hex_nibble(s.byte(i + 2)) else {
             fail ExecError.JsThrow(make_js_error(mut vm.heap, "URIError", "URI malformed"))
         }
-        let first = (hi << 4) | lo
-        if first < 128u8 {
-            if preserve_reserved && is_uri_reserved_or_hash(first) {
+        let b1 = (hi << 4) | lo
+        if b1 < 0x80u8 {
+            if preserve_reserved && is_uri_reserved_or_hash(b1) {
                 out.push_byte(s.byte(i))
                 out.push_byte(s.byte(i + 1))
                 out.push_byte(s.byte(i + 2))
             } else {
-                out.push_byte(first)
+                out.push_byte(b1)
             }
             i += 3
             continue
         }
-        let seq_len: u64 = if (first & 0xE0u8) == 0xC0u8 { 2 }
-            else if (first & 0xF0u8) == 0xE0u8 { 3 }
-            else if (first & 0xF8u8) == 0xF0u8 { 4 }
+        let need: u64 = if b1 >= 0xC2u8 && b1 <= 0xDFu8 { 2 }
+            else if b1 >= 0xE0u8 && b1 <= 0xEFu8 { 3 }
+            else if b1 >= 0xF0u8 && b1 <= 0xF4u8 { 4 }
             else {
                 fail ExecError.JsThrow(make_js_error(mut vm.heap, "URIError", "URI malformed"))
             }
-        let seq: Vec<u8> = [first]
         i += 3
-        for _ in 1..seq_len {
-            if i + 2 >= s.len() || s.byte(i) != '%' {
+        let b2 = 0u8
+        let b3 = 0u8
+        let b4 = 0u8
+        let k: u64 = 0
+        while k < need - 1 {
+            if i + 2 >= n || s.byte(i) != '%' {
                 fail ExecError.JsThrow(make_js_error(mut vm.heap, "URIError", "URI malformed"))
             }
             let .Some(h2) = uri_hex_nibble(s.byte(i + 1)) else {
@@ -8156,18 +8189,39 @@ priv fn uri_decode(mut vm: Vm, s: str, preserve_reserved: bool) -> str fails { E
             let .Some(l2) = uri_hex_nibble(s.byte(i + 2)) else {
                 fail ExecError.JsThrow(make_js_error(mut vm.heap, "URIError", "URI malformed"))
             }
-            let cont = (h2 << 4) | l2
-            if (cont & 0xC0u8) != 0x80u8 {
+            let cx = (h2 << 4) | l2
+            if (cx & 0xC0u8) != 0x80u8 {
                 fail ExecError.JsThrow(make_js_error(mut vm.heap, "URIError", "URI malformed"))
             }
-            seq.push(cont)
+            if k == 0 { b2 = cx } else if k == 1 { b3 = cx } else { b4 = cx }
             i += 3
+            k += 1
         }
-        let check = try std.text.from_utf8_slice(seq)
-        if check.is_err() {
-            fail ExecError.JsThrow(make_js_error(mut vm.heap, "URIError", "URI malformed"))
+        if need == 2 {
+            out.push_byte(b1)
+            out.push_byte(b2)
+        } else if need == 3 {
+            if b1 == 0xE0u8 && b2 < 0xA0u8 {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "URIError", "URI malformed"))
+            }
+            if b1 == 0xEDu8 && b2 >= 0xA0u8 {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "URIError", "URI malformed"))
+            }
+            out.push_byte(b1)
+            out.push_byte(b2)
+            out.push_byte(b3)
+        } else {
+            if b1 == 0xF0u8 && b2 < 0x90u8 {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "URIError", "URI malformed"))
+            }
+            if b1 == 0xF4u8 && b2 > 0x8Fu8 {
+                fail ExecError.JsThrow(make_js_error(mut vm.heap, "URIError", "URI malformed"))
+            }
+            out.push_byte(b1)
+            out.push_byte(b2)
+            out.push_byte(b3)
+            out.push_byte(b4)
         }
-        for sb in seq { out.push_byte(sb) }
     }
     let res = try out.to_str()
     match move res {
@@ -8393,7 +8447,9 @@ priv fn call_es_native_ext(
         return .Some(.Str(vm.heap.alloc_str(encoded)))
     }
     if native_id == NAT_DECODE_URI || native_id == NAT_DECODE_URI_COMP {
-        let s = if args.is_empty() { "undefined" } else { to_string_vm(mut vm, args[0], mut dom, has_dom)? }
+        let s = if args.is_empty() { "undefined" }
+            else if args[0] is .Str(sid0) { vm.heap.get_str(sid0) }
+            else { to_string_vm(mut vm, args[0], mut dom, has_dom)? }
         let decoded = uri_decode(mut vm, s, native_id == NAT_DECODE_URI)?
         return .Some(.Str(vm.heap.alloc_str(decoded)))
     }
@@ -14614,56 +14670,61 @@ priv fn expand_unicode17_prop(content: str, is_neg: bool) -> Option<str> {
         out.push("]")
         return .Some(out)
     }
-    if content == "RGI_Emoji" && !is_neg {
-        // RGI Emoji sequences: keycap, regional indicator flags, tag sequences, and emoji/modifier/ZWJ sequences
-        let e17 = "(?:[0-9#*]"
-        std.text.push_scalar(mut e17, 0xFE0Fu32)
-        std.text.push_scalar(mut e17, 0x20E3u32)
-        e17.push("|[")
-        std.text.push_scalar(mut e17, 0x00A9u32)
-        std.text.push_scalar(mut e17, 0x00AEu32)
-        e17.push("]")
-        std.text.push_scalar(mut e17, 0xFE0Fu32)
-        e17.push("|[")
-        std.text.push_scalar(mut e17, 0x1F1E6u32)
-        e17.push("-")
-        std.text.push_scalar(mut e17, 0x1F1FFu32)
-        e17.push("]{2}|")
-        std.text.push_scalar(mut e17, 0x1F3F4u32)
-        e17.push("[")
-        std.text.push_scalar(mut e17, 0xE0020u32)
-        e17.push("-")
-        std.text.push_scalar(mut e17, 0xE007Eu32)
-        e17.push("]+")
-        std.text.push_scalar(mut e17, 0xE007Fu32)
-        e17.push("|[")
-        std.text.push_scalar(mut e17, 0x203Cu32)
-        e17.push("-")
-        std.text.push_scalar(mut e17, 0x3299u32)
-        std.text.push_scalar(mut e17, 0x1F000u32)
-        e17.push("-")
-        std.text.push_scalar(mut e17, 0x1FAFFu32)
-        e17.push("](?:[")
-        std.text.push_scalar(mut e17, 0x1F3FBu32)
-        e17.push("-")
-        std.text.push_scalar(mut e17, 0x1F3FFu32)
-        std.text.push_scalar(mut e17, 0xFE0Fu32)
-        e17.push("]|")
-        std.text.push_scalar(mut e17, 0x200Du32)
-        e17.push("[")
-        std.text.push_scalar(mut e17, 0x203Cu32)
-        e17.push("-")
-        std.text.push_scalar(mut e17, 0x3299u32)
-        std.text.push_scalar(mut e17, 0x1F000u32)
-        e17.push("-")
-        std.text.push_scalar(mut e17, 0x1FAFFu32)
-        e17.push("][")
-        std.text.push_scalar(mut e17, 0x1F3FBu32)
-        e17.push("-")
-        std.text.push_scalar(mut e17, 0x1F3FFu32)
-        std.text.push_scalar(mut e17, 0xFE0Fu32)
-        e17.push("]?)*)")
-        return .Some(e17)
+    if content == "RGI_Emoji" || content == "RGI_Emoji_ZWJ_Sequence" {
+        if is_neg { return .None }
+        let base_all = "["
+        push_cp_ranges(mut base_all, [
+            (0x203Cu32, 0x3299u32), (0x1F000u32, 0x1F3FAu32), (0x1F400u32, 0x1FAFFu32),
+        ])
+        base_all.push("]")
+        let base_zwj = "["
+        push_cp_ranges(mut base_zwj, [
+            (0x203Cu32, 0x3299u32), (0x1F000u32, 0x1F3FAu32),
+            (0x1F400u32, 0x1F48Au32), (0x1F48Cu32, 0x1FAFFu32),
+        ])
+        base_zwj.push("]")
+        let mod = "["
+        push_cp_ranges(mut mod, [(0x1F3FBu32, 0x1F3FFu32)])
+        mod.push("]")
+        let vs = ""
+        std.text.push_scalar(mut vs, 0xFE0Fu32)
+        let zwj = ""
+        std.text.push_scalar(mut zwj, 0x200Du32)
+        let kiss_base = "["
+        std.text.push_scalar(mut kiss_base, 0x1F468u32)
+        std.text.push_scalar(mut kiss_base, 0x1F469u32)
+        std.text.push_scalar(mut kiss_base, 0x1F9D1u32)
+        kiss_base.push("]")
+        let heart = ""
+        std.text.push_scalar(mut heart, 0x2764u32)
+        let kiss = ""
+        std.text.push_scalar(mut kiss, 0x1F48Bu32)
+        let kiss0 = "$kiss_base$zwj$heart$vs$zwj$kiss$zwj$kiss_base"
+        let kiss_m = "$kiss_base$mod$zwj$heart$vs$zwj$kiss$zwj$kiss_base$mod"
+        let extras = "(?:$mod|$vs){0,2}"
+        let general = "$base_zwj$extras(?:$zwj$base_zwj$extras)+"
+        let zwj_pat = "(?:$general|$kiss0|$kiss_m)"
+        if content == "RGI_Emoji_ZWJ_Sequence" {
+            return .Some(zwj_pat)
+        }
+        let ri = "["
+        push_cp_ranges(mut ri, [(0x1F1E6u32, 0x1F1FFu32)])
+        ri.push("]")
+        let tag = ""
+        std.text.push_scalar(mut tag, 0x1F3F4u32)
+        tag.push("[")
+        push_cp_ranges(mut tag, [(0xE0020u32, 0xE007Fu32)])
+        tag.push("]+")
+        std.text.push_scalar(mut tag, 0xE007Fu32)
+        let keycap = "[0-9#*]${vs}?"
+        let keycap_join = ""
+        std.text.push_scalar(mut keycap_join, 0x20E3u32)
+        let copy_marks = "["
+        std.text.push_scalar(mut copy_marks, 0xA9u32)
+        std.text.push_scalar(mut copy_marks, 0xAEu32)
+        copy_marks.push("]")
+        let out = "(?:$keycap$keycap_join|$copy_marks${vs}?|$ri{2}|$tag|$mod|$base_all$extras|$zwj_pat)"
+        return .Some(out)
     }
     if content == "Emoji_Keycap_Sequence" && !is_neg {
         return .Some(expand_keycap_regex())
@@ -16325,6 +16386,9 @@ priv fn array_from_async_entry(
         // Array-like path
         let lv = get_member(mut vm, items_arg, "length", mut dom, has_dom)?
         let len = to_length_vm(mut vm, lv, mut dom, has_dom)?
+        if !is_constructor_value(vm, receiver) && len > 4294967295u64 {
+            fail ExecError.JsThrow(make_js_error(mut vm.heap, "RangeError", "Invalid array length"))
+        }
         let out_arr: Value = if is_constructor_value(vm, receiver) {
             construct_value(mut vm, receiver, [.Number(len.to_f64())], mut dom, has_dom)?
         } else {
@@ -17180,7 +17244,7 @@ priv fn in_u32_ranges_general(cp: u32, ranges: [(u32, u32)]) -> bool {
     false
 }
 
-priv fn match_fast_regexp(fast_kind: u8, pattern: str, input: str, start_byte: u64, sticky: bool) -> Option<JsRegExpMatch> {
+priv fn match_fast_regexp(fast_kind: u8, pattern: str, input: str, start_byte: u64, sticky: bool, real_pua: bool) -> Option<JsRegExpMatch> {
     let n = input.len()
     if fast_kind == 6u8 {
         let plen = pattern.len()
@@ -17348,12 +17412,17 @@ priv fn match_fast_regexp(fast_kind: u8, pattern: str, input: str, start_byte: u
         let i: u64 = 0
         while i < n {
             let b = input.byte(i)
-            let (cp, clen): (u32, u64) = if b < 0x80u8 {
+            let (cp_raw, clen): (u32, u64) = if b < 0x80u8 {
                 (b.to_u32(), 1u64)
             } else {
                 let dec = std.text.decode_char(input, i)
                 let c_u: u32 = dec.c
                 (c_u, dec.len)
+            }
+            let cp: u32 = if real_pua && cp_raw >= 0x10F000u32 && cp_raw <= 0x10F7FFu32 {
+                0xF0000u32 + (cp_raw - 0x10F000u32)
+            } else {
+                cp_raw
             }
             i += clen
             if in_u32_ranges_general(cp, rv) != want { return .None }
@@ -18126,8 +18195,13 @@ priv fn bt_run(
     .Some((cur_pos, move caps))
 }
 
-priv fn bt_match_at(pattern: str, opts: RegExpFlags, input: str, start_byte: u64, sticky: bool) -> Option<JsRegExpMatch> {
-    let parsed = try bt_parse_pattern(pattern, opts)
+priv fn bt_match_at(pattern: str, opts: RegExpFlags, input: str, start_byte: u64, sticky: bool, real_pua: bool) -> Option<JsRegExpMatch> {
+    let bt_pat = if pattern.contains("\\p{") || pattern.contains("\\P{") {
+        translate_js_regexp_pattern(pattern, opts.dot_all, opts.unicode, opts.unicode_sets, opts.ignore_case)
+    } else {
+        pattern.clone()
+    }
+    let parsed = try bt_parse_pattern(bt_pat, opts)
     let .Ok(prog) = move parsed else { return .None }
     let cps: Vec<u32> = []
     let byte_offs: Vec<u64> = []
@@ -18141,7 +18215,12 @@ priv fn bt_match_at(pattern: str, opts: RegExpFlags, input: str, start_byte: u64
         }
         byte_offs.push(bi)
         let dec = std.text.decode_char(input, bi)
-        let cp: u32 = dec.c
+        let cp_raw: u32 = dec.c
+        let cp: u32 = if real_pua && cp_raw >= 0x10F000u32 && cp_raw <= 0x10F7FFu32 {
+            0xF0000u32 + (cp_raw - 0x10F000u32)
+        } else {
+            cp_raw
+        }
         cps.push(cp)
         bi += dec.len
     }
@@ -18896,9 +18975,9 @@ priv fn exec_regexp_ascii_fast_nan(
     .Some(NanVal.from_arr(aid))
 }
 
-priv fn regexp_match_at(re: RegExp, input: str, start_byte: u64, sticky: bool) -> Option<JsRegExpMatch> {
+priv fn regexp_match_at(re: RegExp, input: str, start_byte: u64, sticky: bool, real_pua: bool) -> Option<JsRegExpMatch> {
     if re.fast_kind != 0u8 {
-        return match_fast_regexp(re.fast_kind, re.pattern, input, start_byte, sticky)
+        return match_fast_regexp(re.fast_kind, re.pattern, input, start_byte, sticky, real_pua)
     }
     if re.ascii_fast is .Some(af) {
         let is_ascii = for bi in 0..input.len() {
@@ -18912,7 +18991,7 @@ priv fn regexp_match_at(re: RegExp, input: str, start_byte: u64, sticky: bool) -
         }
     }
     if re.use_bt {
-        return bt_match_at(re.pattern, re.options, input, start_byte, sticky)
+        return bt_match_at(re.pattern, re.options, input, start_byte, sticky, real_pua)
     }
     let found: Option<regex.Captures> = match re.matcher {
         .Some(m) => m.captures_at(input, start_byte)
@@ -18939,7 +19018,7 @@ priv fn regexp_match_all(re: RegExp, input: str) -> Vec<JsRegExpMatch> {
     let pos: u64 = 0
     let n = input.len()
     loop {
-        let .Some(m) = regexp_match_at(re, input, pos, false) else { break }
+        let .Some(m) = regexp_match_at(re, input, pos, false, false) else { break }
         let (lo, hi) = if !m.spans.is_empty() && m.spans[0] is .Some(sp) { sp } else { break }
         out.push(move m)
         if hi > lo {
@@ -19564,6 +19643,7 @@ priv fn regexp_builtin_exec_spec(
     rid: RegExpId,
     input: str,
     is_test: bool,
+    real_pua: bool,
     mut dom: web_html.Arena,
     has_dom: bool,
 ) -> Value needs { Fetch } fails { ExecError } {
@@ -19750,7 +19830,7 @@ priv fn regexp_builtin_exec_spec(
         }
         return if is_test { .Bool(false) } else { .Null }
     }
-    let found = regexp_match_at(vm.heap.regexps[ridx], match_input, start_byte, is_sticky)
+    let found = regexp_match_at(vm.heap.regexps[ridx], match_input, start_byte, is_sticky, real_pua)
     let .Some(m) = move found else {
         if is_global || is_sticky {
             if !vm.heap.regexps[ridx].last_index_is_custom && vm.heap.regexps[ridx].extra_props.is_none() {
