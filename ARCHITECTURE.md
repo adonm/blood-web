@@ -54,7 +54,7 @@ Layer 5 (I/O)       browser (← all packages; caps: [.Clock, .Fs, .Stdio])
 
 ## 4. Verification, Fast WPT Harness & Swarm Workflow
 
-- **Thorn (`project.js` + `thorn/blood.js` + `thorn.lock`):** Pins Blood `0.0.24` with SHA-256 verification and untouched compiler ELF so K2 std-store manifests remain valid across Linux and macOS.
+- **Thorn (`project.js` + `thorn/blood.js` + `thorn.lock`):** Pins Blood `0.0.25` with SHA-256 verification and untouched compiler ELF so K2 std-store manifests remain valid across Linux and macOS.
 - **Zero-suppression lint gate (`thorn run -- ./scripts/dev.sh lint`):** Must remain at **0 findings** across all workspace packages (`pkg/` and `tools/`) without `blood-lint.json` suppressions. Use `./scripts/dev.sh lint-changed [base_ref]` for targeted inner-loop linting of only modified packages.
 - **Two-lane test suite (`thorn run -- ./scripts/dev.sh test`):**
   - `test-fast` (`BLOOD_TEST_VM=1`): deterministic unit tests across all 8 pure packages.
