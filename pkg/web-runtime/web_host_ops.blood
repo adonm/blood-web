@@ -56,6 +56,17 @@ priv layer WebHostLayer(
         is_construct: bool,
         new_target: js.Value,
     ) -> js.Value fails { js.ExecError } {
+        // Fast path for static NodeList.length without taking the host slot mutex.
+        if native_id == NAT_NL_LENGTH_GET {
+            if receiver is .Object(nl_oid) {
+                if vm.heap.get_own_prop(nl_oid, "\0nl_len") is .Some(.Number(nlv)) {
+                    return .Number(nlv)
+                }
+                if vm.heap.get_own_prop(nl_oid, "\0nl_nodes") is .Some(.Array(nla)) {
+                    return .Number(vm.heap.array_len(nla).to_f64())
+                }
+            }
+        }
         let (web, dom) = take_host_slot(slot)
         defer { put_host_slot(slot, move web, move dom) }
         provide { WebHostLayer(slot, has_dom) } {
@@ -207,7 +218,15 @@ priv layer WebHostLayer(
     }
 
     fn host_collect_gc_roots(vm: js.Vm, mut roots: Vec<js.Value>) {
-        let _ = vm
+        // Root VM-owned host maps that the generic safepoint GC does not walk
+        // (minor nursery collections only receive host roots + active frames).
+        vm.node_extra_props.for_each { _, oid => roots.push(.Object(oid)) }
+        vm.realm_globals.for_each { _, oid => roots.push(.Object(oid)) }
+        vm.modules.for_each { _, oid => roots.push(.Object(oid)) }
+        if vm.current_realm_global is .Some(rg) { roots.push(.Object(rg)) }
+        for ch in vm.chunks {
+            for cv in ch.consts { roots.push(cv) }
+        }
         let (web, dom) = take_host_slot(slot)
         collect_web_gc_roots(web, mut roots)
         put_host_slot(slot, move web, move dom)
@@ -1386,6 +1405,11 @@ priv fn web_get_dom_member(
                 let tag_lw = match dom.tag_of(nid) {
                     .Some(t) => std.text.ascii_lower_str(t)
                     .None => ""
+                }
+                if tag_lw == "form" {
+                    if s13_form_named_lookup(mut vm, mut web, dom, nid, prop) is .Some(named_v) {
+                        return named_v
+                    }
                 }
                 if prop == "value" && tag_lw == "textarea" {
                     let tv = dom_textarea_current_value(vm, web, dom, nid)
@@ -3372,6 +3396,18 @@ priv fn web_host_define_prop(
             let .Some(ep) = vm.node_extra_props.lookup(nid.raw) else { return }
             if key == "contentDocument" {
                 if vm.heap.get_own_prop(ep, "contentDocument") is .Some(.Object(doc_oid)) {
+                    let skip_loaded_replace = match web.iframe_docs.lookup(nid.raw) {
+                        .Some(old_d) if old_d.raw != doc_oid.raw => {
+                            let old_initial = (vm.heap.get_own_prop(old_d, "\0iframe_is_initial_about_blank") ?? .Bool(false)).is_truthy(vm.heap)
+                            let skip = !old_initial
+                            if skip {
+                                let _ = vm.heap.delete_prop(ep, "contentDocument")
+                            }
+                            skip
+                        }
+                        _ => false
+                    }
+                    if skip_loaded_replace { return }
                     if is_js_document_obj(vm, web, doc_oid) is .Some(new_doc_nid) {
                         let w_opt: Option<js.ObjId> = match web.iframe_wins.lookup(nid.raw) {
                             .Some(w) => .Some(w)
