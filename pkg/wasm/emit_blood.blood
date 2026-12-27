@@ -109,6 +109,7 @@ priv struct FuncLowerCtx {
     priv simd_op_count: u32
     priv uses_inst: bool
     priv uses_calls: bool
+    priv uses_host: bool
 }
 
 priv fn valtype_blood_name(ty: ValType, flavor: SimdFlavor) -> str {
@@ -221,6 +222,7 @@ priv fn FuncLowerCtx.new(
         simd_op_count: 0,
         uses_inst: false,
         uses_calls: false,
+        uses_host: false,
     }
 }
 
@@ -488,6 +490,7 @@ priv struct FuncMeta {
     priv uses_depth: bool
     priv can_trap: bool
     priv needs_wrap: bool
+    priv uses_host: bool
 }
 
 priv fn instr_touches_inst(ins: RawInstr) -> bool {
@@ -539,6 +542,7 @@ priv fn analyze_func_metas(m: Module) -> Vec<FuncMeta> {
         let has_call = false
         let traps = false
         let wraps = false
+        let uses_host = false
         let cs: Vec<u32> = []
         for ins in m.codes[i].instrs {
             if instr_touches_inst(ins) {
@@ -554,7 +558,11 @@ priv fn analyze_func_metas(m: Module) -> Vec<FuncMeta> {
                 .Call(fidx) => {
                     has_call = true
                     traps = true
-                    wraps = true
+                    if fidx < imported_funcs {
+                        uses_host = true
+                    } else {
+                        wraps = true
+                    }
                     cs.push(fidx)
                 },
                 .CallIndirect { .. } => {
@@ -562,6 +570,9 @@ priv fn analyze_func_metas(m: Module) -> Vec<FuncMeta> {
                     touches = true
                     traps = true
                     wraps = true
+                    if imported_funcs > 0u32 {
+                        uses_host = true
+                    }
                 },
                 _ => (),
             }
@@ -572,11 +583,12 @@ priv fn analyze_func_metas(m: Module) -> Vec<FuncMeta> {
             uses_depth: has_call,
             can_trap: traps,
             needs_wrap: wraps,
+            uses_host,
         })
         callees.push(move cs)
     }
 
-    // Fixed-point propagate `uses_inst`, `uses_depth`, and `can_trap` across direct calls.
+    // Fixed-point propagate `uses_inst`, `uses_depth`, `can_trap`, and `uses_host` across direct calls.
     let changed = true
     while changed {
         changed = false
@@ -599,9 +611,13 @@ priv fn analyze_func_metas(m: Module) -> Vec<FuncMeta> {
                             metas[i].can_trap = true
                             changed = true
                         }
+                        if metas[local_idx].uses_host && !metas[i].uses_host {
+                            metas[i].uses_host = true
+                            changed = true
+                        }
                     }
-                } else if !metas[i].uses_inst {
-                    metas[i].uses_inst = true
+                } else if !metas[i].uses_host {
+                    metas[i].uses_host = true
                     changed = true
                 }
             }
@@ -2036,54 +2052,92 @@ priv fn lower_func_body(
             .Call(fidx) => {
                 if !ctx.is_unreachable() {
                     ctx.uses_calls = true
-                    if fidx < imported_funcs {
-                        fail .Link("AOT emit: imported functions are not supported in standalone self-contained WasmAotInstance (func $fidx)")
-                    }
-                    let c_local = (fidx - imported_funcs).to_u64()
                     let c_ft = m.types[all_ftypes[fidx.to_u64()].to_u64()]
                     let args = ctx.pop_n(c_ft.params.len())?
-                    let c_meta = metas[c_local]
-                    let call_args = std.bytes.Bytes.with_capacity(64)
-                    let first = true
-                    if c_meta.uses_inst {
-                        ctx.uses_inst = true
-                        call_args.push_str("mut inst")
-                        first = false
-                    }
-                    if c_meta.uses_depth {
-                        if !first { call_args.push_str(", ") }
-                        call_args.push_str("depth + 1u32")
-                        first = false
-                    }
-                    for k in 0..args.len() {
-                        if !first { call_args.push_str(", ") }
-                        let a_expr = if c_ft.params[k].is_v128() {
-                            coerce_v128_expr(args[k], .Generic)
-                        } else {
-                            args[k].expr.clone()
+                    if fidx < imported_funcs {
+                        ctx.uses_host = true
+                        let call_args = std.bytes.Bytes.with_capacity(64)
+                        call_args.push_str("host")
+                        for k in 0..args.len() {
+                            call_args.push_str(", ")
+                            let a_expr = if c_ft.params[k].is_v128() {
+                                coerce_v128_expr(args[k], .Generic)
+                            } else {
+                                args[k].expr.clone()
+                            }
+                            call_args.push_str(a_expr)
                         }
-                        call_args.push_str(a_expr)
-                        first = false
-                    }
-                    let qmark = if c_meta.can_trap { "?" } else { "" }
-                    let call_expr = "wasm_fn_$c_local(${call_args.into_str_lossy()})$qmark"
-                    if c_ft.results.is_empty() {
-                        ctx.emit_stmt(call_expr)
-                    } else if c_ft.results.len() == 1 {
-                        let rt = c_ft.results[0]
-                        ctx.push_val(move ctx.fresh_tmp(rt, .Generic, call_expr))
+                        let call_expr = "wasm_import_$fidx(${call_args.into_str_lossy()})?"
+                        if c_ft.results.is_empty() {
+                            ctx.emit_stmt(call_expr)
+                        } else if c_ft.results.len() == 1 {
+                            let rt = c_ft.results[0]
+                            ctx.push_val(move ctx.fresh_tmp(rt, .Generic, call_expr))
+                        } else {
+                            let tid = ctx.tmp_id
+                            ctx.tmp_id += 1
+                            ctx.emit_stmt("let t$tid = $call_expr")
+                            for k in 0..c_ft.results.len() {
+                                ctx.push_val(AotVal {
+                                    expr: "t$tid.$k",
+                                    ty: c_ft.results[k],
+                                    flavor: .Generic,
+                                    mut_local: .None,
+                                    mut_slot: .None,
+                                })
+                            }
+                        }
                     } else {
-                        let tid = ctx.tmp_id
-                        ctx.tmp_id += 1
-                        ctx.emit_stmt("let t$tid = $call_expr")
-                        for k in 0..c_ft.results.len() {
-                            ctx.push_val(AotVal {
-                                expr: "t$tid.$k",
-                                ty: c_ft.results[k],
-                                flavor: .Generic,
-                                mut_local: .None,
-                                mut_slot: .None,
-                            })
+                        let c_local = (fidx - imported_funcs).to_u64()
+                        let c_meta = metas[c_local]
+                        let call_args = std.bytes.Bytes.with_capacity(64)
+                        let first = true
+                        if c_meta.uses_inst {
+                            ctx.uses_inst = true
+                            call_args.push_str("mut inst")
+                            first = false
+                        }
+                        if c_meta.uses_depth {
+                            if !first { call_args.push_str(", ") }
+                            call_args.push_str("depth + 1u32")
+                            first = false
+                        }
+                        if c_meta.uses_host {
+                            ctx.uses_host = true
+                            if !first { call_args.push_str(", ") }
+                            call_args.push_str("host")
+                            first = false
+                        }
+                        for k in 0..args.len() {
+                            if !first { call_args.push_str(", ") }
+                            let a_expr = if c_ft.params[k].is_v128() {
+                                coerce_v128_expr(args[k], .Generic)
+                            } else {
+                                args[k].expr.clone()
+                            }
+                            call_args.push_str(a_expr)
+                            first = false
+                        }
+                        let qmark = if c_meta.can_trap { "?" } else { "" }
+                        let call_expr = "wasm_fn_$c_local(${call_args.into_str_lossy()})$qmark"
+                        if c_ft.results.is_empty() {
+                            ctx.emit_stmt(call_expr)
+                        } else if c_ft.results.len() == 1 {
+                            let rt = c_ft.results[0]
+                            ctx.push_val(move ctx.fresh_tmp(rt, .Generic, call_expr))
+                        } else {
+                            let tid = ctx.tmp_id
+                            ctx.tmp_id += 1
+                            ctx.emit_stmt("let t$tid = $call_expr")
+                            for k in 0..c_ft.results.len() {
+                                ctx.push_val(AotVal {
+                                    expr: "t$tid.$k",
+                                    ty: c_ft.results[k],
+                                    flavor: .Generic,
+                                    mut_local: .None,
+                                    mut_slot: .None,
+                                })
+                            }
                         }
                     }
                 }
@@ -2096,7 +2150,12 @@ priv fn lower_func_body(
                     let c_ft = m.types[type_idx.to_u64()]
                     let args = ctx.pop_n(c_ft.params.len())?
                     let call_args = std.bytes.Bytes.with_capacity(64)
-                    call_args.push_str("mut inst, depth + 1u32, ${table_idx}u64, ${elem_idx.expr}")
+                    call_args.push_str("mut inst, depth + 1u32")
+                    if imported_funcs > 0u32 {
+                        ctx.uses_host = true
+                        call_args.push_str(", host")
+                    }
+                    call_args.push_str(", ${table_idx}u64, ${elem_idx.expr}")
                     for k in 0..args.len() {
                         call_args.push_str(", ")
                         let a_expr = if c_ft.params[k].is_v128() {
@@ -3085,13 +3144,21 @@ priv fn eval_init_expr_to_v128(expr: InitExpr, g_v128s: [V128]) -> V128 {
 /// Translates a decoded WebAssembly `Module` into a standalone 100% pure safe
 /// Blood (`caps: []`, zero `unsafe`, 0 lint findings) AOT module.
 pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails { Error } {
-    if !m.imports.is_empty() {
-        fail .Link("AOT emit: standalone WasmAotInstance requires a self-contained module without host imports")
+    for imp in m.imports {
+        if !(imp.desc is .Func(_)) {
+            fail .Link("AOT emit: imported functions are supported, but non-function import ${imp.module}.${imp.name} is not")
+        }
     }
     let imported_funcs = count_imported_funcs(m)
     let all_ftypes = all_func_type_indices(m)
     let all_globals = all_global_types(m)
     let metas = analyze_func_metas(m)
+    let imported_types: Vec<u32> = Vec.with_capacity(imported_funcs.to_u64())
+    for imp in m.imports {
+        if imp.desc is .Func(tidx) {
+            imported_types.push(tidx)
+        }
+    }
 
     let inst_name = config.instance_name
     let funcs_buf = std.bytes.Bytes.with_capacity(8192)
@@ -3144,6 +3211,11 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
             funcs_buf.push_str("depth: u32")
             first_p = false
         }
+        if meta.uses_host {
+            if !first_p { funcs_buf.push_str(", ") }
+            funcs_buf.push_str("host: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>")
+            first_p = false
+        }
         for pi in 0..ft.params.len() {
             if !first_p { funcs_buf.push_str(", ") }
             let p_used = text_uses_ident(body_str, "l$pi")
@@ -3183,10 +3255,82 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
         funcs_buf.push_str("}\n\n")
     }
 
+    // 1b. Emit parameter-bound import trampolines (`wasm_import_<idx>`)
+    for fi in 0u64..imported_types.len() {
+        let ft = m.types[imported_types[fi].to_u64()]
+        funcs_buf.push_str("priv fn wasm_import_$fi(host: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>")
+        for pi in 0u64..ft.params.len() {
+            funcs_buf.push_str(", p$pi: ${valtype_blood_name(ft.params[pi], .Generic)}")
+        }
+        funcs_buf.push_str(")${format_ret_type(ft.results)} fails { WasmTrap } {\n")
+        funcs_buf.push_str("    let hargs: [WasmVal; ${ft.params.len()}] = [")
+        for pi in 0u64..ft.params.len() {
+            if pi > 0u64 { funcs_buf.push_str(", ") }
+            let wrap = match ft.params[pi] {
+                .I32 => ".I32(p$pi)",
+                .I64 => ".I64(p$pi)",
+                .F32 => ".F32(p$pi)",
+                .F64 => ".F64(p$pi)",
+                .V128 => ".V128(p$pi)",
+                .FuncRef => ".FuncRef(if p$pi == 0xFFFF_FFFF_FFFF_FFFFu64 { .None } else { .Some(p$pi.to_u32()) })",
+                .ExternRef => ".ExternRef(if p$pi == 0xFFFF_FFFF_FFFF_FFFFu64 { .None } else { .Some(p$pi.to_u32()) })",
+            }
+            funcs_buf.push_str(wrap)
+        }
+        funcs_buf.push_str("]\n")
+        funcs_buf.push_str("    let hres = host(${fi}u32, hargs)?\n")
+        funcs_buf.push_str("    if hres.len() != ${ft.results.len()}u64 { fail .HostError }\n")
+        for ri in 0u64..ft.results.len() {
+            let bt = valtype_blood_name(ft.results[ri], .Generic)
+            let pat = match ft.results[ri] {
+                .I32 => ".I32(v)",
+                .I64 => ".I64(v)",
+                .F32 => ".F32(v)",
+                .F64 => ".F64(v)",
+                .V128 => ".V128(v)",
+                .FuncRef => ".FuncRef(opt)",
+                .ExternRef => ".ExternRef(opt)",
+            }
+            let val_expr = match ft.results[ri] {
+                .I32 | .I64 | .F32 | .F64 | .V128 => "v",
+                .FuncRef | .ExternRef => "match opt { .Some(id) => id.to_u64(), .None => 0xFFFF_FFFF_FFFF_FFFFu64 }",
+            }
+            funcs_buf.push_str("    let r$ri: $bt = match hres[$ri] {\n")
+            funcs_buf.push_str("        $pat => $val_expr,\n")
+            funcs_buf.push_str("        _ => fail .HostError,\n")
+            funcs_buf.push_str("    }\n")
+        }
+        if ft.results.is_empty() {
+            funcs_buf.push_str("    return\n")
+        } else if ft.results.len() == 1u64 {
+            funcs_buf.push_str("    return r0\n")
+        } else {
+            funcs_buf.push_str("    return (")
+            for ri in 0u64..ft.results.len() {
+                if ri > 0u64 { funcs_buf.push_str(", ") }
+                funcs_buf.push_str("r$ri")
+            }
+            funcs_buf.push_str(")\n")
+        }
+        funcs_buf.push_str("}\n\n")
+    }
+
     // 2. Emit `call_indirect` type-checked dispatchers for referenced type indices
     for tidx in used_indirect_types.keys_view() {
         let ft = m.types[tidx.to_u64()]
-        funcs_buf.push_str("priv fn wasm_call_indirect_t$tidx(mut inst: $inst_name, depth: u32, tbl_idx: u64, elem_idx: i32")
+        let any_import_match = false
+        for ifi in 0u64..imported_types.len() {
+            let ift_idx = imported_types[ifi]
+            if ift_idx == tidx || m.types[ift_idx.to_u64()] == ft {
+                any_import_match = true
+            }
+        }
+        let host_pname = if any_import_match { "host" } else { "_host" }
+        funcs_buf.push_str("priv fn wasm_call_indirect_t$tidx(mut inst: $inst_name, depth: u32")
+        if imported_funcs > 0u32 {
+            funcs_buf.push_str(", $host_pname: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>")
+        }
+        funcs_buf.push_str(", tbl_idx: u64, elem_idx: i32")
         for pi in 0..ft.params.len() {
             funcs_buf.push_str(", p$pi: ${valtype_blood_name(ft.params[pi], .Generic)}")
         }
@@ -3197,6 +3341,17 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
         funcs_buf.push_str("    let raw = inst.tables[tbl_idx][idx]\n")
         funcs_buf.push_str("    if raw == 0xFFFF_FFFF_FFFF_FFFFu64 { fail .UninitializedElement }\n")
         funcs_buf.push_str("    match raw {\n")
+        for ifi in 0u64..imported_types.len() {
+            let ift_idx = imported_types[ifi]
+            if ift_idx == tidx || m.types[ift_idx.to_u64()] == ft {
+                let cargs = std.bytes.Bytes.with_capacity(64)
+                cargs.push_str("host")
+                for pi in 0..ft.params.len() {
+                    cargs.push_str(", p$pi")
+                }
+                funcs_buf.push_str("        ${ifi}u64 => wasm_import_$ifi(${cargs.into_str_lossy()})?,\n")
+            }
+        }
         for fi in 0..m.codes.len() {
             let f_tidx = m.funcs[fi]
             if f_tidx == tidx || m.types[f_tidx.to_u64()] == ft {
@@ -3212,13 +3367,18 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
                     cargs.push_str("depth + 1u32")
                     first = false
                 }
+                if cmeta.uses_host {
+                    if !first { cargs.push_str(", ") }
+                    cargs.push_str("host")
+                    first = false
+                }
                 for pi in 0..ft.params.len() {
                     if !first { cargs.push_str(", ") }
                     cargs.push_str("p$pi")
                     first = false
                 }
                 let cq = if cmeta.can_trap { "?" } else { "" }
-                funcs_buf.push_str("        ${fi}u64 => wasm_fn_$fi(${cargs.into_str_lossy()})$cq,\n")
+                funcs_buf.push_str("        ${fi + imported_funcs.to_u64()}u64 => wasm_fn_$fi(${cargs.into_str_lossy()})$cq,\n")
             }
         }
         funcs_buf.push_str("        _ => fail .IndirectCallTypeMismatch,\n")
@@ -3226,7 +3386,7 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
         funcs_buf.push_str("}\n\n")
     }
 
-    // 3. Emit `WasmAotInstance.new()`, typed export methods, and `call_export`
+    // 3. Emit `WasmAotInstance` constructor, typed export methods, and `call_export`
     let inst_buf = std.bytes.Bytes.with_capacity(4096)
     let new_can_trap = false
     for seg in m.datas {
@@ -3235,11 +3395,24 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
     for seg in m.elems {
         if seg.mode is .Active { .. } { new_can_trap = true }
     }
+    let start_is_imported = false
+    let start_local_idx: u32 = 0u32
+    let start_needs_host = false
     if m.start is .Some(sidx) {
-        if metas[sidx.to_u64()].can_trap { new_can_trap = true }
+        if sidx < imported_funcs {
+            start_is_imported = true
+            start_needs_host = true
+            new_can_trap = true
+        } else {
+            let sl = sidx - imported_funcs
+            start_local_idx = sl
+            start_needs_host = metas[sl.to_u64()].uses_host
+            if metas[sl.to_u64()].can_trap { new_can_trap = true }
+        }
     }
+    let construct_host_name = if start_needs_host { "host" } else { "_host" }
     let new_fails = if new_can_trap { " fails { WasmTrap }" } else { "" }
-    inst_buf.push_str("pub fn $inst_name.new() -> $inst_name$new_fails {\n")
+    inst_buf.push_str("priv fn wasm_construct_$inst_name(${construct_host_name}: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>) -> $inst_name$new_fails {\n")
     if m.memories.is_empty() {
         inst_buf.push_str("    let mem: Vec<u8> = []\n")
         inst_buf.push_str("    let mem_max_pages: Option<u32> = .None\n")
@@ -3362,18 +3535,38 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
     inst_buf.push_str("        dropped_elems: move dropped_elems,\n")
     inst_buf.push_str("    }\n")
     if m.start is .Some(sidx) {
-        let smeta = metas[sidx.to_u64()]
-        let sargs = std.bytes.Bytes.with_capacity(32)
-        if smeta.uses_inst {
-            sargs.push_str("mut inst")
-            if smeta.uses_depth { sargs.push_str(", 0u32") }
-        } else if smeta.uses_depth {
-            sargs.push_str("0u32")
+        if start_is_imported {
+            inst_buf.push_str("    wasm_import_$sidx(${construct_host_name})?\n")
+        } else {
+            let sl = start_local_idx.to_u64()
+            let smeta = metas[sl]
+            let sargs = std.bytes.Bytes.with_capacity(32)
+            let first = true
+            if smeta.uses_inst {
+                sargs.push_str("mut inst")
+                first = false
+            }
+            if smeta.uses_depth {
+                if !first { sargs.push_str(", ") }
+                sargs.push_str("0u32")
+                first = false
+            }
+            if smeta.uses_host {
+                if !first { sargs.push_str(", ") }
+                sargs.push_str("${construct_host_name}")
+                first = false
+            }
+            let sq = if smeta.can_trap { "?" } else { "" }
+            inst_buf.push_str("    wasm_fn_$sl(${sargs.into_str_lossy()})$sq\n")
         }
-        let sq = if smeta.can_trap { "?" } else { "" }
-        inst_buf.push_str("    wasm_fn_$sidx(${sargs.into_str_lossy()})$sq\n")
     }
     inst_buf.push_str("    inst\n")
+    inst_buf.push_str("}\n\n")
+    inst_buf.push_str("pub fn $inst_name.new() -> $inst_name$new_fails {\n")
+    inst_buf.push_str("    wasm_construct_$inst_name(wasm_missing_import)\n")
+    inst_buf.push_str("}\n\n")
+    inst_buf.push_str("pub fn $inst_name.new_with_host(${construct_host_name}: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>) -> $inst_name$new_fails {\n")
+    inst_buf.push_str("    wasm_construct_$inst_name(${construct_host_name})\n")
     inst_buf.push_str("}\n\n")
 
     // Typed exported methods + collect export names
@@ -3388,13 +3581,25 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
             used_method_names.insert(mname.clone(), true)
             func_exports.push((exp.name.clone(), mname.clone(), exp.idx))
             let fidx = exp.idx.to_u64()
-            let ft = m.types[m.funcs[fidx].to_u64()]
-            let meta = metas[fidx]
+            let is_imp = fidx < imported_funcs.to_u64()
+            let ft = if is_imp {
+                m.types[imported_types[fidx].to_u64()]
+            } else {
+                m.types[m.funcs[(fidx - imported_funcs.to_u64())].to_u64()]
+            }
+            let meta = if is_imp {
+                FuncMeta { type_idx: 0u32, uses_inst: false, uses_depth: false, can_trap: true, needs_wrap: false, uses_host: true }
+            } else {
+                metas[(fidx - imported_funcs.to_u64())]
+            }
             let self_param = if meta.uses_inst { "mut inst: $inst_name" } else { "_inst: $inst_name" }
             let exp_fails = if meta.can_trap { " fails { WasmTrap }" } else { "" }
             inst_buf.push_str("pub fn $inst_name.$mname($self_param")
             for pi in 0..ft.params.len() {
                 inst_buf.push_str(", p$pi: ${valtype_blood_name(ft.params[pi], .Generic)}")
+            }
+            if meta.uses_host {
+                inst_buf.push_str(", host: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>")
             }
             inst_buf.push_str(")${format_ret_type(ft.results)}$exp_fails {\n")
             let cargs = std.bytes.Bytes.with_capacity(64)
@@ -3408,33 +3613,58 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
                 cargs.push_str("0u32")
                 first = false
             }
+            if meta.uses_host {
+                if !first { cargs.push_str(", ") }
+                cargs.push_str("host")
+                first = false
+            }
             for pi in 0..ft.params.len() {
                 if !first { cargs.push_str(", ") }
                 cargs.push_str("p$pi")
                 first = false
             }
+            let target = if is_imp { "wasm_import_$fidx" } else { "wasm_fn_${(fidx - imported_funcs.to_u64())}" }
             let eq = if meta.can_trap { "?" } else { "" }
-            inst_buf.push_str("    wasm_fn_$fidx(${cargs.into_str_lossy()})$eq\n")
+            inst_buf.push_str("    $target(${cargs.into_str_lossy()})$eq\n")
             inst_buf.push_str("}\n\n")
         }
     }
 
     // Generic `call_export(mut inst, name, args) -> Result<Vec<WasmVal>, WasmTrap>` dispatcher
     let dispatch_uses_inst = false
+    let dispatch_uses_host = false
     for fe in func_exports {
-        if metas[fe.2.to_u64()].uses_inst {
-            dispatch_uses_inst = true
+        if fe.2.to_u64() < imported_funcs.to_u64() {
+            dispatch_uses_host = true
+        } else {
+            let fm = metas[(fe.2.to_u64() - imported_funcs.to_u64())]
+            if fm.uses_inst { dispatch_uses_inst = true }
+            if fm.uses_host { dispatch_uses_host = true }
         }
     }
     let d_self = if dispatch_uses_inst { "mut inst: $inst_name" } else { "_inst: $inst_name" }
     let d_args = if func_exports.is_empty() { "_args: [WasmVal]" } else { "args: [WasmVal]" }
-    inst_buf.push_str("pub fn $inst_name.call_export($d_self, name: str, $d_args) -> Result<Vec<WasmVal>, WasmTrap> {\n")
+    inst_buf.push_str("pub fn $inst_name.call_export($d_self, name: str, $d_args")
+    if dispatch_uses_host {
+        inst_buf.push_str(", host: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>")
+    }
+    inst_buf.push_str(") -> Result<Vec<WasmVal>, WasmTrap> {\n")
     inst_buf.push_str("    match name {\n")
     for fe in func_exports {
         let raw_name = escape_blood_str(fe.0)
         let fidx = fe.2.to_u64()
-        let ft = m.types[m.funcs[fidx].to_u64()]
-        let meta = metas[fidx]
+        let is_imp = fidx < imported_funcs.to_u64()
+        let ft = if is_imp {
+            m.types[imported_types[fidx].to_u64()]
+        } else {
+            m.types[m.funcs[(fidx - imported_funcs.to_u64())].to_u64()]
+        }
+        let meta = if is_imp {
+            FuncMeta { type_idx: 0u32, uses_inst: false, uses_depth: false, can_trap: true, needs_wrap: false, uses_host: true }
+        } else {
+            metas[(fidx - imported_funcs.to_u64())]
+        }
+        let target = if is_imp { "wasm_import_$fidx" } else { "wasm_fn_${(fidx - imported_funcs.to_u64())}" }
         inst_buf.push_str("        \"$raw_name\" => {\n")
         inst_buf.push_str("            if args.len() != ${ft.params.len()}u64 { return .Err(.InvalidArgCount) }\n")
         for pi in 0..ft.params.len() {
@@ -3463,13 +3693,18 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
             cargs.push_str("0u32")
             first = false
         }
+        if meta.uses_host {
+            if !first { cargs.push_str(", ") }
+            cargs.push_str("host")
+            first = false
+        }
         for pi in 0..ft.params.len() {
             if !first { cargs.push_str(", ") }
             cargs.push_str("a$pi")
             first = false
         }
         if meta.can_trap {
-            inst_buf.push_str("            match try wasm_fn_$fidx(${cargs.into_str_lossy()}) {\n")
+            inst_buf.push_str("            match try $target(${cargs.into_str_lossy()}) {\n")
             inst_buf.push_str("                .Err(e) => .Err(e),\n")
             if ft.results.is_empty() {
                 inst_buf.push_str("                .Ok(_) => .Ok([]),\n")
@@ -3504,10 +3739,10 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
             inst_buf.push_str("            }\n")
         } else {
             if ft.results.is_empty() {
-                inst_buf.push_str("            wasm_fn_$fidx(${cargs.into_str_lossy()})\n")
+                inst_buf.push_str("            $target(${cargs.into_str_lossy()})\n")
                 inst_buf.push_str("            .Ok([])\n")
             } else if ft.results.len() == 1 {
-                inst_buf.push_str("            let r = wasm_fn_$fidx(${cargs.into_str_lossy()})\n")
+                inst_buf.push_str("            let r = $target(${cargs.into_str_lossy()})\n")
                 let wrap = match ft.results[0] {
                     .I32 => ".I32(r)",
                     .I64 => ".I64(r)",
@@ -3519,7 +3754,7 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
                 }
                 inst_buf.push_str("            .Ok([$wrap])\n")
             } else {
-                inst_buf.push_str("            let r = wasm_fn_$fidx(${cargs.into_str_lossy()})\n")
+                inst_buf.push_str("            let r = $target(${cargs.into_str_lossy()})\n")
                 let items = std.bytes.Bytes.with_capacity(64)
                 for ri in 0..ft.results.len() {
                     if ri > 0 { items.push_str(", ") }
@@ -3564,6 +3799,8 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
     out.push_str("    UnknownExport,\n")
     out.push_str("    InvalidArgCount,\n")
     out.push_str("    InvalidArgType,\n")
+    out.push_str("    MissingHostImport,\n")
+    out.push_str("    HostError,\n")
     out.push_str("}\n\n")
 
     out.push_str("@derive(Copy, Eq, Show)\n")
@@ -3594,6 +3831,12 @@ pub fn emit_blood_module(m: Module, config: EmitConfig) -> EmittedModule fails {
     out.push_str("    pub dropped_datas: Vec<bool>\n")
     out.push_str("    pub elem_segments: Vec<Vec<u64>>\n")
     out.push_str("    pub dropped_elems: Vec<bool>\n")
+    out.push_str("}\n\n")
+
+    out.push_str("priv fn wasm_missing_import(idx: u32, args: [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap> {\n")
+    out.push_str("    let _ = idx\n")
+    out.push_str("    let _ = args\n")
+    out.push_str("    .Err(.MissingHostImport)\n")
     out.push_str("}\n\n")
 
     emit_needed_runtime_helpers(mut out, combined_for_scan)

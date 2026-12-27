@@ -552,6 +552,230 @@ priv fn validate_simd_op(mut ctx: ValCtx, op: u16) fails { Error } {
     }
 }
 
+priv fn fused_kind_of_alu(op: u16) -> Option<u16> {
+    match op {
+        OP_I32_ADD => .Some(FUSED_I32_ADD),
+        OP_I32_SUB => .Some(FUSED_I32_SUB),
+        OP_I32_MUL => .Some(FUSED_I32_MUL),
+        OP_I32_LT_S => .Some(FUSED_I32_LT_S),
+        OP_I32_GT_S => .Some(FUSED_I32_GT_S),
+        OP_I32_LE_S => .Some(FUSED_I32_LE_S),
+        OP_I32_GE_S => .Some(FUSED_I32_GE_S),
+        OP_I32_EQ => .Some(FUSED_I32_EQ),
+        OP_I32_NE => .Some(FUSED_I32_NE),
+        OP_I64_ADD => .Some(FUSED_I64_ADD),
+        OP_I64_SUB => .Some(FUSED_I64_SUB),
+        OP_I64_MUL => .Some(FUSED_I64_MUL),
+        OP_I64_LT_S => .Some(FUSED_I64_LT_S),
+        OP_I64_GT_S => .Some(FUSED_I64_GT_S),
+        OP_I64_LE_S => .Some(FUSED_I64_LE_S),
+        OP_I64_GE_S => .Some(FUSED_I64_GE_S),
+        _ => .None,
+    }
+}
+
+priv fn fused_load_kind(op: u16) -> Option<u16> {
+    match op {
+        OP_I32_LOAD => .Some(FUSED_LOAD_I32),
+        OP_I64_LOAD => .Some(FUSED_LOAD_I64),
+        OP_F32_LOAD => .Some(FUSED_LOAD_F32),
+        OP_F64_LOAD => .Some(FUSED_LOAD_F64),
+        OP_I32_LOAD8_S => .Some(FUSED_LOAD_I32_8S),
+        OP_I32_LOAD8_U => .Some(FUSED_LOAD_I32_8U),
+        OP_I32_LOAD16_S => .Some(FUSED_LOAD_I32_16S),
+        OP_I32_LOAD16_U => .Some(FUSED_LOAD_I32_16U),
+        OP_I64_LOAD8_S => .Some(FUSED_LOAD_I64_8S),
+        OP_I64_LOAD8_U => .Some(FUSED_LOAD_I64_8U),
+        OP_I64_LOAD16_S => .Some(FUSED_LOAD_I64_16S),
+        OP_I64_LOAD16_U => .Some(FUSED_LOAD_I64_16U),
+        OP_I64_LOAD32_S => .Some(FUSED_LOAD_I64_32S),
+        OP_I64_LOAD32_U => .Some(FUSED_LOAD_I64_32U),
+        _ => .None,
+    }
+}
+
+/// Peephole-fuse validated bytecode into superinstructions and remap all branch targets.
+priv fn fuse_compiled_code(
+    move code: Vec<Instr>,
+    move br_tables: Vec<BrTableData>,
+) -> (Vec<Instr>, Vec<BrTableData>) {
+    let n = code.len()
+    if n < 2u64 {
+        return (code, br_tables)
+    }
+    let leaders: Vec<bool> = Vec.filled(n + 1u64, false)
+    leaders[0] = true
+    for i in 0u64..n {
+        let ins = code[i]
+        let next_i = i + 1u64
+        if ins.op == OP_JUMP
+            || ins.op == OP_BR_IF_Z
+            || ins.op == OP_BR
+            || ins.op == OP_BR_IF
+            || ins.op == OP_BR_TABLE
+            || ins.op == OP_RETURN
+            || ins.op == OP_UNREACHABLE
+            || ins.op == OP_CALL
+            || ins.op == OP_CALL_INDIRECT
+        {
+            if next_i <= n { leaders[next_i] = true }
+        }
+        if ins.op == OP_JUMP || ins.op == OP_BR_IF_Z || ins.op == OP_BR || ins.op == OP_BR_IF {
+            if ins.b.to_u64() <= n { leaders[ins.b.to_u64()] = true }
+        } else if ins.op == OP_BR_TABLE {
+            let ti = ins.b.to_u64()
+            if ti < br_tables.len() {
+                let tbl = br_tables[ti]
+                for t in tbl.targets {
+                    if t.pc.to_u64() <= n { leaders[t.pc.to_u64()] = true }
+                }
+                if tbl.default.pc.to_u64() <= n { leaders[tbl.default.pc.to_u64()] = true }
+            }
+        }
+    }
+
+    let out: Vec<Instr> = Vec.with_capacity(n)
+    let old_to_new: Vec<u32> = Vec.filled(n + 1u64, 0u32)
+    let i: u64 = 0
+    while i < n {
+        let ins = code[i]
+        let cur_new = out.len().to_u32()
+        old_to_new[i] = cur_new
+        let consumed: u64 = 1u64
+
+        // --- 4-instruction fusions ---
+        if i + 3u64 < n && !leaders[i + 1u64] && !leaders[i + 2u64] && !leaders[i + 3u64] {
+            // local.get s; <const>; add/sub; local.set s  -> fused local update
+            if ins.op == OP_LOCAL_GET_S
+                && code[i + 1u64].op == OP_CONST_S
+                && code[i + 3u64].op == OP_LOCAL_SET_S
+                && ins.b == code[i + 3u64].b
+            {
+                let alu_op = code[i + 2u64].op
+                if alu_op == OP_I32_ADD || alu_op == OP_I32_SUB || alu_op == OP_I64_ADD || alu_op == OP_I64_SUB {
+                    let kind = if alu_op == OP_I32_ADD { FUSED_I32_ADD }
+                        else if alu_op == OP_I32_SUB { FUSED_I32_SUB }
+                        else if alu_op == OP_I64_ADD { FUSED_I64_ADD }
+                        else { FUSED_I64_SUB }
+                    out.push(Instr { op: OP_FUSED_ADD_CONST_LOCAL, a: kind, b: ins.b, imm: code[i + 1u64].imm })
+                    consumed = 4u64
+                }
+            }
+            // local.get s1; local.get s2; alu; local.set d -> fused RR binop with local set
+            if consumed == 1u64
+                && ins.op == OP_LOCAL_GET_S
+                && code[i + 1u64].op == OP_LOCAL_GET_S
+                && code[i + 3u64].op == OP_LOCAL_SET_S
+            {
+                match fused_kind_of_alu(code[i + 2u64].op) {
+                    .Some(kind) => {
+                        let packed = code[i + 1u64].b.to_u64() | (code[i + 3u64].b.to_u64() << 32u64)
+                        out.push(Instr { op: OP_FUSED_BIN_RR_SET, a: kind, b: ins.b, imm: packed })
+                        consumed = 4u64
+                    }
+                    .None => ()
+                }
+            }
+        }
+
+        // --- 3-instruction fusions ---
+        if consumed == 1u64 && i + 2u64 < n && !leaders[i + 1u64] && !leaders[i + 2u64] {
+            // local.get s1; local.get s2; alu -> fused RR binop (pushes result)
+            if ins.op == OP_LOCAL_GET_S && code[i + 1u64].op == OP_LOCAL_GET_S {
+                match fused_kind_of_alu(code[i + 2u64].op) {
+                    .Some(kind) => {
+                        out.push(Instr { op: OP_FUSED_BIN_RR, a: kind, b: ins.b, imm: code[i + 1u64].b.to_u64() })
+                        consumed = 3u64
+                    }
+                    .None => ()
+                }
+            }
+            // local.get s; const; alu -> fused RC binop (pushes result)
+            if consumed == 1u64
+                && ins.op == OP_LOCAL_GET_S
+                && code[i + 1u64].op == OP_CONST_S
+            {
+                match fused_kind_of_alu(code[i + 2u64].op) {
+                    .Some(kind) => {
+                        out.push(Instr { op: OP_FUSED_BIN_RC, a: kind, b: ins.b, imm: code[i + 1u64].imm })
+                        consumed = 3u64
+                    }
+                    .None => ()
+                }
+            }
+        }
+
+        // --- 2-instruction fusions ---
+        if consumed == 1u64 && i + 1u64 < n && !leaders[i + 1u64] {
+            if ins.op == OP_LOCAL_GET_S {
+                match fused_load_kind(code[i + 1u64].op) {
+                    .Some(subkind) => {
+                        let lin = code[i + 1u64]
+                        let packed_a = ((subkind << 8u16) | (lin.a & 0xFFu16))
+                        out.push(Instr { op: OP_FUSED_LOAD_LOCAL, a: packed_a, b: ins.b, imm: lin.b.to_u64() })
+                        consumed = 2u64
+                    }
+                    .None => ()
+                }
+            }
+            if consumed == 1u64 && ins.op == OP_LOCAL_GET_S && code[i + 1u64].op == OP_V128_LOAD {
+                let lin = code[i + 1u64]
+                out.push(Instr { op: OP_FUSED_V128_LOAD_LOCAL, a: lin.a, b: ins.b, imm: lin.b.to_u64() })
+                consumed = 2u64
+            }
+        }
+
+        if consumed == 1u64 {
+            out.push(ins)
+        } else {
+            for j in 1u64..consumed {
+                old_to_new[i + j] = cur_new
+            }
+        }
+        i += consumed
+    }
+    old_to_new[n] = out.len().to_u32()
+
+    // Remap all branch targets.
+    for oi in 0u64..out.len() {
+        let ins = out[oi]
+        if ins.op == OP_JUMP || ins.op == OP_BR_IF_Z {
+            if ins.b.to_u64() <= n {
+                ins.b = old_to_new[ins.b.to_u64()]
+            }
+            out[oi] = ins
+        } else if ins.op == OP_BR || ins.op == OP_BR_IF {
+            if ins.b.to_u64() <= n {
+                let bt = BrTarget.unpack(ins.b, ins.imm)
+                let npc = old_to_new[bt.pc.to_u64()]
+                ins.b = npc
+                let nbt = BrTarget {
+                    pc: npc
+                    scalar_depth: bt.scalar_depth
+                    v128_depth: bt.v128_depth
+                    scalar_arity: bt.scalar_arity
+                    v128_arity: bt.v128_arity
+                }
+                ins.imm = nbt.pack_imm()
+            }
+            out[oi] = ins
+        }
+    }
+    for ti in 0u64..br_tables.len() {
+        let tbl = br_tables[ti]
+        let new_targets: Vec<BrTarget> = Vec.with_capacity(tbl.targets.len())
+        for t in tbl.targets {
+            let nt = t
+            if t.pc.to_u64() <= n { nt.pc = old_to_new[t.pc.to_u64()] }
+            new_targets.push(nt)
+        }
+        let def = tbl.default
+        if def.pc.to_u64() <= n { def.pc = old_to_new[def.pc.to_u64()] }
+        br_tables[ti] = BrTableData { targets: move new_targets, default: def }
+    }
+    (out, br_tables)
+}
+
 priv fn validate_and_compile_func(
     type_idx: u32,
     body: RawFuncBody,
@@ -1356,6 +1580,7 @@ priv fn validate_and_compile_func(
     }
 
     let (res_s, res_v) = count_valtypes(ft.results)
+    let (fused_code, fused_br_tables) = fuse_compiled_code(move ctx.code, move ctx.br_tables)
     CompiledFunc {
         type_idx,
         param_scalar_count,
@@ -1366,8 +1591,8 @@ priv fn validate_and_compile_func(
         result_v128_count: res_v,
         max_scalar_stack: ctx.max_scalar_stack + 4,
         max_v128_stack: ctx.max_v128_stack + 4,
-        code: move ctx.code,
-        br_tables: move ctx.br_tables,
+        code: move fused_code,
+        br_tables: move fused_br_tables,
         v128_consts: move ctx.v128_consts,
     }
 }

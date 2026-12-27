@@ -377,6 +377,25 @@ priv fn build_fib_wasm() -> Vec<u8> {
     b.finish()
 }
 
+/// Imported host functions `env.bias(i32)->i32` and `env.add(i32,i32)->i32`:
+/// exported `calc(x, y) = add(bias(x), y)`.
+priv fn build_import_math_wasm() -> Vec<u8> {
+    let b = WasmBuilder.new()
+    let t_un = b.add_type([.I32], [.I32])
+    let t_bin = b.add_type([.I32, .I32], [.I32])
+    b.add_import_func("env", "bias", t_un)
+    b.add_import_func("env", "add", t_bin)
+    let body: Vec<u8> = [
+        0x20, 0x00, // local.get 0
+        0x10, 0x00, // call 0 (import env.bias)
+        0x20, 0x01, // local.get 1
+        0x10, 0x01, // call 1 (import env.add)
+    ]
+    let f = b.add_func(t_bin, [], body)
+    b.add_export("calc", 0x00, f + 2u32)
+    b.finish()
+}
+
 /// Iterative `sum(n: i64) -> i64`: sum_{i=1..=n} i
 priv fn build_sum_i64_wasm() -> Vec<u8> {
     let b = WasmBuilder.new()
@@ -1660,6 +1679,42 @@ test "Wasm -> Pure Safe Blood emitter invariants (caps:[], zero unsafe, std.simd
     assert (try emit_blood_from_bytes([0x00, 0x62, 0x61, 0x64, 0x01, 0x00, 0x00, 0x00], EmitConfig {})) is .Err(.Decode(_))
 }
 
+test "Wasm AOT imported host functions emit parameter-bound trampolines (caps:[], zero unsafe)" {
+    let bytes = build_import_math_wasm()
+    let cm = compile(bytes)?
+    assert cm.imported_func_count == 2u32
+    let em = emit_blood_from_bytes(bytes, EmitConfig { package_name: "wasm_imp", namespace_name: "wasm_imp" })?
+    assert em.manifest.contains("caps: []")
+    assert !em.source.contains("unsafe")
+    assert em.source.contains("wasm_import_0")
+    assert em.source.contains("wasm_import_1")
+    assert em.source.contains("new_with_host")
+    assert em.source.contains("priv fn wasm_import_0(host: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>")
+    assert em.source.contains("priv fn wasm_import_1(host: fn(u32, [WasmVal]) -> Result<Vec<WasmVal>, WasmTrap>, p0: i32, p1: i32)")
+    assert em.source.contains("priv fn wasm_construct_WasmAotInstance(")
+    // Interpreter parity with callback host imports.
+    let store = Store.new()
+    let imports: Vec<HostImport> = [
+        HostImport.func("env", "bias", [.I32], [.I32], host_bias),
+        HostImport.func("env", "add", [.I32, .I32], [.I32], host_add),
+    ]
+    let inst = instantiate_with_host(mut store, move compile(bytes)?, move imports) { _, _, _ => .Err(.Host("unused")) }?
+    assert inst.call(mut store, "calc", [.I32(10), .I32(5)])? == [.I32(18)]
+}
+
+priv fn host_bias(mut store: Store, args: [Val]) -> Result<Vec<Val>, Error> {
+    let _ = store
+    let .I32(x) = args[0] else { return .Err(.Host("bad arg")) }
+    .Ok([.I32(x + 3i32)])
+}
+
+priv fn host_add(mut store: Store, args: [Val]) -> Result<Vec<Val>, Error> {
+    let _ = store
+    let .I32(a) = args[0] else { return .Err(.Host("bad arg")) }
+    let .I32(b) = args[1] else { return .Err(.Host("bad arg")) }
+    .Ok([.I32(a + b)])
+}
+
 // ---------------------------------------------------------------------------
 // Native verification helpers (`test_caps: [.Fs, .Process, .Env, .Stdio]`)
 // ---------------------------------------------------------------------------
@@ -2154,3 +2209,92 @@ pub fn main() -> u8 {
     assert ti_sort_ns > aot_sort_ns * 10u64
     }
 }
+
+@tag("slow-aot")
+test "Wasm AOT imported host functions live check, 0-lint & runtime parity" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+    let pid = std.sys.Process.pid()
+    let stamp = std.perf.now_ns()
+    let run_dir = "/tmp/opencode/wasm-aot-import-$pid-$stamp"
+    let db_dir = "$run_dir/blood-db"
+    std.sys.Fs.make_dir_all(run_dir)?
+    std.sys.Fs.make_dir_all(db_dir)?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(run_dir)
+    }
+
+    let em = emit_blood_from_bytes(build_import_math_wasm(), EmitConfig { package_name: "wasm_imp", namespace_name: "wasm_imp" })?
+    aot_test_write_file(std.path.join(run_dir, "workspace.blood"), "Workspace {\n    members: [\"pkg/*\"]\n}\n")?
+    aot_test_write_pkg(run_dir, em)?
+
+    let runner_dir = std.path.join(run_dir, "pkg/runner")
+    std.sys.Fs.make_dir_all(runner_dir)?
+    let runner_manifest = """
+Package {
+    name: "runner"
+    version: "0.1.0"
+    entry: "runner.main"
+    caps: []
+    deps: [
+        Dep { name: "wasm_imp" }
+    ]
+}
+"""
+    let runner_src = """
+namespace runner
+
+priv fn host_dispatch(idx: u32, args: [wasm_imp.WasmVal]) -> Result<Vec<wasm_imp.WasmVal>, wasm_imp.WasmTrap> {
+    if idx == 0u32 {
+        let .I32(x) = args[0] else { return .Err(.HostError) }
+        .Ok([.I32(x + 3i32)])
+    } else if idx == 1u32 {
+        let .I32(a) = args[0] else { return .Err(.HostError) }
+        let .I32(b) = args[1] else { return .Err(.HostError) }
+        .Ok([.I32(a + b)])
+    } else {
+        .Err(.MissingHostImport)
+    }
+}
+
+pub fn main() -> u8 {
+    let inst = wasm_imp.WasmAotInstance.new_with_host(host_dispatch)
+    let r1 = match try inst.calc(10i32, 5i32, host_dispatch) {
+        .Ok(v) => v,
+        .Err(_) => return 11u8,
+    }
+    if r1 != 18i32 { return 12u8 }
+    let r2 = match inst.call_export("calc", [.I32(20i32), .I32(7i32)], host_dispatch) {
+        .Ok(v) => v,
+        .Err(_) => return 13u8,
+    }
+    if r2 != [.I32(30i32)] { return 14u8 }
+    0u8
+}
+"""
+    aot_test_write_file(std.path.join(runner_dir, "package.blood"), runner_manifest)?
+    aot_test_write_file(std.path.join(runner_dir, "main.blood"), runner_src)?
+
+    let check_out = aot_test_run_cmd("blood", ["check", "--all-errors", "pkg/wasm_imp"], run_dir, db_dir)?
+    if aot_test_exit_code(check_out.status) != 0u8 {
+        aot_test_log("wasm_imp check failed:\n${check_out.stdout}\n${check_out.stderr}")
+        assert false
+    }
+    let lint_out = aot_test_run_cmd("blood", ["lint", "pkg/wasm_imp"], run_dir, db_dir)?
+    if aot_test_exit_code(lint_out.status) != 0u8 || !lint_out.stdout.contains("0 lint findings") {
+        aot_test_log("wasm_imp lint failed:\n${lint_out.stdout}\n${lint_out.stderr}")
+        assert false
+    }
+    let bin_path = std.path.join(run_dir, "wasm_imp_runner")
+    let build_out = aot_test_run_cmd("blood", ["build", "pkg/runner", "--dev", "-o", bin_path.clone()], run_dir, db_dir)?
+    if aot_test_exit_code(build_out.status) != 0u8 {
+        aot_test_log("wasm_imp build failed:\n${build_out.stdout}\n${build_out.stderr}")
+        assert false
+    }
+    let run_out = aot_test_run_cmd(bin_path, [], run_dir, db_dir)?
+    if aot_test_exit_code(run_out.status) != 0u8 {
+        aot_test_log("wasm_imp runner failed (code ${aot_test_exit_code(run_out.status)}):\n${run_out.stdout}\n${run_out.stderr}")
+        assert false
+    }
+    }
+}
+
