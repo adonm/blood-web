@@ -4702,20 +4702,22 @@ priv fn exec_fallible_op(
             if dst is .Object(dst_oid) {
                 match src {
                     .Object(src_oid) => {
-                        let keys = vm.heap.object_keys(src_oid)
-                        for k in keys {
-                            let v = lookup_object_prop_with_accessors(mut vm, src_oid, src, k)?
-                            vm.heap.set_prop(dst_oid, k, v)
-                        }
-                        for sid in vm.heap.object_own_prop_symbols(src_oid) {
-                            let sk = "\0sym:${sid.raw}"
-                            let is_enum = match vm.heap.get_prop_meta(src_oid, sk) {
-                                .Some(m) => m.enumerable
-                                .None => true
+                        if !vm.heap.try_bulk_spread_plain(dst_oid, src_oid, false) {
+                            let keys = vm.heap.object_keys(src_oid)
+                            for k in keys {
+                                let v = lookup_object_prop_with_accessors(mut vm, src_oid, src, k)?
+                                vm.heap.set_prop(dst_oid, k, v)
                             }
-                            if is_enum {
-                                let v = lookup_object_prop_with_accessors(mut vm, src_oid, src, sk)?
-                                vm.heap.set_prop(dst_oid, sk, v)
+                            for sid in vm.heap.object_own_prop_symbols(src_oid) {
+                                let sk = "\0sym:${sid.raw}"
+                                let is_enum = match vm.heap.get_prop_meta(src_oid, sk) {
+                                    .Some(m) => m.enumerable
+                                    .None => true
+                                }
+                                if is_enum {
+                                    let v = lookup_object_prop_with_accessors(mut vm, src_oid, src, sk)?
+                                    vm.heap.set_prop(dst_oid, sk, v)
+                                }
                             }
                         }
                     }
@@ -11225,22 +11227,6 @@ priv fn clamp_slice_index(n: f64, len: i64) -> u64 {
     else { resolved.to_u64() }
 }
 
-priv fn js_sort_is_greater(
-    mut vm: Vm,
-    a: Value,
-    b: Value,
-    cmp_fn: Option<Value>,
-) -> bool needs { HostBridge } fails { ExecError } {
-    if cmp_fn is .Some(cb) {
-        let res = invoke_value(mut vm, cb, .Undefined, [a, b])?
-        let n = to_number_vm(mut vm, res)?
-        return !std.f64.is_nan(n) && n > 0.0
-    }
-    let sa = to_string_vm(mut vm, a)?
-    let sb = to_string_vm(mut vm, b)?
-    std.text.cmp(sa, sb) == .Greater
-}
-
 priv fn flatten_array_into(
     mut vm: Vm,
     aid: ArrId,
@@ -11392,49 +11378,59 @@ priv fn call_array_method(
             return .Array(aid)
         }
         let len = vm.heap.array_len(aid)
-        let defined: Vec<Value> = []
+        let is_plain_dense = vm.heap.arrays[idx].extra_props.is_none()
+            && vm.heap.arrays[idx].custom_proto.is_none()
+            && vm.heap.arrays[idx].proto_proxy.is_none()
+            && vm.heap.arrays[idx].proto_val.is_none()
+            && !vm.heap.arrays[idx].proto_is_null
+            && vm.heap.arrays[idx].virtual_len.is_none()
+            && vm.heap.arrays[idx].sparse.is_none()
+            && !vm.heap.array_proto_has_indices
+            && len == vm.heap.arrays[idx].items.len()
+        let defined: Vec<Value> = Vec.with_capacity(len)
         let undef_count: u64 = 0
-        for k in 0..len {
-            tick(mut vm)?
-            let key_v = Value.Number(k.to_f64())
-            if eval_in_op(mut vm, key_v, .Array(aid))? {
-                let item = get_index(mut vm, .Array(aid), key_v)?
-                if item is .Undefined {
-                    undef_count += 1
-                } else {
-                    defined.push(item)
-                }
-            }
-        }
-        let n = defined.len()
-        let width: u64 = 1
-        while width < n {
-            let next: Vec<Value> = Vec.with_capacity(n)
-            let left: u64 = 0
-            while left < n {
-                let mid = std.num.min(left + width, n)
-                let right = std.num.min(left + width * 2, n)
-                let i = left
-                let j = mid
-                while i < mid && j < right {
-                    tick(mut vm)?
-                    if js_sort_is_greater(mut vm, defined[i], defined[j], cmp_fn)? {
-                        next.push(defined[j])
-                        j += 1
+        if is_plain_dense {
+            for k in 0..len {
+                let it = vm.heap.arrays[idx].items[k]
+                if !it.is_uninit() {
+                    if it.is_undef() {
+                        undef_count += 1
                     } else {
-                        next.push(defined[i])
-                        i += 1
+                        defined.push(it.to_value())
                     }
                 }
-                while i < mid { next.push(defined[i]); i += 1 }
-                while j < right { next.push(defined[j]); j += 1 }
-                left += width * 2
             }
-            defined = move next
-            width *= 2
+        } else {
+            for k in 0..len {
+                tick(mut vm)?
+                let key_v = Value.Number(k.to_f64())
+                if eval_in_op(mut vm, key_v, .Array(aid))? {
+                    let item = get_index(mut vm, .Array(aid), key_v)?
+                    if item is .Undefined {
+                        undef_count += 1
+                    } else {
+                        defined.push(item)
+                    }
+                }
+            }
         }
+        js_stable_sort_values(mut vm, mut defined, cmp_fn)?
         for _ in 0..undef_count { defined.push(.Undefined) }
         let item_count = defined.len()
+        if is_plain_dense
+            && vm.heap.arrays[idx].extra_props.is_none()
+            && vm.heap.arrays[idx].virtual_len.is_none()
+            && vm.heap.arrays[idx].sparse.is_none()
+            && item_count == len
+            && len == vm.heap.arrays[idx].items.len()
+        {
+            for j in 0..item_count {
+                let nv = defined[j].to_nan()
+                vm.heap.write_barrier_arr_nan(idx, nv)
+                vm.heap.arrays[idx].items[j] = nv
+            }
+            return .Array(aid)
+        }
         for j in 0..item_count {
             let ok = set_index(mut vm, .Array(aid), .Number(j.to_f64()), defined[j])?
             if !ok {
@@ -12633,6 +12629,36 @@ priv fn call_native(
                                     }
                                     let i: u64 = 0
                                     let fell_back = false
+                                    if ensure_reg_chunk(mut vm, cb_cid) && vm.reg_chunks[cb_cid].cb_fast.is_some() {
+                                        let recv_raw = receiver.to_nan().raw
+                                        while i < len {
+                                            if i >= vm.heap.arrays[aidx].items.len() || vm.heap.arrays[aidx].extra_props.is_some() {
+                                                fell_back = true
+                                                break
+                                            }
+                                            let item_n = vm.heap.arrays[aidx].items[i]
+                                            if item_n.is_uninit() {
+                                                fell_back = true
+                                                break
+                                            }
+                                            let idx_raw = if i <= 2147483647u64 { NanVal.from_smi(i.to_i32()).raw } else { NanVal.from_f64_raw(i.to_f64()).raw }
+                                            if cb_fast_call(mut vm, cb_cid, cb_env, item_n.raw, idx_raw, recv_raw, NAN_UNDEF.raw, 3u8)? is .Some(mn) {
+                                                if i < vm.heap.arrays[oidx].items.len() {
+                                                    vm.heap.write_barrier_arr_nan(oidx, mn)
+                                                    vm.heap.arrays[oidx].items[i] = mn
+                                                } else {
+                                                    vm.heap.array_set(out_aid, i, mn.to_value())
+                                                }
+                                                i += 1
+                                            } else {
+                                                fell_back = true
+                                                break
+                                            }
+                                        }
+                                        if !fell_back { return out_val }
+                                        ins = vm.instructions
+                                    }
+                                    fell_back = false
                                     while i < len {
                                         if i >= vm.heap.arrays[aidx].items.len() || vm.heap.arrays[aidx].extra_props.is_some() {
                                             vm.instructions = ins
@@ -12795,6 +12821,43 @@ priv fn call_native(
                                     }
                                     let i: u64 = 0
                                     let fell_back = false
+                                    if ensure_reg_chunk(mut vm, cb_cid) && vm.reg_chunks[cb_cid].cb_fast.is_some() {
+                                        let cap_hint = std.num.min(len, std.num.max(16u64, len / 2u64))
+                                        vm.heap.arrays[oidx].items.reserve(cap_hint)
+                                        let recv_raw = receiver.to_nan().raw
+                                        while i < len {
+                                            if i >= vm.heap.arrays[aidx].items.len() || vm.heap.arrays[aidx].extra_props.is_some() {
+                                                fell_back = true
+                                                break
+                                            }
+                                            let item_n = vm.heap.arrays[aidx].items[i]
+                                            if item_n.is_uninit() {
+                                                fell_back = true
+                                                break
+                                            }
+                                            let idx_raw = if i <= 2147483647u64 { NanVal.from_smi(i.to_i32()).raw } else { NanVal.from_f64_raw(i.to_f64()).raw }
+                                            if cb_fast_call(mut vm, cb_cid, cb_env, item_n.raw, idx_raw, recv_raw, NAN_UNDEF.raw, 3u8)? is .Some(keep_n) {
+                                                let keep_truthy = if keep_n.is_bool() {
+                                                    keep_n.raw == NAN_TRUE.raw
+                                                } else if keep_n.is_smi() {
+                                                    keep_n.as_smi() != 0i32
+                                                } else {
+                                                    fast_is_truthy(keep_n.to_value(), vm.heap)
+                                                }
+                                                if keep_truthy {
+                                                    vm.heap.write_barrier_arr_nan(oidx, item_n)
+                                                    vm.heap.arrays[oidx].items.push(item_n)
+                                                }
+                                                i += 1
+                                            } else {
+                                                fell_back = true
+                                                break
+                                            }
+                                        }
+                                        if !fell_back { return out_val }
+                                        ins = vm.instructions
+                                    }
+                                    fell_back = false
                                     while i < len {
                                         if i >= vm.heap.arrays[aidx].items.len() || vm.heap.arrays[aidx].extra_props.is_some() {
                                             vm.instructions = ins
@@ -12963,6 +13026,33 @@ priv fn call_native(
                                 }
                             }
                             let fell_back = false
+                            if ensure_reg_chunk(mut vm, cb_cid) && vm.reg_chunks[cb_cid].cb_fast.is_some() {
+                                let recv_raw = receiver.to_nan().raw
+                                let acc_n = acc.to_nan()
+                                while k < len {
+                                    if k >= vm.heap.arrays[aidx].items.len() || vm.heap.arrays[aidx].extra_props.is_some() {
+                                        fell_back = true
+                                        break
+                                    }
+                                    let item_n = vm.heap.arrays[aidx].items[k]
+                                    if item_n.is_uninit() {
+                                        fell_back = true
+                                        break
+                                    }
+                                    let idx_raw = if k <= 2147483647u64 { NanVal.from_smi(k.to_i32()).raw } else { NanVal.from_f64_raw(k.to_f64()).raw }
+                                    if cb_fast_call(mut vm, cb_cid, cb_env, acc_n.raw, item_n.raw, idx_raw, recv_raw, 4u8)? is .Some(next_n) {
+                                        acc_n = next_n
+                                        k += 1
+                                    } else {
+                                        fell_back = true
+                                        break
+                                    }
+                                }
+                                acc = acc_n.to_value()
+                                if !fell_back { return acc }
+                                ins = vm.instructions
+                            }
+                            fell_back = false
                             while k < len {
                                 if k >= vm.heap.arrays[aidx].items.len() || vm.heap.arrays[aidx].extra_props.is_some() {
                                     vm.instructions = ins
@@ -13202,16 +13292,18 @@ priv fn call_native(
                 }
                 let oidx = oid.raw.to_u64()
                 if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive && !vm.heap.objects[oidx].has_meta {
-                    vm.heap.ensure_shape_enum_keys(vm.heap.objects[oidx].shape)
-                    let sidx = vm.heap.objects[oidx].shape.raw.to_u64()
-                    if sidx < vm.heap.shapes.len() {
-                        let nkeys = vm.heap.shapes[sidx].enum_keys.len()
-                        let items: Vec<Value> = Vec.with_capacity(nkeys)
-                        for ki in 0u64..nkeys {
-                            let ks = vm.heap.shapes[sidx].enum_keys[ki].clone()
-                            items.push(.Str(vm.heap.alloc_str(ks)))
+                    let shp = vm.heap.objects[oidx].shape
+                    if shp != DICT_SHAPE {
+                        vm.heap.ensure_shape_enum_cache(shp)
+                        let sidx = shp.raw.to_u64()
+                        if sidx < vm.heap.shapes.len() {
+                            let nkeys = vm.heap.shapes[sidx].enum_str_ids.len()
+                            let items: Vec<Value> = Vec.with_capacity(nkeys)
+                            for ki in 0u64..nkeys {
+                                items.push(.Str(vm.heap.shapes[sidx].enum_str_ids[ki]))
+                            }
+                            return .Array(vm.heap.alloc_array_with(move items))
                         }
-                        return .Array(vm.heap.alloc_array_with(move items))
                     }
                 }
                 let keys = vm.heap.object_keys(oid)
@@ -13446,25 +13538,32 @@ priv fn call_native(
                     }
                 }
             } else if src is .Object(soid) {
-                let keys = vm.heap.object_keys(soid)
-                for k in keys {
-                    let v = lookup_object_prop_with_accessors(mut vm, soid, src, k)?
-                    let ok = set_member(mut vm, target, k, v)?
-                    if !ok {
-                        fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property '$k'"))
-                    }
+                let fast_done = if target is .Object(toid) {
+                    vm.heap.try_bulk_spread_plain(toid, soid, true)
+                } else {
+                    false
                 }
-                for sid in vm.heap.object_own_prop_symbols(soid) {
-                    let sk = "\0sym:${sid.raw}"
-                    let is_enum = match vm.heap.get_prop_meta(soid, sk) {
-                        .Some(m) => m.enumerable
-                        .None => true
-                    }
-                    if is_enum {
-                        let v = lookup_object_prop_with_accessors(mut vm, soid, src, sk)?
-                        let ok = set_member(mut vm, target, sk, v)?
+                if !fast_done {
+                    let keys = vm.heap.object_keys(soid)
+                    for k in keys {
+                        let v = lookup_object_prop_with_accessors(mut vm, soid, src, k)?
+                        let ok = set_member(mut vm, target, k, v)?
                         if !ok {
-                            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property"))
+                            fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property '$k'"))
+                        }
+                    }
+                    for sid in vm.heap.object_own_prop_symbols(soid) {
+                        let sk = "\0sym:${sid.raw}"
+                        let is_enum = match vm.heap.get_prop_meta(soid, sk) {
+                            .Some(m) => m.enumerable
+                            .None => true
+                        }
+                        if is_enum {
+                            let v = lookup_object_prop_with_accessors(mut vm, soid, src, sk)?
+                            let ok = set_member(mut vm, target, sk, v)?
+                            if !ok {
+                                fail ExecError.JsThrow(make_js_error(mut vm.heap, "TypeError", "Cannot assign to read only property"))
+                            }
                         }
                     }
                 }
