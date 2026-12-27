@@ -1625,7 +1625,7 @@ priv fn s20_parse_css_translate_xy(raw: str, w: f64, h: f64) -> (f64, f64) {
     (dx, dy)
 }
 
-priv fn dom_element_from_point(mut vm: js.Vm, mut web: WebState, dom: html.Arena, x: f64, y: f64) -> js.Value {
+priv fn dom_hittest_flat_deepest(mut vm: js.Vm, mut web: WebState, dom: html.Arena, x: f64, y: f64) -> Option<html.NodeId> {
     let aid = dom_ensure_layout_box_cache(mut vm, mut web, dom)
     let rules = collect_document_css_rules(vm, web, dom)
     let best: Option<html.NodeId> = .None
@@ -1634,7 +1634,7 @@ priv fn dom_element_from_point(mut vm: js.Vm, mut web: WebState, dom: html.Arena
     let best_order: i64 = -1_000_000_000
     let best_depth: u64 = 0
     dom_hittest_walk(
-        vm, web, dom, html.ROOT_NODE, aid, rules, x, y, 0,
+        mut vm, mut web, dom, html.ROOT_NODE, aid, rules, x, y, 0,
         mut best, mut best_layer, mut best_z, mut best_order, mut best_depth,
     )
     match best {
@@ -1659,17 +1659,73 @@ priv fn dom_element_from_point(mut vm: js.Vm, mut web: WebState, dom: html.Arena
                     }
                 }
                 if svg_hit is .Some(sh) {
-                    return .DomNode(node_to_host(sh))
+                    return .Some(sh)
                 }
             }
-            .DomNode(node_to_host(nid))
+            .Some(nid)
+        }
+        .None => .None
+    }
+}
+
+priv fn dom_element_from_point(mut vm: js.Vm, mut web: WebState, dom: html.Arena, x: f64, y: f64) -> js.Value {
+    match dom_hittest_flat_deepest(mut vm, mut web, dom, x, y) {
+        .Some(nid) => {
+            let ret = s12_retarget_against(vm, web, dom, nid, html.ROOT_NODE)
+            .DomNode(node_to_host(ret))
         }
         .None => .Null
     }
 }
 
+priv fn dom_elements_from_point_for_root(
+    mut vm: js.Vm, mut web: WebState,
+    dom: html.Arena,
+    root_nid: html.NodeId,
+    x: f64,
+    y: f64,
+) -> Vec<html.NodeId> {
+    let out: Vec<html.NodeId> = []
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || x < 0.0 || y < 0.0 || x >= web.viewport_width || y >= web.viewport_height {
+        return out
+    }
+    let .Some(deepest) = dom_hittest_flat_deepest(mut vm, mut web, dom, x, y) else {
+        return out
+    }
+    let cur: Option<html.NodeId> = .Some(deepest)
+    let guard: u32 = 0
+    while cur is .Some(cn) && guard < 256 {
+        guard += 1
+        if cn.index() >= dom.nodes.len() { break }
+        let is_non_deepest_slot = cn != deepest && dom.tag_of(cn) == .Some("slot") && hc_element_is_html(dom, cn)
+        if !is_non_deepest_slot && dom.nodes[cn.index()].kind is .Element(_) {
+            let ret = s12_retarget_against(vm, web, dom, cn, root_nid)
+            if ret.index() < dom.nodes.len() && dom.nodes[ret.index()].kind is .Element(_) {
+                if !out.contains(ret) {
+                    out.push(ret)
+                }
+            }
+        }
+        // Walk up the flat tree: assigned slot -> parent -> ShadowRoot -> host
+        if dom_assigned_slot_for(vm, web, dom, cn) is .Some(slot_nid) {
+            cur = .Some(slot_nid)
+        } else if dom.nodes[cn.index()].parent is .Some(p) {
+            if dom_is_shadow_root_in(vm, web, dom, p) {
+                cur = dom_shadow_host_of(vm, web, dom, p)
+            } else {
+                cur = .Some(p)
+            }
+        } else if dom_is_shadow_root_in(vm, web, dom, cn) {
+            cur = dom_shadow_host_of(vm, web, dom, cn)
+        } else {
+            cur = .None
+        }
+    }
+    out
+}
+
 priv fn dom_hittest_walk(
-    vm: js.Vm, web: WebState,
+    mut vm: js.Vm, mut web: WebState,
     dom: html.Arena,
     nid: html.NodeId,
     box_aid: js.ArrId,
@@ -1686,20 +1742,76 @@ priv fn dom_hittest_walk(
     if nid.index() >= dom.nodes.len() { return }
     let is_el = dom.nodes[nid.index()].kind is .Element(_)
     let is_flex = false
+    let is_slot = is_el && dom.tag_of(nid) == .Some("slot") && hc_element_is_html(dom, nid)
+    let slot_assigned: Vec<html.NodeId> = if is_slot {
+        s12_slot_flattened_nodes(vm, web, dom, nid, false, 0)
+    } else {
+        []
+    }
+    let host_sr: Option<html.NodeId> = if is_el { dom_shadow_root_of_host(vm, web, dom, nid) } else { .None }
     if is_el {
         let disp = compute_element_css_prop_inner(vm, web, dom, nid, .None, "display", rules, 0)
         if disp == "none" { return }
         is_flex = disp == "flex" || disp == "inline-flex"
         let pe = compute_element_css_prop_inner(vm, web, dom, nid, .None, "pointer-events", rules, 0)
         let vis = compute_element_css_prop_inner(vm, web, dom, nid, .None, "visibility", rules, 0)
+        let skip_slot_self = is_slot && !slot_assigned.is_empty()
         let base = nid.index() * 15
-        if pe != "none" && vis != "hidden" && base + 15 <= vm.heap.array_len(box_aid)
+        let has_box = base + 15 <= vm.heap.array_len(box_aid)
             && vm.heap.array_get(box_aid, base).to_number(vm.heap) != 0.0
-        {
-            let bx = vm.heap.array_get(box_aid, base + 1).to_number(vm.heap)
-            let by = vm.heap.array_get(box_aid, base + 2).to_number(vm.heap)
-            let bw = vm.heap.array_get(box_aid, base + 3).to_number(vm.heap)
-            let bh = vm.heap.array_get(box_aid, base + 4).to_number(vm.heap)
+        let bx = if has_box { vm.heap.array_get(box_aid, base + 1).to_number(vm.heap) } else { 0.0 }
+        let by = if has_box { vm.heap.array_get(box_aid, base + 2).to_number(vm.heap) } else { 0.0 }
+        let bw = if has_box { vm.heap.array_get(box_aid, base + 3).to_number(vm.heap) } else { 0.0 }
+        let bh = if has_box { vm.heap.array_get(box_aid, base + 4).to_number(vm.heap) } else { 0.0 }
+        // Elements inside shadow roots or shadow hosts whose inline/shadow content wasn't laid out
+        // into `box_aid` fall back to `s12_element_client_rect` (which matches `getBoundingClientRect`).
+        if (!has_box || bw <= 0.0 || bh <= 0.0) && !skip_slot_self {
+            let in_shadow = dom_get_root_node(vm, web, dom, nid, false) != html.ROOT_NODE
+            if in_shadow || host_sr.is_some() {
+                let (rx, ry, rw, rh) = s12_element_client_rect(mut vm, mut web, dom, nid)
+                if rw > 0.0 && rh > 0.0 {
+                    has_box = true
+                    bx = rx
+                    by = ry
+                    bw = rw
+                    bh = rh
+                } else if host_sr is .Some(sr_n) && !dom.text_content(sr_n).trim().is_empty() {
+                    // Inline shadow host whose shadow root holds direct text (e.g. slotted `<inner-host>`)
+                    let fallback_parent: Option<html.NodeId> = match dom_assigned_slot_for(vm, web, dom, nid) {
+                        .Some(sl) => match dom.nodes[sl.index()].parent {
+                            .Some(slp) if dom_is_shadow_root_in(vm, web, dom, slp) => dom_shadow_host_of(vm, web, dom, slp)
+                            other => other
+                        }
+                        .None => dom.nodes[nid.index()].parent
+                    }
+                    if fallback_parent is .Some(fp) {
+                        let (px, py, pw, ph) = s12_element_client_rect(mut vm, mut web, dom, fp)
+                        if pw > 0.0 && ph > 0.0 {
+                            has_box = true
+                            bx = px
+                            by = py
+                            bw = pw
+                            bh = ph
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback `<slot>` with fallback text (no assigned nodes) has `display: contents` so its
+        // own box may be 0x0; inherit its parent box when fallback content is non-empty!
+        if is_slot && slot_assigned.is_empty() && (bw <= 0.0 || bh <= 0.0) && !dom.text_content(nid).trim().is_empty() {
+            if dom.nodes[nid.index()].parent is .Some(sp) {
+                let p_base = sp.index() * 15
+                if p_base + 15 <= vm.heap.array_len(box_aid) && vm.heap.array_get(box_aid, p_base).to_number(vm.heap) != 0.0 {
+                    has_box = true
+                    bx = vm.heap.array_get(box_aid, p_base + 1).to_number(vm.heap)
+                    by = vm.heap.array_get(box_aid, p_base + 2).to_number(vm.heap)
+                    bw = vm.heap.array_get(box_aid, p_base + 3).to_number(vm.heap)
+                    bh = vm.heap.array_get(box_aid, p_base + 4).to_number(vm.heap)
+                }
+            }
+        }
+        if !skip_slot_self && pe != "none" && vis != "hidden" && has_box {
             let cmap_ht = css_collect_element_cascaded_map(dom, nid, .None, rules)
             let tr_raw = (cmap_ht.lookup("translate") ?? "").trim()
             if !tr_raw.is_empty() && std.text.ascii_lower_str(tr_raw) != "none" {
@@ -1740,7 +1852,13 @@ priv fn dom_hittest_walk(
             }
         }
     }
-    let kids = dom.children_ids(nid)
+    let kids: Vec<html.NodeId> = if host_sr is .Some(sr_nid) {
+        dom.children_ids(sr_nid)
+    } else if is_slot && !slot_assigned.is_empty() {
+        slot_assigned
+    } else {
+        dom.children_ids(nid)
+    }
     if is_flex && kids.len() > 1 {
         let ords: Vec<i64> = Vec.with_capacity(kids.len())
         let idxs: Vec<u64> = Vec.with_capacity(kids.len())
@@ -1764,14 +1882,14 @@ priv fn dom_hittest_walk(
         }
         for idx in idxs {
             dom_hittest_walk(
-                vm, web, dom, kids[idx], box_aid, rules, x, y, depth + 1,
+                mut vm, mut web, dom, kids[idx], box_aid, rules, x, y, depth + 1,
                 mut best, mut best_layer, mut best_z, mut best_order, mut best_depth,
             )
         }
     } else {
         for kid in kids {
             dom_hittest_walk(
-                vm, web, dom, kid, box_aid, rules, x, y, depth + 1,
+                mut vm, mut web, dom, kid, box_aid, rules, x, y, depth + 1,
                 mut best, mut best_layer, mut best_z, mut best_order, mut best_depth,
             )
         }
