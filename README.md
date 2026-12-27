@@ -72,10 +72,10 @@ blood pkg add github:adonm/blood-web@v0.12.0 --path pkg/browser --caps Clock,Fs,
 
 ## Development
 
-Toolchain management uses **[Thorn](https://github.com/anomalyco/thorn)** (`project.js`, `thorn/blood.js`, `thorn.lock` pinning Blood `0.0.23`) plus Clang 16+. All workspace tooling is 100% pure Blood under `tools/dev/`, `tools/wpt-runner/`, and `tools/js-bench/` (zero Bash/Python scripts):
+Toolchain management uses **[Thorn](https://github.com/anomalyco/thorn)** (`project.js`, `thorn/blood.js`, `thorn.lock` pinning Blood `0.0.24`) plus Clang 16+. All workspace tooling is 100% pure Blood under `tools/dev/`, `tools/wpt-runner/`, and `tools/js-bench/` (zero Bash/Python scripts):
 
 ```sh
-thorn install                                         # install locked Blood 0.0.23
+thorn install                                         # install locked Blood 0.0.24
 thorn run -- blood build --release dev.main -o .tmp/blood-web-dev
 thorn run -- .tmp/blood-web-dev check                 # incremental check via BLOOD_DAEMON=1
 thorn run -- .tmp/blood-web-dev lint                  # 0 lint findings across pkg/ and tools/
