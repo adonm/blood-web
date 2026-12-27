@@ -213,6 +213,12 @@ pub struct PatId {
     pub raw: u32
 }
 
+/// Opaque 32-bit host handle stored inside JS `Value` / `NanVal` (decouples ES core from host DOM node IDs).
+@derive(Copy, Eq, Hash, Show)
+pub struct HostId {
+    pub raw: u32
+}
+
 /// Pure Copy JS value enum — zero raw pointers, zero NaN-boxing unsafe.
 @derive(Copy, Eq)
 pub enum Value {
@@ -224,10 +230,10 @@ pub enum Value {
     Object(ObjId)
     Array(ArrId)
     Function(FnId)
-    DomNode(web_html.NodeId)
-    DomClassList(web_html.NodeId)
-    DomStyle(web_html.NodeId)
-    DomDataset(web_html.NodeId)
+    DomNode(HostId)
+    DomClassList(HostId)
+    DomStyle(HostId)
+    DomDataset(HostId)
     Promise(PromiseId)
     RegExp(RegExpId)
     Map(MapId)
@@ -278,7 +284,11 @@ pub struct Shape {
     pub prop_names: Vec<str> = []
     /// Lazily cached ES2025 enumerable own string keys (non-internal `\0` keys in canonical order).
     pub enum_keys: Vec<str> = []
+    pub enum_atoms: Vec<u32> = []
+    pub enum_str_ids: Vec<StrId> = []
     pub enum_keys_built: bool = false
+    /// True iff all own keys are non-internal, non-symbol, non-array-index default data properties.
+    pub plain_shape: bool = true
     /// True iff no key is `"toJSON"`, internal (`\0...`), or a canonical array index.
     pub json_plain_ok: bool = true
     /// True iff all keys are printable ASCII without `"` or `\` (no JSON escaping needed).
@@ -408,6 +418,20 @@ priv const ARR_FLAG_OLD_MARK: u8 = 8u8
 /// Fixed inline slot stride in `Heap.inline_slots` (8 slots = 64 bytes per object; covers 95%+ of JS objects with zero per-object malloc).
 pub const OBJ_INLINE_CAP: u64 = 8u64
 pub const OBJ_INLINE_SHIFT: u64 = 3u64
+
+/// Sentinel `ShapeId` for dictionary-mode objects (`shape.raw >= shapes.len()`, automatically rejected by all shape ICs).
+pub const DICT_SHAPE: ShapeId = ShapeId { raw: 4294967294u32 }
+priv const DICT_TOMBSTONE: u32 = 4294967295u32
+priv const DICT_THRESHOLD_PROPS: u64 = 24u64
+priv const DICT_DELETE_THRESHOLD: u8 = 4u8
+priv const STR_ATOM_UNCACHED: u32 = 4294967295u32
+
+priv struct DictProps {
+    keys: Vec<u32> = []
+    vals: Vec<NanVal> = []
+    index: std.SecureMap<u32, u32>
+    live_count: u32 = 0u32
+}
 
 priv const ENV_FLAG_IS_VAR: u8 = 1u8
 priv const ENV_FLAG_HAS_WITH: u8 = 2u8
@@ -566,6 +590,15 @@ pub struct AsciiFastRe {
     pub post_prefix_step: u32 = 0u32
 }
 
+pub struct CachedRegExpPlan {
+    pub canon_flags: str = ""
+    pub options: RegExpFlags = RegExpFlags {}
+    pub matcher_idx: Option<u32> = .None
+    pub ascii_fast: Option<AsciiFastRe> = .None
+    pub use_bt: bool = false
+    pub fast_kind: u8 = 0u8
+}
+
 pub struct RegExp {
     pub alive: bool = true
     pub pattern: str = ""
@@ -574,7 +607,7 @@ pub struct RegExp {
     pub last_index: u64 = 0
     pub last_index_val: Value = .Number(0.0)
     pub last_index_is_custom: bool = false
-    pub matcher: Option<regex.Matcher> = .None
+    pub matcher_idx: Option<u32> = .None
     pub ascii_fast: Option<AsciiFastRe> = .None
     pub has_named_groups: bool = false
     pub use_bt: bool = false
@@ -691,8 +724,7 @@ pub struct HeadersData {
 
 pub struct BigIntData {
     pub alive: bool = true
-    pub neg: bool = false
-    pub limbs: Vec<u32> = []
+    pub val: std.bigint.BigInt = std.bigint.BigInt.zero()
 }
 
 @derive(Copy)
@@ -718,6 +750,10 @@ pub struct Heap {
     pub functions: Vec<Function> = []
     pub promises: Vec<Promise> = []
     pub regexps: Vec<RegExp> = []
+    pub re_matchers: Vec<Option<regex.Matcher>> = []
+    priv re_matcher_in_cache: Vec<bool> = []
+    priv free_re_matchers: Vec<u32> = []
+    priv re_cache: Option<cache.Lru<str, CachedRegExpPlan>> = .None
     pub maps: Vec<ValueMap> = []
     pub sets: Vec<ValueSet> = []
     pub url_params: Vec<UrlParams> = []
@@ -780,12 +816,17 @@ pub struct Heap {
     // Side-tables for cold Object & Env fields (keeps hot Object/Env structs compact).
     priv obj_prop_meta: Map<u32, std.SecureMap<str, PropMeta>> = Map.new()
     priv obj_slot_flags: Map<u32, Vec<u8>> = Map.new()
+    priv dict_arena: Vec<DictProps> = []
+    priv free_dicts: Vec<u32> = []
+    priv obj_dict_id: Map<u32, u32> = Map.new()
+    priv obj_delete_counts: Map<u32, u8> = Map.new()
     priv env_const_bindings: Map<u32, Set<str>> = Map.new()
     priv env_sloppy_immut: Map<u32, Set<str>> = Map.new()
     priv env_configurable: Map<u32, Set<str>> = Map.new()
     priv env_with_vals: Map<u32, Value> = Map.new()
     // Cons rope strings (O(1) concat + lazy flatten + O(1) ASCII .length)
     priv str_flags: Vec<u8> = []
+    priv str_to_atom_cache: Vec<u32> = []
     priv str_rope_nodes: Vec<StrRope> = []
     priv str_rope_idx: Vec<u32> = []
     priv str_rope_count: u32 = 0u32
@@ -796,6 +837,7 @@ pub struct Heap {
     priv remembered_objects: Vec<u32> = []
     priv remembered_arrays: Vec<u32> = []
     priv dirty_envs: Vec<u32> = []
+    priv dirty_roots: Vec<NanVal> = []
     priv minor_gc_work: Vec<NanVal> = []
     pub nursery_dirty: bool = false
     pub allocs_since_gc: u32 = 0u32
@@ -866,6 +908,218 @@ pub fn Heap.lookup_atom(h: Heap, name: str) -> Option<AtomId> {
     }
 }
 
+/// O(1) memoized `StrId -> AtomId` lookup skipping SipHash on repeated dynamic keys.
+/// Caller must ensure `sid` is flattened (`ensure_flat_str`) if `h.has_ropes`.
+pub fn Heap.lookup_atom_for_str_id(mut h: Heap, sid: StrId) -> Option<AtomId> {
+    let idx = sid.raw.to_u64()
+    if idx >= h.strings.len() { return .None }
+    if idx < h.str_to_atom_cache.len() {
+        let cached = h.str_to_atom_cache[idx]
+        if cached != STR_ATOM_UNCACHED {
+            return .Some(AtomId { raw: cached })
+        }
+    }
+    if h.lookup_atom(h.strings[idx]) is .Some(atom) {
+        let need = idx + 1u64
+        if h.str_to_atom_cache.len() < need {
+            h.str_to_atom_cache.reserve(need - h.str_to_atom_cache.len())
+            while h.str_to_atom_cache.len() < need {
+                h.str_to_atom_cache.push(STR_ATOM_UNCACHED)
+            }
+        }
+        h.str_to_atom_cache[idx] = atom.raw
+        return .Some(atom)
+    }
+    .None
+}
+
+/// O(1) memoized `StrId -> AtomId` intern skipping SipHash on repeated dynamic keys.
+/// Caller must ensure `sid` is flattened (`ensure_flat_str`) if `h.has_ropes`.
+pub fn Heap.intern_atom_for_str_id(mut h: Heap, sid: StrId) -> AtomId {
+    let idx = sid.raw.to_u64()
+    if idx < h.str_to_atom_cache.len() {
+        let cached = h.str_to_atom_cache[idx]
+        if cached != STR_ATOM_UNCACHED {
+            return AtomId { raw: cached }
+        }
+    }
+    let atom = h.intern_atom(h.strings[idx])
+    let need = idx + 1u64
+    if h.str_to_atom_cache.len() < need {
+        h.str_to_atom_cache.reserve(need - h.str_to_atom_cache.len())
+        while h.str_to_atom_cache.len() < need {
+            h.str_to_atom_cache.push(STR_ATOM_UNCACHED)
+        }
+    }
+    h.str_to_atom_cache[idx] = atom.raw
+    atom
+}
+
+priv fn Heap.alloc_dict_props(mut h: Heap, cap: u64) -> u32 {
+    if h.free_dicts.try_pop() is .Some(raw) {
+        let di = raw.to_u64()
+        h.dict_arena[di].keys.clear()
+        h.dict_arena[di].vals.clear()
+        h.dict_arena[di].index.clear()
+        h.dict_arena[di].live_count = 0u32
+        return raw
+    }
+    let id = h.dict_arena.len().to_u32()
+    h.dict_arena.push(DictProps {
+        keys: Vec.with_capacity(cap)
+        vals: Vec.with_capacity(cap)
+        index: std.SecureMap.with_key_and_capacity(h.hash_key, cap)
+        live_count: 0u32
+    })
+    id
+}
+
+priv fn Heap.free_obj_dict(mut h: Heap, raw_oid: u32) {
+    if h.obj_dict_id.remove(raw_oid) is .Some(did) {
+        let di = did.to_u64()
+        if di < h.dict_arena.len() {
+            if h.dict_arena[di].keys.len() > 256u64 {
+                h.dict_arena[di].keys = []
+                h.dict_arena[di].vals = []
+                h.dict_arena[di].index = std.SecureMap.with_key(h.hash_key)
+            } else {
+                h.dict_arena[di].keys.clear()
+                h.dict_arena[di].vals.clear()
+                h.dict_arena[di].index.clear()
+            }
+            h.dict_arena[di].live_count = 0u32
+            h.free_dicts.push(did)
+        }
+    }
+}
+
+priv fn Heap.convert_obj_to_dict(mut h: Heap, obj: ObjId) -> u32 {
+    let idx = obj.raw.to_u64()
+    if h.objects[idx].shape == DICT_SHAPE {
+        if h.obj_dict_id.lookup(obj.raw) is .Some(existing) {
+            return existing
+        }
+    }
+    let sidx = h.objects[idx].shape.raw.to_u64()
+    let nprops = if sidx < h.shapes.len() { h.shapes[sidx].prop_atoms.len() } else { 0u64 }
+    let slen = h.obj_slot_len(idx)
+    let did = h.alloc_dict_props(nprops + 8u64)
+    let di = did.to_u64()
+    let has_sf = (h.objects[idx].obj_flags & OBJ_FLAG_HAS_SLOT_FLAGS) != 0u8
+    let sf_vec: Vec<u8> = if has_sf {
+        h.objects[idx].obj_flags &= ~OBJ_FLAG_HAS_SLOT_FLAGS
+        h.obj_slot_flags.remove(obj.raw) ?? []
+    } else {
+        []
+    }
+    for i in 0u64..nprops {
+        let a_raw = h.shapes[sidx].prop_atoms[i]
+        let v = if i < slen { h.obj_slot_nan(idx, i) } else { NAN_UNDEF }
+        h.dict_arena[di].keys.push(a_raw)
+        h.dict_arena[di].vals.push(v)
+        h.dict_arena[di].index.insert(a_raw, i.to_u32())
+        h.dict_arena[di].live_count += 1u32
+        if has_sf && i < sf_vec.len() {
+            let f = sf_vec[i]
+            if (f & 8u8) != 0u8 {
+                let kname = h.shapes[sidx].prop_names[i].clone()
+                let pm = if (h.objects[idx].obj_flags & OBJ_FLAG_HAS_PROP_META) != 0u8 {
+                    h.obj_prop_meta.remove(obj.raw) ?? std.SecureMap.with_key(h.hash_key)
+                } else {
+                    std.SecureMap.with_key(h.hash_key)
+                }
+                if !pm.contains_str(kname) {
+                    pm.insert(move kname, PropMeta {
+                        writable: (f & 1u8) != 0u8
+                        enumerable: (f & 2u8) != 0u8
+                        configurable: (f & 4u8) != 0u8
+                        is_accessor: false
+                    })
+                }
+                h.obj_prop_meta.insert(obj.raw, move pm)
+                h.objects[idx].obj_flags |= OBJ_FLAG_HAS_PROP_META
+            }
+        }
+    }
+    h.obj_clear_slots(idx)
+    h.objects[idx].shape = DICT_SHAPE
+    h.obj_dict_id.insert(obj.raw, did)
+    if !h.obj_delete_counts.is_empty() {
+        let _ = h.obj_delete_counts.remove(obj.raw)
+    }
+    did
+}
+
+@inline(always)
+priv fn Heap.dict_get_atom_nan(h: Heap, obj: ObjId, atom: AtomId) -> Option<NanVal> {
+    let .Some(did) = h.obj_dict_id.lookup(obj.raw) else { return .None }
+    let di = did.to_u64()
+    if di >= h.dict_arena.len() { return .None }
+    if h.dict_arena[di].index.get_view(atom.raw) is .Some(pos) {
+        let pu = pos.to_u64()
+        if pu < h.dict_arena[di].vals.len() {
+            return .Some(h.dict_arena[di].vals[pu])
+        }
+    }
+    .None
+}
+
+priv fn Heap.dict_set_atom_nan(mut h: Heap, obj: ObjId, atom: AtomId, val: NanVal) -> u32 {
+    let did = match h.obj_dict_id.lookup(obj.raw) {
+        .Some(d) => d
+        .None => {
+            let fresh = h.alloc_dict_props(16u64)
+            h.obj_dict_id.insert(obj.raw, fresh)
+            fresh
+        }
+    }
+    let di = did.to_u64()
+    if h.dict_arena[di].index.get_view(atom.raw) is .Some(pos) {
+        let p = pos.to_owned()
+        h.dict_arena[di].vals[p.to_u64()] = val
+        return p
+    }
+    let pos = h.dict_arena[di].keys.len().to_u32()
+    h.dict_arena[di].keys.push(atom.raw)
+    h.dict_arena[di].vals.push(val)
+    h.dict_arena[di].index.insert(atom.raw, pos)
+    h.dict_arena[di].live_count += 1u32
+    pos
+}
+
+priv fn Heap.dict_delete_atom(mut h: Heap, obj: ObjId, atom: AtomId) -> bool {
+    let .Some(did) = h.obj_dict_id.lookup(obj.raw) else { return false }
+    let di = did.to_u64()
+    if di >= h.dict_arena.len() { return false }
+    let .Some(pos) = h.dict_arena[di].index.remove(atom.raw) else { return false }
+    let pu = pos.to_u64()
+    if pu < h.dict_arena[di].keys.len() {
+        h.dict_arena[di].keys[pu] = DICT_TOMBSTONE
+        h.dict_arena[di].vals[pu] = NAN_UNDEF
+        if h.dict_arena[di].live_count > 0u32 {
+            h.dict_arena[di].live_count -= 1u32
+        }
+    }
+    let klen = h.dict_arena[di].keys.len()
+    if klen > 64u64 && h.dict_arena[di].live_count.to_u64() * 2u64 < klen {
+        let new_keys: Vec<u32> = Vec.with_capacity(h.dict_arena[di].live_count.to_u64() + 8u64)
+        let new_vals: Vec<NanVal> = Vec.with_capacity(h.dict_arena[di].live_count.to_u64() + 8u64)
+        h.dict_arena[di].index.clear()
+        for i in 0u64..klen {
+            let k = h.dict_arena[di].keys[i]
+            if k != DICT_TOMBSTONE {
+                let np = new_keys.len().to_u32()
+                new_keys.push(k)
+                new_vals.push(h.dict_arena[di].vals[i])
+                h.dict_arena[di].index.insert(k, np)
+            }
+        }
+        h.dict_arena[di].keys = move new_keys
+        h.dict_arena[di].vals = move new_vals
+    }
+    true
+}
+
 /// Lazy-initialized cache of `"0".."255"` StrIds for O(1) small-int stringification.
 pub fn Heap.small_int_str(mut h: Heap, n: i32) -> Option<StrId> {
     if n < 0i32 || n >= 256i32 {
@@ -932,11 +1186,22 @@ pub fn Heap.obj_is_proto(h: Heap, idx: u64) -> bool {
     (h.objects[idx].obj_flags & OBJ_FLAG_IS_PROTO) != 0u8
 }
 
+@inline(always)
+pub fn Heap.obj_has_prop_meta(h: Heap, idx: u64) -> bool {
+    (h.objects[idx].obj_flags & OBJ_FLAG_HAS_PROP_META) != 0u8
+}
+
 pub fn Heap.mark_obj_proto(mut h: Heap, oid: ObjId) {
     let idx = oid.raw.to_u64()
     if idx < h.objects.len() {
         h.objects[idx].obj_flags |= OBJ_FLAG_IS_PROTO
     }
+}
+
+@inline(always)
+pub fn Heap.obj_is_exotic(h: Heap, obj: ObjId) -> bool {
+    let idx = obj.raw.to_u64()
+    idx < h.objects.len() && h.objects[idx].is_exotic
 }
 
 @inline(always)
@@ -1004,6 +1269,12 @@ pub fn Heap.alloc_object_with_shape_nan(
         }
         if (prev_flags & OBJ_FLAG_HAS_SLOT_FLAGS) != 0u8 {
             let _ = h.obj_slot_flags.remove(raw)
+        }
+        if h.objects[i].shape == DICT_SHAPE {
+            h.free_obj_dict(raw)
+        }
+        if !h.obj_delete_counts.is_empty() {
+            let _ = h.obj_delete_counts.remove(raw)
         }
         let flags: u8 = if !slot_flags.is_empty() {
             h.obj_slot_flags.insert(raw, move slot_flags)
@@ -1097,6 +1368,12 @@ pub fn Heap.alloc_object_with_shape_inline_arr(
         if (prev_flags & OBJ_FLAG_HAS_SLOT_FLAGS) != 0u8 {
             let _ = h.obj_slot_flags.remove(raw)
         }
+        if h.objects[i].shape == DICT_SHAPE {
+            h.free_obj_dict(raw)
+        }
+        if !h.obj_delete_counts.is_empty() {
+            let _ = h.obj_delete_counts.remove(raw)
+        }
         let ibase = i << OBJ_INLINE_SHIFT
         for j in 0u64..n {
             h.inline_slots[ibase + j] = vals[j]
@@ -1185,7 +1462,9 @@ pub fn Heap.transition_shape_atom(mut h: Heap, from: ShapeId, atom: AtomId) -> S
     let next_names = h.shapes[fidx].prop_names.clone()
     let next_atoms = h.shapes[fidx].prop_atoms.clone()
     let key_str = h.atom_to_str[atom.raw.to_u64()].clone()
-    let (_, k_json, k_ascii) = shape_key_flags(key_str)
+    let (k_non_int, k_json, k_ascii) = shape_key_flags(key_str)
+    let k_plain = k_non_int && (k_json || key_str == "toJSON")
+    let next_plain_shape = h.shapes[fidx].plain_shape && k_plain
     let next_json_ok = h.shapes[fidx].json_plain_ok && k_json
     let next_ascii_safe = h.shapes[fidx].json_keys_ascii_safe && k_ascii
     next_names.push(move key_str)
@@ -1204,6 +1483,7 @@ pub fn Heap.transition_shape_atom(mut h: Heap, from: ShapeId, atom: AtomId) -> S
         prop_indices: move next_indices
         prop_atoms: move next_atoms
         prop_names: move next_names
+        plain_shape: next_plain_shape
         json_plain_ok: next_json_ok
         json_keys_ascii_safe: next_ascii_safe
         transitions: Map.new()
@@ -2317,6 +2597,18 @@ pub fn Heap.write_barrier_env_nan(mut h: Heap, env: EnvId, val: NanVal) {
     h.dirty_envs.push(env.raw)
 }
 
+@inline(always)
+pub fn Heap.write_barrier_root_nan(mut h: Heap, val: NanVal) {
+    if !val.is_gc_ref() { return }
+    if (h.nursery_objects.is_empty() && h.nursery_arrays.is_empty()) || !h.val_is_young_nan(val) { return }
+    h.dirty_roots.push(val)
+}
+
+@inline(always)
+pub fn Heap.write_barrier_root(mut h: Heap, val: Value) {
+    h.write_barrier_root_nan(val.to_nan())
+}
+
 pub fn Heap.mark_nursery_dirty(mut h: Heap) {
     if !h.nursery_objects.is_empty() || !h.nursery_arrays.is_empty() {
         h.nursery_dirty = true
@@ -2354,6 +2646,12 @@ pub fn Heap.alloc_object_with_proto(mut h: Heap, proto: Option<ObjId>) -> ObjId 
         }
         if (prev_flags & OBJ_FLAG_HAS_SLOT_FLAGS) != 0u8 {
             let _ = h.obj_slot_flags.remove(raw)
+        }
+        if h.objects[i].shape == DICT_SHAPE {
+            h.free_obj_dict(raw)
+        }
+        if !h.obj_delete_counts.is_empty() {
+            let _ = h.obj_delete_counts.remove(raw)
         }
         h.objects[i].alive = true
         h.objects[i].extensible = true
@@ -2435,6 +2733,10 @@ pub fn Heap.set_prop_atom_with_slot_nan(mut h: Heap, obj: ObjId, atom: AtomId, v
         h.proto_epoch = h.proto_epoch.wrapping_add(1u32)
     }
     let sid = h.objects[idx].shape
+    if sid == DICT_SHAPE {
+        let pos = h.dict_set_atom_nan(obj, atom, val)
+        return (DICT_SHAPE, pos)
+    }
     let sidx = sid.raw.to_u64()
     if sidx == 0 && h.building_builtins {
         let init_cap = if is_proto_obj { 16u64 } else { 4u64 }
@@ -2470,10 +2772,13 @@ pub fn Heap.set_prop_atom_with_slot_nan(mut h: Heap, obj: ObjId, atom: AtomId, v
             if h.shapes[sidx].owned_shape {
                 let slot = h.objects[idx].slot_len
                 let key_owned = key.to_owned()
-                let (_, k_json, k_ascii) = shape_key_flags(key_owned)
+                let (k_non_int, k_json, k_ascii) = shape_key_flags(key_owned)
+                if !(k_non_int && (k_json || key_owned == "toJSON")) { h.shapes[sidx].plain_shape = false }
                 if !k_json { h.shapes[sidx].json_plain_ok = false }
                 if !k_ascii { h.shapes[sidx].json_keys_ascii_safe = false }
                 h.shapes[sidx].enum_keys_built = false
+                h.shapes[sidx].enum_atoms.clear()
+                h.shapes[sidx].enum_str_ids.clear()
                 h.shapes[sidx].prop_names.push(move key_owned)
                 h.shapes[sidx].prop_atoms.push(atom.raw)
                 let new_len = h.shapes[sidx].prop_atoms.len()
@@ -2527,6 +2832,15 @@ pub fn Heap.set_prop_atom_with_slot_nan(mut h: Heap, obj: ObjId, atom: AtomId, v
             return (next_id, slot)
         }
     }
+    if !h.building_builtins
+        && sidx < h.shapes.len()
+        && !h.shapes[sidx].owned_shape
+        && h.shapes[sidx].prop_atoms.len() >= DICT_THRESHOLD_PROPS
+    {
+        let _ = h.convert_obj_to_dict(obj)
+        let pos = h.dict_set_atom_nan(obj, atom, val)
+        return (DICT_SHAPE, pos)
+    }
     let next_sid = h.transition_shape_atom(sid, atom)
     let slot = h.obj_push_slot_nan(idx, val)
     h.objects[idx].shape = next_sid
@@ -2551,7 +2865,11 @@ pub fn Heap.set_prop(mut h: Heap, obj: ObjId, key: str, val: Value) {
 pub fn Heap.get_own_prop_atom_nan(h: Heap, obj: ObjId, atom: AtomId) -> Option<NanVal> {
     let idx = obj.raw.to_u64()
     if idx >= h.objects.len() || !h.objects[idx].alive { return .None }
-    if h.shape_slot_atom(h.objects[idx].shape, atom) is .Some(slot) {
+    let shp = h.objects[idx].shape
+    if shp == DICT_SHAPE {
+        return h.dict_get_atom_nan(obj, atom)
+    }
+    if h.shape_slot_atom(shp, atom) is .Some(slot) {
         let su = slot.to_u64()
         if su < h.obj_slot_len(idx) {
             return .Some(h.obj_slot_nan(idx, su))
@@ -2580,7 +2898,12 @@ pub fn Heap.get_prop(h: Heap, obj: ObjId, key: str) -> Value {
     while cur is .Some(oid) && steps < 64 {
         let idx = oid.raw.to_u64()
         if idx >= h.objects.len() || !h.objects[idx].alive { return .Undefined }
-        if h.shape_slot_atom(h.objects[idx].shape, atom) is .Some(slot) {
+        let shp = h.objects[idx].shape
+        if shp == DICT_SHAPE {
+            if h.dict_get_atom_nan(oid, atom) is .Some(dv) {
+                return dv.to_value()
+            }
+        } else if h.shape_slot_atom(shp, atom) is .Some(slot) {
             let su = slot.to_u64()
             if su < h.obj_slot_len(idx) {
                 return h.obj_slot_nan(idx, su).to_value()
@@ -2611,6 +2934,7 @@ pub fn Heap.get_proto_prop_atom_ic_nan(h: Heap, obj: ObjId, atom: AtomId) -> Opt
         if h.objects[idx].proto_proxy.is_some()
             || h.objects[idx].proto_arr.is_some()
             || h.objects[idx].proto_val.is_some()
+            || h.objects[idx].shape == DICT_SHAPE
         {
             return .None
         }
@@ -2650,7 +2974,12 @@ pub fn Heap.get_proto_prop_ic(h: Heap, obj: ObjId, key: str) -> Option<(ObjId, u
 pub fn Heap.has_prop(h: Heap, obj: ObjId, key: str) -> bool {
     let idx = obj.raw.to_u64()
     if idx >= h.objects.len() || !h.objects[idx].alive { return false }
-    h.shape_slot(h.objects[idx].shape, key).is_some()
+    let shp = h.objects[idx].shape
+    if shp == DICT_SHAPE {
+        let .Some(atom) = h.lookup_atom(key) else { return false }
+        return h.dict_get_atom_nan(obj, atom).is_some()
+    }
+    h.shape_slot(shp, key).is_some()
 }
 
 pub fn Heap.delete_prop(mut h: Heap, obj: ObjId, key: str) -> bool {
@@ -2659,6 +2988,20 @@ pub fn Heap.delete_prop(mut h: Heap, obj: ObjId, key: str) -> bool {
     h.env_epoch = h.env_epoch.wrapping_add(1u32)
     h.proto_epoch = h.proto_epoch.wrapping_add(1u32)
     let old_sid = h.objects[idx].shape
+    if old_sid == DICT_SHAPE {
+        let removed_dict = match h.lookup_atom(key) {
+            .Some(a) => h.dict_delete_atom(obj, a)
+            .None => false
+        }
+        let removed_meta = false
+        if (h.objects[idx].obj_flags & OBJ_FLAG_HAS_PROP_META) != 0u8 {
+            if h.obj_prop_meta.remove(obj.raw) is .Some(pm) {
+                removed_meta = pm.remove(key).is_some()
+                h.obj_prop_meta.insert(obj.raw, move pm)
+            }
+        }
+        return removed_dict || removed_meta
+    }
     let sidx = old_sid.raw.to_u64()
     let has_in_shape = match h.lookup_atom(key) {
         .Some(a) => h.shape_slot_atom(old_sid, a).is_some()
@@ -2673,6 +3016,25 @@ pub fn Heap.delete_prop(mut h: Heap, obj: ObjId, key: str) -> bool {
             }
         }
         return false
+    }
+    if !h.building_builtins && sidx < h.shapes.len() && !h.shapes[sidx].owned_shape {
+        let prev_del = h.obj_delete_counts.lookup(obj.raw) ?? 0u8
+        let next_del = if prev_del < 255u8 { prev_del + 1u8 } else { 255u8 }
+        if next_del >= DICT_DELETE_THRESHOLD {
+            let _ = h.convert_obj_to_dict(obj)
+            let removed_dict = match h.lookup_atom(key) {
+                .Some(a) => h.dict_delete_atom(obj, a)
+                .None => false
+            }
+            if (h.objects[idx].obj_flags & OBJ_FLAG_HAS_PROP_META) != 0u8 {
+                if h.obj_prop_meta.remove(obj.raw) is .Some(pm) {
+                    let _ = pm.remove(key)
+                    h.obj_prop_meta.insert(obj.raw, move pm)
+                }
+            }
+            return removed_dict
+        }
+        h.obj_delete_counts.insert(obj.raw, next_del)
     }
     let old_names = h.shapes[sidx].prop_names.clone()
     let old_slen = h.obj_slot_len(idx)
@@ -2759,9 +3121,12 @@ pub fn Heap.bind_builtin_prop(mut h: Heap, obj: ObjId, key: str, val: Value, fla
         if sidx < h.shapes.len() && h.shapes[sidx].owned_shape && h.shape_slot_atom(sid, atom).is_none() {
             let slot = h.objects[idx].slot_len
             let su = slot.to_u64()
+            h.shapes[sidx].plain_shape = false
             h.shapes[sidx].json_plain_ok = false
             h.shapes[sidx].json_keys_ascii_safe = false
             h.shapes[sidx].enum_keys_built = false
+            h.shapes[sidx].enum_atoms.clear()
+            h.shapes[sidx].enum_str_ids.clear()
             h.shapes[sidx].prop_names.push(key.clone())
             h.shapes[sidx].prop_atoms.push(atom.raw)
             let new_len = h.shapes[sidx].prop_atoms.len()
@@ -2892,7 +3257,7 @@ pub fn Heap.set_prop_meta(mut h: Heap, obj: ObjId, key: str, meta: PropMeta) {
     }
 }
 
-priv fn heap_define_accessor(
+pub fn heap_define_accessor(
     mut h: Heap,
     obj: ObjId,
     key: str,
@@ -3024,9 +3389,135 @@ pub fn Heap.ensure_shape_enum_keys(mut h: Heap, sid: ShapeId) {
     h.shapes[sidx].enum_keys_built = true
 }
 
+/// Lazily materialize `EnumCache` (`enum_keys` + `enum_atoms` + interned `enum_str_ids`)
+/// once per `Shape` so `Object.keys` and plain spread avoid per-call string hashing/cloning.
+pub fn Heap.ensure_shape_enum_cache(mut h: Heap, sid: ShapeId) {
+    let sidx = sid.raw.to_u64()
+    if sidx >= h.shapes.len() { return }
+    if !h.shapes[sidx].enum_keys_built {
+        h.ensure_shape_enum_keys(sid)
+    }
+    let n = h.shapes[sidx].enum_keys.len()
+    if h.shapes[sidx].enum_str_ids.len() == n { return }
+    let atoms: Vec<u32> = Vec.with_capacity(n)
+    let sids: Vec<StrId> = Vec.with_capacity(n)
+    for ki in 0u64..n {
+        let ks = h.shapes[sidx].enum_keys[ki].clone()
+        let atom = h.intern_atom(ks)
+        let str_id = h.alloc_str(ks)
+        atoms.push(atom.raw)
+        sids.push(str_id)
+    }
+    h.shapes[sidx].enum_atoms = move atoms
+    h.shapes[sidx].enum_str_ids = move sids
+}
+
+/// Fast bulk plain-shape object spread / assign (`{ ...src }`, `{ a: 1, ...src }`).
+/// When `dst` is empty ROOT_SHAPE and `src` is a plain-shape ordinary object,
+/// adopts `src.shape` in O(1) and bulk-copies inline + overflow slots with
+/// generational write barriers. When `dst` is non-empty and plain, copies slots
+/// via pre-interned shape atoms directly without key-string allocation or accessor lookup.
+pub fn Heap.try_bulk_spread_plain(mut h: Heap, dst_oid: ObjId, src_oid: ObjId, check_proto_set: bool) -> bool {
+    if dst_oid == src_oid { return false }
+    let didx = dst_oid.raw.to_u64()
+    let sidx = src_oid.raw.to_u64()
+    if didx >= h.objects.len() || sidx >= h.objects.len() { return false }
+    if !h.objects[didx].alive || !h.objects[sidx].alive { return false }
+    if h.objects[didx].is_exotic || h.objects[didx].has_meta || !h.objects[didx].extensible { return false }
+    if h.objects[sidx].is_exotic || h.objects[sidx].has_meta { return false }
+    let src_shp = h.objects[sidx].shape
+    if src_shp == DICT_SHAPE { return false }
+    let sh_idx = src_shp.raw.to_u64()
+    if sh_idx >= h.shapes.len() || !h.shapes[sh_idx].plain_shape || h.shapes[sh_idx].owned_shape {
+        return false
+    }
+    let slen = h.objects[sidx].slot_len.to_u64()
+    if slen != h.shapes[sh_idx].prop_atoms.len() { return false }
+
+    // For Object.assign (check_proto_set == true), reject if target has a custom prototype
+    // chain that might hold setters or non-writable inherited properties.
+    if check_proto_set {
+        if h.objects[didx].proto_proxy.is_some()
+            || h.objects[didx].proto_arr.is_some()
+            || h.objects[didx].proto_val.is_some()
+        {
+            return false
+        }
+        if h.objects[didx].proto is .Some(dp) {
+            for si in 0u64..slen {
+                let k: view str = h.shapes[sh_idx].prop_names[si]
+                if h.proto_chain_prop_blocks_set(dst_oid, k) {
+                    return false
+                }
+            }
+            let _ = dp
+        }
+    }
+
+    // Fast path 1: empty plain target -> O(1) shape adoption + bulk slot copy.
+    if h.objects[didx].shape == ROOT_SHAPE && h.objects[didx].slot_len == 0u32 {
+        let src_base = sidx << OBJ_INLINE_SHIFT
+        let dst_base = didx << OBJ_INLINE_SHIFT
+        let in_n = if slen < OBJ_INLINE_CAP { slen } else { OBJ_INLINE_CAP }
+        for j in 0u64..in_n {
+            let v = h.inline_slots[src_base + j]
+            h.write_barrier_obj_nan(didx, v)
+            h.inline_slots[dst_base + j] = v
+        }
+        for j in in_n..OBJ_INLINE_CAP {
+            h.inline_slots[dst_base + j] = NAN_UNDEF
+        }
+        if slen > OBJ_INLINE_CAP {
+            let ov_n = slen - OBJ_INLINE_CAP
+            let ov: Vec<NanVal> = Vec.with_capacity(ov_n)
+            for j in 0u64..ov_n {
+                let v = h.objects[sidx].overflow_slots[j]
+                h.write_barrier_obj_nan(didx, v)
+                ov.push(v)
+            }
+            h.objects[didx].overflow_slots = move ov
+        } else {
+            h.objects[didx].overflow_slots.clear()
+        }
+        h.objects[didx].shape = src_shp
+        h.objects[didx].slot_len = slen.to_u32()
+        if h.obj_is_proto(didx) {
+            h.proto_epoch = h.proto_epoch.wrapping_add(1u32)
+        }
+        return true
+    }
+
+    // Fast path 2: non-empty plain target -> atom-keyed direct slot copy.
+    for si in 0u64..slen {
+        let atom = AtomId { raw: h.shapes[sh_idx].prop_atoms[si] }
+        let v = h.obj_slot_nan(sidx, si)
+        let _ = h.set_prop_atom_with_slot_nan(dst_oid, atom, v)
+    }
+    true
+}
+
 pub fn Heap.object_keys(h: Heap, obj: ObjId) -> Vec<str> {
     let idx = obj.raw.to_u64()
     if idx >= h.objects.len() || !h.objects[idx].alive { return [] }
+    if h.objects[idx].shape == DICT_SHAPE {
+        let .Some(did) = h.obj_dict_id.lookup(obj.raw) else { return [] }
+        let di = did.to_u64()
+        if di >= h.dict_arena.len() { return [] }
+        let raw: Vec<str> = Vec.with_capacity(h.dict_arena[di].live_count.to_u64())
+        let has_pm = h.objects[idx].has_meta && (h.objects[idx].obj_flags & OBJ_FLAG_HAS_PROP_META) != 0u8
+        for a_raw in h.dict_arena[di].keys {
+            if a_raw == DICT_TOMBSTONE { continue }
+            let k: view str = h.atom_to_str[a_raw.to_u64()]
+            if k.starts_with("\0") { continue }
+            if has_pm {
+                if h.obj_prop_meta.get_view(obj.raw) is .Some(pm) {
+                    if pm.get_view_str(k) is .Some(m) && !m.enumerable { continue }
+                }
+            }
+            raw.push(k.to_owned())
+        }
+        return sort_own_string_keys(raw)
+    }
     let sidx = h.objects[idx].shape.raw.to_u64()
     if sidx >= h.shapes.len() { return [] }
     let has_meta = h.objects[idx].has_meta
@@ -3100,6 +3591,21 @@ pub fn Heap.object_own_prop_names(h: Heap, obj: ObjId) -> Vec<str> {
     let idx = obj.raw.to_u64()
     let raw: Vec<str> = []
     if idx < h.objects.len() && h.objects[idx].alive {
+        if h.objects[idx].shape == DICT_SHAPE {
+            if h.obj_dict_id.lookup(obj.raw) is .Some(did) {
+                let di = did.to_u64()
+                if di < h.dict_arena.len() {
+                    for a_raw in h.dict_arena[di].keys {
+                        if a_raw == DICT_TOMBSTONE { continue }
+                        let k: view str = h.atom_to_str[a_raw.to_u64()]
+                        if !k.starts_with("\0") {
+                            raw.push(k.to_owned())
+                        }
+                    }
+                }
+            }
+            return sort_own_string_keys(raw)
+        }
         let sidx = h.objects[idx].shape.raw.to_u64()
         if sidx < h.shapes.len() {
             for k in h.shapes[sidx].prop_names {
@@ -3116,6 +3622,25 @@ pub fn Heap.object_own_prop_symbols(h: Heap, obj: ObjId) -> Vec<SymId> {
     let idx = obj.raw.to_u64()
     let out: Vec<SymId> = []
     if idx < h.objects.len() && h.objects[idx].alive {
+        if h.objects[idx].shape == DICT_SHAPE {
+            if h.obj_dict_id.lookup(obj.raw) is .Some(did) {
+                let di = did.to_u64()
+                if di < h.dict_arena.len() {
+                    for a_raw in h.dict_arena[di].keys {
+                        if a_raw == DICT_TOMBSTONE { continue }
+                        let k: view str = h.atom_to_str[a_raw.to_u64()]
+                        if k.starts_with("\0sym:") {
+                            let sv: view str = k[5..]
+                            let parsed: Option<u64> = try std.num.parse_u64(sv.to_owned())
+                            if parsed is .Some(raw_id) {
+                                out.push(SymId { raw: raw_id.to_u32() })
+                            }
+                        }
+                    }
+                }
+            }
+            return out
+        }
         let sidx = h.objects[idx].shape.raw.to_u64()
         if sidx < h.shapes.len() {
             for k in h.shapes[sidx].prop_names {
@@ -3172,7 +3697,7 @@ pub fn Heap.alloc_array_buffer_with(mut h: Heap, move bytes: Vec<u8>) -> BufferI
     heap_alloc_array_buffer_full(mut h, move bytes, false, false, blen)
 }
 
-priv fn heap_alloc_array_buffer_full(
+pub fn heap_alloc_array_buffer_full(
     mut h: Heap,
     move bytes: Vec<u8>,
     resizable: bool,
@@ -3699,6 +4224,7 @@ pub fn Heap.env_parent(h: Heap, env: EnvId) -> Option<EnvId> {
 
 pub fn Heap.alloc_with_env(mut h: Heap, parent: Option<EnvId>, with_val: Value) -> EnvId {
     let eid = h.alloc_env(parent)
+    h.write_barrier_root(with_val)
     h.env_with_vals.insert(eid.raw, with_val)
     h.envs[eid.raw.to_u64()].env_flags |= ENV_FLAG_HAS_WITH
     h.env_epoch = h.env_epoch.wrapping_add(1u32)
@@ -3747,7 +4273,9 @@ pub fn Heap.env_define_const(mut h: Heap, env: EnvId, name: str, val: Value) {
 pub fn Heap.env_define_sloppy_immut(mut h: Heap, env: EnvId, name: str, val: Value) {
     let idx = env.raw.to_u64()
     if idx < h.envs.len() && h.envs[idx].alive {
-        h.envs[idx].bindings.insert(name.clone(), val.to_nan())
+        let nv = val.to_nan()
+        h.write_barrier_env_nan(env, nv)
+        h.envs[idx].bindings.insert(name.clone(), nv)
         let ss = if (h.envs[idx].env_flags & ENV_FLAG_HAS_SLOPPY_IMMUT) != 0u8 {
             h.env_sloppy_immut.remove(env.raw) ?? Set.new()
         } else {
@@ -3925,6 +4453,9 @@ pub fn Heap.alloc_bound_native_fn(
     } else {
         0u32
     }
+    if bound_data is .Some(bd) {
+        h.write_barrier_root(bd)
+    }
     if h.free_functions.try_pop() is .Some(raw) {
         h.functions[raw.to_u64()] = Function {
             native_id
@@ -3975,6 +4506,7 @@ pub fn Heap.ensure_fn_props(mut h: Heap, fid: FnId) -> ObjId {
                 configurable: true
                 is_accessor: false
             })
+            h.write_barrier_root(.Object(pid))
             h.functions[idx].props = .Some(pid)
             pid
         }
@@ -4024,86 +4556,73 @@ pub fn Heap.alloc_promise(mut h: Heap) -> PromiseId {
     id
 }
 
-pub fn Heap.alloc_regexp(
-    mut h: Heap,
-    pattern: str,
-    flags: str,
-    options: RegExpFlags,
-    move matcher: regex.Matcher,
-) -> RegExpId {
-    let has_named_groups = pattern.contains("(?<")
-    if h.free_regexps.try_pop() is .Some(raw) {
-        h.regexps[raw.to_u64()] = RegExp {
-            pattern: pattern.clone()
-            flags: flags.clone()
-            options
-            last_index: 0
-            matcher: .Some(move matcher)
-            has_named_groups
-        }
-        return RegExpId { raw }
+pub fn Heap.alloc_re_matcher(mut h: Heap, move matcher: regex.Matcher) -> u32 {
+    if h.free_re_matchers.try_pop() is .Some(raw) {
+        let idx = raw.to_u64()
+        h.re_matchers[idx] = .Some(move matcher)
+        h.re_matcher_in_cache[idx] = false
+        return raw
     }
-    let id = RegExpId { raw: h.regexps.len().to_u32() }
-    h.regexps.push(RegExp {
-        pattern: pattern.clone()
-        flags: flags.clone()
-        options
-        last_index: 0
-        matcher: .Some(move matcher)
-        has_named_groups
-    })
-    id
+    let idx = h.re_matchers.len().to_u32()
+    h.re_matchers.push(.Some(move matcher))
+    h.re_matcher_in_cache.push(false)
+    idx
 }
 
-pub fn Heap.alloc_regexp_with_ascii(
+pub fn Heap.re_cache_get(mut h: Heap, key: str) -> Option<CachedRegExpPlan> {
+    if std.mem.replace(mut h.re_cache, .None) is .Some(lru) {
+        let hit = lru.get_str(key)
+        h.re_cache = .Some(move lru)
+        return hit
+    }
+    .None
+}
+
+pub fn Heap.re_cache_put(mut h: Heap, move key: str, move plan: CachedRegExpPlan) {
+    let lru = match std.mem.replace(mut h.re_cache, .None) {
+        .Some(c) => move c
+        .None => match try cache.Lru.new<str, CachedRegExpPlan>(256u64) {
+            .Ok(c) => move c
+            .Err(_) => return
+        }
+    }
+    if plan.matcher_idx is .Some(midx) {
+        let mi = midx.to_u64()
+        if mi < h.re_matcher_in_cache.len() {
+            h.re_matcher_in_cache[mi] = true
+        }
+    }
+    if lru.push(move key, move plan) is .Some((_, evicted)) {
+        if evicted.matcher_idx is .Some(emidx) {
+            let emi = emidx.to_u64()
+            if emi < h.re_matcher_in_cache.len() {
+                h.re_matcher_in_cache[emi] = false
+            }
+        }
+    }
+    h.re_cache = .Some(move lru)
+}
+
+pub fn Heap.alloc_regexp_pooled(
     mut h: Heap,
     pattern: str,
     flags: str,
     options: RegExpFlags,
-    move matcher: regex.Matcher,
+    matcher_idx: Option<u32>,
     move ascii_fast: Option<AsciiFastRe>,
-) -> RegExpId {
-    let has_named_groups = pattern.contains("(?<")
-    if h.free_regexps.try_pop() is .Some(raw) {
-        h.regexps[raw.to_u64()] = RegExp {
-            pattern: pattern.clone()
-            flags: flags.clone()
-            options
-            last_index: 0
-            matcher: .Some(move matcher)
-            ascii_fast: move ascii_fast
-            has_named_groups
-        }
-        return RegExpId { raw }
-    }
-    let id = RegExpId { raw: h.regexps.len().to_u32() }
-    h.regexps.push(RegExp {
-        pattern: pattern.clone()
-        flags: flags.clone()
-        options
-        last_index: 0
-        matcher: .Some(move matcher)
-        ascii_fast: move ascii_fast
-        has_named_groups
-    })
-    id
-}
-
-pub fn Heap.alloc_regexp_bt(
-    mut h: Heap,
-    pattern: str,
-    flags: str,
-    options: RegExpFlags,
     use_bt: bool,
     fast_kind: u8,
 ) -> RegExpId {
+    let has_named_groups = pattern.contains("(?<")
     if h.free_regexps.try_pop() is .Some(raw) {
         h.regexps[raw.to_u64()] = RegExp {
             pattern: pattern.clone()
             flags: flags.clone()
             options
             last_index: 0
-            matcher: .None
+            matcher_idx
+            ascii_fast: move ascii_fast
+            has_named_groups
             use_bt
             fast_kind
         }
@@ -4115,11 +4634,47 @@ pub fn Heap.alloc_regexp_bt(
         flags: flags.clone()
         options
         last_index: 0
-        matcher: .None
+        matcher_idx
+        ascii_fast: move ascii_fast
+        has_named_groups
         use_bt
         fast_kind
     })
     id
+}
+
+pub fn Heap.alloc_regexp(
+    mut h: Heap,
+    pattern: str,
+    flags: str,
+    options: RegExpFlags,
+    move matcher: regex.Matcher,
+) -> RegExpId {
+    let midx = h.alloc_re_matcher(move matcher)
+    h.alloc_regexp_pooled(pattern, flags, options, .Some(midx), .None, false, 0u8)
+}
+
+pub fn Heap.alloc_regexp_with_ascii(
+    mut h: Heap,
+    pattern: str,
+    flags: str,
+    options: RegExpFlags,
+    move matcher: regex.Matcher,
+    move ascii_fast: Option<AsciiFastRe>,
+) -> RegExpId {
+    let midx = h.alloc_re_matcher(move matcher)
+    h.alloc_regexp_pooled(pattern, flags, options, .Some(midx), move ascii_fast, false, 0u8)
+}
+
+pub fn Heap.alloc_regexp_bt(
+    mut h: Heap,
+    pattern: str,
+    flags: str,
+    options: RegExpFlags,
+    use_bt: bool,
+    fast_kind: u8,
+) -> RegExpId {
+    h.alloc_regexp_pooled(pattern, flags, options, .None, .None, use_bt, fast_kind)
 }
 
 pub fn Heap.alloc_map(mut h: Heap) -> MapId {
@@ -4193,12 +4748,10 @@ pub fn Heap.value_svz_hash(h: Heap, v: Value) -> u64 {
         }
         .BigInt(bid) => {
             let idx = bid.raw.to_u64()
-            let acc: u64 = 14695981039346656037u64 ^ 0x0600000000000000u64
-            if idx < h.bigints.len() && h.bigints[idx].alive {
-                if h.bigints[idx].neg { acc = (acc ^ 1u64) * 1099511628211u64 }
-                for limb in h.bigints[idx].limbs {
-                    acc = (acc ^ limb.to_u64()) * 1099511628211u64
-                }
+            let acc: u64 = if idx < h.bigints.len() && h.bigints[idx].alive {
+                std.Hash.hash(h.bigints[idx].val) ^ 0x0600000000000000u64
+            } else {
+                0x0600000000000000u64
             }
             h.hash_key.hash13_le(acc, 8u64)
         }
@@ -4681,6 +5234,7 @@ pub fn Heap.alloc_generator(
     cur_env: EnvId,
     fn_env: EnvId,
 ) -> GeneratorId {
+    h.mark_nursery_dirty()
     if h.free_generators.try_pop() is .Some(raw) {
         let i = raw.to_u64()
         h.generators[i] = GeneratorData {
@@ -4717,46 +5271,32 @@ pub fn Heap.alloc_headers(mut h: Heap, move entries: Vec<HeaderEntry>) -> Header
     id
 }
 
-pub fn Heap.alloc_bigint(mut h: Heap, neg: bool, move limbs: Vec<u32>) -> BigIntId {
-    let trimmed = move limbs
-    while !trimmed.is_empty() && trimmed[trimmed.len() - 1] == 0u32 {
-        let _ = trimmed.try_pop()
-    }
-    let eff_neg = if trimmed.is_empty() { false } else { neg }
+pub fn Heap.alloc_bigint_val(mut h: Heap, move val: std.bigint.BigInt) -> BigIntId {
     if h.free_bigints.try_pop() is .Some(raw) {
         let i = raw.to_u64()
         h.bigints[i].alive = true
-        h.bigints[i].neg = eff_neg
-        h.bigints[i].limbs = move trimmed
+        h.bigints[i].val = move val
         return BigIntId { raw }
     }
     let id = BigIntId { raw: h.bigints.len().to_u32() }
-    h.bigints.push(BigIntData { neg: eff_neg, limbs: move trimmed })
+    h.bigints.push(BigIntData { val: move val })
     id
 }
 
 pub fn Heap.alloc_bigint_i64(mut h: Heap, v: i64) -> BigIntId {
-    if v == 0 {
-        return h.alloc_bigint(false, [])
-    }
-    let neg = v < 0
-    let mag: u64 = if v == std.i64.MIN {
-        9223372036854775808u64
-    } else if v < 0 {
-        (0 - v).to_u64()
-    } else {
-        v.to_u64()
-    }
-    let lo = (mag & 4294967295u64).to_u32()
-    let hi = (mag >> 32).to_u32()
-    let limbs: Vec<u32> = if hi != 0u32 { [lo, hi] } else { [lo] }
-    h.alloc_bigint(neg, move limbs)
+    h.alloc_bigint_val(std.bigint.BigInt.from_i64(v))
+}
+
+pub fn Heap.bigint_val(h: Heap, id: BigIntId) -> std.bigint.BigInt {
+    let idx = id.raw.to_u64()
+    if idx >= h.bigints.len() || !h.bigints[idx].alive { return std.bigint.BigInt.zero() }
+    h.bigints[idx].val.clone()
 }
 
 pub fn Heap.bigint_is_zero(h: Heap, id: BigIntId) -> bool {
     let idx = id.raw.to_u64()
     if idx >= h.bigints.len() || !h.bigints[idx].alive { return true }
-    h.bigints[idx].limbs.is_empty()
+    h.bigints[idx].val.is_zero()
 }
 
 pub fn Heap.bigint_eq(h: Heap, a: BigIntId, b: BigIntId) -> bool {
@@ -4765,91 +5305,20 @@ pub fn Heap.bigint_eq(h: Heap, a: BigIntId, b: BigIntId) -> bool {
     let ib = b.raw.to_u64()
     if ia >= h.bigints.len() || ib >= h.bigints.len() { return false }
     if !h.bigints[ia].alive || !h.bigints[ib].alive { return false }
-    if h.bigints[ia].neg != h.bigints[ib].neg { return false }
-    let la = h.bigints[ia].limbs.len()
-    let lb = h.bigints[ib].limbs.len()
-    if la != lb { return false }
-    for i in 0..la {
-        if h.bigints[ia].limbs[i] != h.bigints[ib].limbs[i] { return false }
-    }
-    true
-}
-
-priv fn limbs_to_decimal_str(limbs: Vec<u32>) -> str {
-    if limbs.is_empty() { return "0" }
-    let cur = limbs.clone()
-    let chunks: Vec<u32> = []
-    while !cur.is_empty() {
-        let rem: u64 = 0
-        loop (i: u64 = cur.len()) {
-            if i == 0 { break }
-            let k = i - 1
-            let v = (rem << 32) | cur[k].to_u64()
-            cur[k] = (v / 1_000_000_000u64).to_u32()
-            rem = v % 1_000_000_000u64
-            continue(k)
-        }
-        chunks.push(rem.to_u32())
-        while !cur.is_empty() && cur[cur.len() - 1] == 0u32 {
-            let _ = cur.try_pop()
-        }
-    }
-    let out = ""
-    loop (i: u64 = chunks.len()) {
-        if i == 0 { break }
-        let k = i - 1
-        let d = "${chunks[k]}"
-        if k + 1 < chunks.len() && d.len() < 9 {
-            out.push(std.text.repeat("0", 9 - d.len()))
-        }
-        out.push(d)
-        continue(k)
-    }
-    out
+    h.bigints[ia].val == h.bigints[ib].val
 }
 
 pub fn Heap.bigint_to_str(h: Heap, id: BigIntId) -> str {
     let idx = id.raw.to_u64()
     if idx >= h.bigints.len() || !h.bigints[idx].alive { return "0" }
-    if h.bigints[idx].limbs.is_empty() { return "0" }
-    let mag = limbs_to_decimal_str(h.bigints[idx].limbs)
-    if h.bigints[idx].neg { "-$mag" } else { mag }
+    h.bigints[idx].val.to_str()
 }
 
 pub fn Heap.bigint_to_radix_str(h: Heap, id: BigIntId, radix: u32) -> str {
-    if radix == 10 { return h.bigint_to_str(id) }
+    if radix < 2u32 || radix > 36u32 { return "0" }
     let idx = id.raw.to_u64()
     if idx >= h.bigints.len() || !h.bigints[idx].alive { return "0" }
-    if h.bigints[idx].limbs.is_empty() { return "0" }
-    let digits_table = "0123456789abcdefghijklmnopqrstuvwxyz"
-    let work = h.bigints[idx].limbs.clone()
-    let rev: Vec<u8> = []
-    let r = radix.to_u64()
-    while !work.is_empty() {
-        let rem: u64 = 0
-        loop (i: u64 = work.len()) {
-            if i == 0 { break }
-            let k = i - 1
-            let cur = (rem << 32) | work[k].to_u64()
-            work[k] = (cur / r).to_u32()
-            rem = cur % r
-            continue(k)
-        }
-        while !work.is_empty() && work[work.len() - 1] == 0u32 {
-            let _ = work.try_pop()
-        }
-        let d = if rem < 36 { digits_table.byte(rem) } else { '0' }
-        rev.push(d)
-    }
-    let out = std.bytes.Bytes.with_capacity(rev.len() + 1)
-    if h.bigints[idx].neg { out.push_byte('-') }
-    loop (i: u64 = rev.len()) {
-        if i == 0 { break }
-        let k = i - 1
-        out.push_byte(rev[k])
-        continue(k)
-    }
-    out.to_str() ?? "0"
+    h.bigints[idx].val.to_str_radix(radix)
 }
 
 pub fn Heap.alloc_proxy(mut h: Heap, target: Value, handler: Value) -> ProxyId {
@@ -4991,16 +5460,27 @@ pub fn Heap.collect_garbage_with_envs(
                                 } }
                             }
                         }
-                        let slen = h.obj_slot_len(idx)
-                        let in_n = if slen < OBJ_INLINE_CAP { slen } else { OBJ_INLINE_CAP }
-                        let ibase = idx << OBJ_INLINE_SHIFT
-                        for si in 0u64..in_n {
-                            let child = h.inline_slots[ibase + si]
-                            if child.is_gc_ref() { val_work.push(child.to_value()) }
-                        }
-                        if slen > OBJ_INLINE_CAP {
-                            for child in h.objects[idx].overflow_slots {
+                        if h.objects[idx].shape == DICT_SHAPE {
+                            if h.obj_dict_id.lookup(oid.raw) is .Some(did) {
+                                let di = did.to_u64()
+                                if di < h.dict_arena.len() {
+                                    for child in h.dict_arena[di].vals {
+                                        if child.is_gc_ref() { val_work.push(child.to_value()) }
+                                    }
+                                }
+                            }
+                        } else {
+                            let slen = h.obj_slot_len(idx)
+                            let in_n = if slen < OBJ_INLINE_CAP { slen } else { OBJ_INLINE_CAP }
+                            let ibase = idx << OBJ_INLINE_SHIFT
+                            for si in 0u64..in_n {
+                                let child = h.inline_slots[ibase + si]
                                 if child.is_gc_ref() { val_work.push(child.to_value()) }
+                            }
+                            if slen > OBJ_INLINE_CAP {
+                                for child in h.objects[idx].overflow_slots {
+                                    if child.is_gc_ref() { val_work.push(child.to_value()) }
+                                }
                             }
                         }
                     }
@@ -5246,6 +5726,12 @@ pub fn Heap.collect_garbage_with_envs(
                 if (prev_flags & OBJ_FLAG_HAS_SLOT_FLAGS) != 0u8 {
                     let _ = h.obj_slot_flags.remove(raw_i)
                 }
+                if h.objects[i].shape == DICT_SHAPE {
+                    h.free_obj_dict(raw_i)
+                }
+                if !h.obj_delete_counts.is_empty() {
+                    let _ = h.obj_delete_counts.remove(raw_i)
+                }
                 h.objects[i].alive = false
                 h.objects[i].extensible = true
                 h.objects[i].is_exotic = false
@@ -5373,16 +5859,24 @@ pub fn Heap.collect_garbage_with_envs(
 
     let live_regexps: u64 = 0
     let reclaimed_regexps: u64 = 0
+    let marked_re_matchers: Vec<bool> = Vec.filled<bool>(h.re_matchers.len(), false)
     h.free_regexps.clear()
     for i in 0..h.regexps.len() {
         if h.regexps[i].alive {
             if marked_regexps[i] {
                 live_regexps += 1
+                if h.regexps[i].matcher_idx is .Some(midx) {
+                    let mi = midx.to_u64()
+                    if mi < marked_re_matchers.len() {
+                        marked_re_matchers[mi] = true
+                    }
+                }
             } else {
                 h.regexps[i].alive = false
                 h.regexps[i].pattern = ""
                 h.regexps[i].flags = ""
-                h.regexps[i].matcher = .None
+                h.regexps[i].matcher_idx = .None
+                h.regexps[i].ascii_fast = .None
                 h.regexps[i].use_bt = false
                 h.regexps[i].fast_kind = 0
                 h.free_regexps.push(i.to_u32())
@@ -5390,6 +5884,17 @@ pub fn Heap.collect_garbage_with_envs(
             }
         } else {
             h.free_regexps.push(i.to_u32())
+        }
+    }
+    h.free_re_matchers.clear()
+    for i in 0..h.re_matchers.len() {
+        if h.re_matchers[i].is_some() {
+            if !marked_re_matchers[i] && !h.re_matcher_in_cache[i] {
+                h.re_matchers[i] = .None
+                h.free_re_matchers.push(i.to_u32())
+            }
+        } else {
+            h.free_re_matchers.push(i.to_u32())
         }
     }
 
@@ -5604,7 +6109,7 @@ pub fn Heap.collect_garbage_with_envs(
         if h.bigints[i].alive {
             if !marked_bigints[i] {
                 h.bigints[i].alive = false
-                h.bigints[i].limbs = []
+                h.bigints[i].val = std.bigint.BigInt.zero()
                 h.free_bigints.push(i.to_u32())
             }
         } else {
@@ -5631,6 +6136,7 @@ pub fn Heap.collect_garbage_with_envs(
     h.remembered_objects.clear()
     h.remembered_arrays.clear()
     h.dirty_envs.clear()
+    h.dirty_roots.clear()
     h.nursery_dirty = false
     h.allocs_since_gc = 0u32
     let live_total = live_objs + live_arrs
@@ -5692,25 +6198,46 @@ pub fn Heap.collect_minor_nursery(mut h: Heap, roots: Vec<Value>, env_roots: Vec
             for v in h.envs[eidx].bindings.values_view() {
                 if h.val_is_young_nan(v) { work.push(v) }
             }
+            if (h.envs[eidx].env_flags & ENV_FLAG_HAS_WITH) != 0u8 {
+                if h.env_with_vals.lookup(raw_e) is .Some(wv) {
+                    let nv = wv.to_nan()
+                    if h.val_is_young_nan(nv) { work.push(nv) }
+                }
+            }
         }
     }
     h.dirty_envs.clear()
+    for dr in h.dirty_roots {
+        if h.val_is_young_nan(dr) { work.push(dr) }
+    }
+    h.dirty_roots.clear()
 
     for raw_o in h.remembered_objects {
         let oidx = raw_o.to_u64()
         if oidx < h.objects.len() {
             h.objects[oidx].obj_flags &= ~OBJ_FLAG_REMEMBERED
             if h.objects[oidx].alive {
-                let slen = h.obj_slot_len(oidx)
-                let in_n = if slen < OBJ_INLINE_CAP { slen } else { OBJ_INLINE_CAP }
-                let ibase = oidx << OBJ_INLINE_SHIFT
-                for si in 0u64..in_n {
-                    let sv = h.inline_slots[ibase + si]
-                    if h.val_is_young_nan(sv) { work.push(sv) }
-                }
-                if slen > OBJ_INLINE_CAP {
-                    for sv in h.objects[oidx].overflow_slots {
+                if h.objects[oidx].shape == DICT_SHAPE {
+                    if h.obj_dict_id.lookup(raw_o) is .Some(did) {
+                        let di = did.to_u64()
+                        if di < h.dict_arena.len() {
+                            for sv in h.dict_arena[di].vals {
+                                if h.val_is_young_nan(sv) { work.push(sv) }
+                            }
+                        }
+                    }
+                } else {
+                    let slen = h.obj_slot_len(oidx)
+                    let in_n = if slen < OBJ_INLINE_CAP { slen } else { OBJ_INLINE_CAP }
+                    let ibase = oidx << OBJ_INLINE_SHIFT
+                    for si in 0u64..in_n {
+                        let sv = h.inline_slots[ibase + si]
                         if h.val_is_young_nan(sv) { work.push(sv) }
+                    }
+                    if slen > OBJ_INLINE_CAP {
+                        for sv in h.objects[oidx].overflow_slots {
+                            if h.val_is_young_nan(sv) { work.push(sv) }
+                        }
                     }
                 }
                 if h.objects[oidx].proto is .Some(poid) {
@@ -5777,16 +6304,27 @@ pub fn Heap.collect_minor_nursery(mut h: Heap, roots: Vec<Value>, env_roots: Vec
                         } }
                     }
                 }
-                let slen = h.obj_slot_len(idx)
-                let in_n = if slen < OBJ_INLINE_CAP { slen } else { OBJ_INLINE_CAP }
-                let ibase = idx << OBJ_INLINE_SHIFT
-                for si in 0u64..in_n {
-                    let child = h.inline_slots[ibase + si]
-                    if h.val_is_young_nan(child) { work.push(child) }
-                }
-                if slen > OBJ_INLINE_CAP {
-                    for child in h.objects[idx].overflow_slots {
+                if h.objects[idx].shape == DICT_SHAPE {
+                    if h.obj_dict_id.lookup(nv.raw.to_u32()) is .Some(did) {
+                        let di = did.to_u64()
+                        if di < h.dict_arena.len() {
+                            for child in h.dict_arena[di].vals {
+                                if h.val_is_young_nan(child) { work.push(child) }
+                            }
+                        }
+                    }
+                } else {
+                    let slen = h.obj_slot_len(idx)
+                    let in_n = if slen < OBJ_INLINE_CAP { slen } else { OBJ_INLINE_CAP }
+                    let ibase = idx << OBJ_INLINE_SHIFT
+                    for si in 0u64..in_n {
+                        let child = h.inline_slots[ibase + si]
                         if h.val_is_young_nan(child) { work.push(child) }
+                    }
+                    if slen > OBJ_INLINE_CAP {
+                        for child in h.objects[idx].overflow_slots {
+                            if h.val_is_young_nan(child) { work.push(child) }
+                        }
                     }
                 }
             }
@@ -5836,6 +6374,8 @@ pub fn Heap.collect_minor_nursery(mut h: Heap, roots: Vec<Value>, env_roots: Vec
         if (f & OBJ_FLAG_IS_PROTO) != 0u8 { reclaimed_proto = true }
         if (f & OBJ_FLAG_HAS_PROP_META) != 0u8 { let _ = h.obj_prop_meta.remove(raw_o) }
         if (f & OBJ_FLAG_HAS_SLOT_FLAGS) != 0u8 { let _ = h.obj_slot_flags.remove(raw_o) }
+        if h.objects[i].shape == DICT_SHAPE { h.free_obj_dict(raw_o) }
+        if !h.obj_delete_counts.is_empty() { let _ = h.obj_delete_counts.remove(raw_o) }
         h.objects[i].alive = false
         h.objects[i].extensible = true
         h.objects[i].is_exotic = false

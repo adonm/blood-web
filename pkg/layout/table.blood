@@ -1886,6 +1886,156 @@ priv fn measure_table_intrinsic_widths_opts(
     IntrinsicWidths { min_w: inner_min, max_w: inner_max }
 }
 
+@derive(Copy, Eq)
+priv struct TableRowState {
+    height: f32 = 0.0
+    is_constrained: bool = false
+    pct: Option<f32> = .None
+    is_empty: bool = true
+    originates_rowspan: bool = false
+    is_tbody: bool = true
+    rg_h_px: Option<f32> = .None
+    collapsed: bool = false
+}
+
+/// TablesNG rowspan cell deficit distribution across spanned rows `[r0, r1)`.
+/// Comparator: `(row_end ASC, row_idx DESC, height DESC)` — guarantees enclosed inner spans run
+/// before enclosing outer spans, earlier spans run before later overlapping spans, and taller
+/// identical-range spans run first.
+/// Deficit bucket order:
+/// 1. Percentage rows (when definite `pct_basis` exists) up to their percentage target.
+/// 2. Empty rows in `(r0 + 1)..r1` that originate a `rowspan > 1` cell (distributed evenly).
+/// 3. Unconstrained non-empty rows (distributed proportionally to existing height).
+/// 4. If all spanned rows are empty (`sum == 0`), the last spanned row gets all deficit.
+/// 5. Constrained non-empty rows (distributed proportionally to existing height).
+priv fn distribute_rowspan_cells(
+    mut rows: Vec<TableRowState>,
+    placed: Vec<TablePlacedCell>,
+    cell_natural_h: Vec<f32>,
+    rspan_cells: Vec<u64>,
+    bsp_v: f32,
+    pct_basis: Option<f32>,
+) {
+    let nr = rows.len()
+    if rspan_cells.is_empty() || nr == 0 { return }
+    let sorted = rspan_cells.clone()
+    if sorted.len() > 1 {
+        for i in 1..sorted.len() {
+            let key = sorted[i]
+            let kc = placed[key]
+            let kh = cell_natural_h[key]
+            let j = i
+            while j > 0 {
+                let prev = sorted[j - 1]
+                let pc = placed[prev]
+                let ph = cell_natural_h[prev]
+                let swap_needed = if pc.row_end != kc.row_end {
+                    pc.row_end > kc.row_end
+                } else if pc.row_idx != kc.row_idx {
+                    pc.row_idx < kc.row_idx
+                } else {
+                    ph < kh
+                }
+                if !swap_needed { break }
+                sorted[j] = prev
+                j -= 1
+            }
+            sorted[j] = key
+        }
+    }
+    for si in 0..sorted.len() {
+        let pi = sorted[si]
+        let pc = placed[pi]
+        let r0 = std.num.min(pc.row_idx, nr)
+        let r1 = std.num.min(pc.row_end, nr)
+        if r1 <= r0 { continue }
+        let span_r = r1 - r0
+        let cur_sum: f32 = (span_r - 1).to_f32() * bsp_v
+        for r in r0..r1 { cur_sum += rows[r].height }
+        let needed = cell_natural_h[pi]
+        let excess = needed - cur_sum
+        if excess <= 0.001 { continue }
+
+        // Bucket 1: percentage phase (only when definite percentage resolution basis exists)
+        if pct_basis is .Some(pb) && pb > 0.0 {
+            let sum_gap: f32 = 0.0
+            for r in r0..r1 {
+                if rows[r].pct is .Some(p) && p > 0.0 {
+                    let target = pb * p / 100.0
+                    if target > rows[r].height + 0.001 {
+                        sum_gap += target - rows[r].height
+                    }
+                }
+            }
+            if sum_gap > 0.001 {
+                let dist = f32_min(excess, sum_gap)
+                for r in r0..r1 {
+                    if rows[r].pct is .Some(p) && p > 0.0 {
+                        let target = pb * p / 100.0
+                        if target > rows[r].height + 0.001 {
+                            let add = dist * ((target - rows[r].height) / sum_gap)
+                            rows[r].height += add
+                            if rows[r].height > 0.001 { rows[r].is_empty = false }
+                        }
+                    }
+                }
+                excess -= dist
+                if excess <= 0.001 { continue }
+            }
+        }
+
+        // Bucket 2: empty rows strictly after r0 that originate a rowspan > 1 cell
+        let orig_cnt: u64 = 0
+        for r in (r0 + 1)..r1 {
+            if rows[r].originates_rowspan && rows[r].height <= 0.001 {
+                orig_cnt += 1
+            }
+        }
+        if orig_cnt > 0 {
+            let add = excess / orig_cnt.to_f32()
+            for r in (r0 + 1)..r1 {
+                if rows[r].originates_rowspan && rows[r].height <= 0.001 {
+                    rows[r].height += add
+                    rows[r].is_empty = false
+                }
+            }
+            continue
+        }
+
+        // Bucket 3: unconstrained non-empty rows grow proportionally to existing height
+        let unc_sum: f32 = 0.0
+        let all_sum: f32 = 0.0
+        for r in r0..r1 {
+            all_sum += rows[r].height
+            if !rows[r].is_constrained && rows[r].height > 0.001 {
+                unc_sum += rows[r].height
+            }
+        }
+        if unc_sum > 0.001 {
+            for r in r0..r1 {
+                if !rows[r].is_constrained && rows[r].height > 0.001 {
+                    rows[r].height += excess * (rows[r].height / unc_sum)
+                }
+            }
+            continue
+        }
+
+        // Bucket 4: all spanned rows are empty -> last spanned row gets all remaining deficit
+        if all_sum <= 0.001 {
+            rows[r1 - 1].height += excess
+            rows[r1 - 1].is_empty = false
+            continue
+        }
+
+        // Bucket 5: constrained rows grow proportionally to current height
+        for r in r0..r1 {
+            if rows[r].height > 0.001 {
+                rows[r].height += excess * (rows[r].height / all_sum)
+            }
+        }
+    }
+}
+
 priv fn solve_table_children(
     mut blocks: Vec<BlockNode>,
     dom: web_html.Arena,
@@ -1968,6 +2118,12 @@ priv fn solve_table_children(
                 metrics, mut cache, mut abs_queue, mut fixed_queue,
             )
             cur_bot_y = cap_end + cap_mb
+        }
+        blocks[table_bid.index()].table_baseline = if table_tag == "__anon_table" || nr == 0 {
+            .Some(TableBaselineInfo { has_baseline: false, first_baseline_offset: 0.0, last_baseline_offset: 0.0 })
+        } else {
+            let bl_off = (grid_top_y + bsp_v) - table_box_y
+            .Some(TableBaselineInfo { has_baseline: true, first_baseline_offset: bl_off, last_baseline_offset: bl_off })
         }
         return (f32_max(cur_bot_y - content_y, 0.0), inner_w, false)
     }
@@ -2294,16 +2450,10 @@ priv fn solve_table_children(
         inner_w
     }
 
-    // 3. Measure all rows & cells FIRST (before applying visibility: collapse!)
-    let row_h: Vec<f32> = Vec.with_capacity(nr)
-    let row_has_explicit_h: Vec<bool> = Vec.with_capacity(nr)
-    let row_is_pct_h: Vec<bool> = Vec.with_capacity(nr)
-    let row_collapsed: Vec<bool> = Vec.with_capacity(nr)
-    let row_rg_h_px: Vec<Option<f32>> = Vec.with_capacity(nr)
-    let row_is_tbody: Vec<bool> = Vec.with_capacity(nr)
+    // 3. Pass 1: Measure all rows & cells intrinsically (TableIntrinsicPercentMode, before visibility: collapse)
+    let row_states: Vec<TableRowState> = Vec.with_capacity(nr)
     for _ in 0..nr {
-        row_rg_h_px.push(.None)
-        row_is_tbody.push(true)
+        row_states.push(TableRowState {})
     }
     if ts_idx_opt is .Some(ti) {
         for rg in extras.tables[ti].row_groups {
@@ -2311,65 +2461,50 @@ priv fn solve_table_children(
             let r1 = std.num.min(rg.row_end, nr)
             for r in r0..r1 {
                 if rg.height_px is .Some(rgh) && rgh > 0.0 {
-                    row_rg_h_px[r] = .Some(rgh)
+                    row_states[r].rg_h_px = .Some(rgh)
                 }
                 if rg.kind != 1u8 {
-                    row_is_tbody[r] = false
+                    row_states[r].is_tbody = false
+                }
+                if rg.visibility_collapse {
+                    row_states[r].collapsed = true
                 }
             }
         }
     }
-    let row_abs_ranges: Vec<(u64, u64)> = Vec.with_capacity(nr)
     for r in 0..nr {
         let ridx = grid.rows[r].index()
         let rst = blocks[ridx].style
         let rh: f32 = 0.0
-        let has_eh = false
-        let is_ph = false
+        let constrained = false
+        let pct_opt: Option<f32> = .None
         if nc > 0 || has_definite_table_width || any_rg_def_h {
             if rst.height is .Some(h) && h >= 0.0 {
                 rh = h
-                has_eh = true
+                constrained = true
             } else if rst.height_mode == .Percent && rst.height_percent is .Some(hp) {
                 let eff_hp = f32_min(f32_max(hp, 0.0), 100.0)
-                if min_inner_h > 0.0 {
-                    let avail_rows_h = f32_max(min_inner_h - top_cap_h - (nr + 1).to_f32() * bsp_v, 0.0)
-                    rh = avail_rows_h * eff_hp / 100.0
-                    has_eh = true
-                    is_ph = true
-                } else if row_rg_h_px[r] is .Some(rgh) {
-                    rh = rgh * eff_hp / 100.0
-                    has_eh = true
-                    is_ph = true
-                }
+                pct_opt = .Some(eff_hp)
             }
             if rst.min_height is .Some(mh) && mh > rh { rh = mh }
         }
-        row_h.push(rh)
-        row_has_explicit_h.push(has_eh)
-        row_is_pct_h.push(is_ph)
-        row_collapsed.push(rst.visibility_collapse)
-        row_abs_ranges.push((0, 0))
-    }
-    if ts_idx_opt is .Some(ti) {
-        for rg in extras.tables[ti].row_groups {
-            if rg.visibility_collapse {
-                let r0 = std.num.min(rg.row_start, nr)
-                let r1 = std.num.min(rg.row_end, nr)
-                for r in r0..r1 { row_collapsed[r] = true }
-            }
+        row_states[r].height = rh
+        row_states[r].is_constrained = constrained
+        row_states[r].pct = pct_opt
+        row_states[r].is_empty = rh <= 0.001
+        if rst.visibility_collapse {
+            row_states[r].collapsed = true
         }
     }
 
-    // Group placed cells by row for layout
     let cell_natural_h: Vec<f32> = Vec.with_capacity(grid.placed.len())
-    let cell_abs_ranges: Vec<(u64, u64)> = Vec.with_capacity(grid.placed.len())
     for _ in 0..grid.placed.len() {
         cell_natural_h.push(0.0)
-        cell_abs_ranges.push((0, 0))
     }
 
     let rspan_cells: Vec<u64> = []
+    let saved_tipm_p1 = cache.table_intrinsic_pct_mode
+    cache.table_intrinsic_pct_mode = true
     for pi in 0..grid.placed.len() {
         let pc = grid.placed[pi]
         let cell_idx = pc.cell_bid.index()
@@ -2381,37 +2516,25 @@ priv fn solve_table_children(
             if c1 - c0 > 1 { cw += (c1 - c0 - 1).to_f32() * bsp_h }
         }
         let cx = if c0 < nc { init_col_x[c0] } else { content_x + bsp_h }
-        let abs_s = abs_queue.len()
         let cell_st = blocks[cell_idx].style
-        let cell_has_eh = cell_st.height.is_some() || cell_st.height_mode == .Percent
+        let cell_has_fixed_h = match cell_st.height {
+            .Some(h) => h > 0.0
+            .None => false
+        }
         let cell_round_para = blocks[cell_idx].kind is .Paragraph { .. } && cell_st.height.is_none() && cell_st.line_height == 1.55
         let cell_norm_lh = extras.keep_all_elements && cell_round_para
-        let cell_scroll_clip = cell_st.overflow != .Visible
-        let cell_pct_forced_h: Option<f32> = if cell_scroll_clip && cell_st.height_mode == .Percent && min_inner_h > 0.0 {
+        let cell_scroll_pct_h: Option<f32> = if cell_st.overflow != .Visible && cell_st.height_mode == .Percent && min_inner_h > 0.0 {
             let hp = f32_min(f32_max(cell_st.height_percent ?? 100.0, 0.0), 100.0)
             let avail_h = f32_max(min_inner_h - top_cap_h - (nr + 1).to_f32() * bsp_v, 0.0)
             .Some(avail_h * hp / 100.0)
-        } else if !cell_has_eh {
-            // CSS Tables 3: unresolvable percentage-height child with scrollable overflow (auto/scroll)
-            // resolves to 0px in the first pass; unscrollable overflow (hidden) resolves as auto.
-            let has_scroll_pct_child = match blocks[cell_idx].kind {
-                .Container { children } if children.len() == 1 => {
-                    let ch_st = blocks[children[0].index()].style
-                    (ch_st.overflow == .Auto || ch_st.overflow == .Scroll) && ch_st.height_mode == .Percent
-                }
-                _ => false
-            }
-            if has_scroll_pct_child {
-                .Some(0.0)
-            } else {
-                .None
-            }
         } else {
             .None
         }
         if cell_norm_lh {
             blocks[cell_idx].style.line_height = 1.2
         }
+        let da_p1: Vec<DeferredPos> = []
+        let df_p1: Vec<DeferredPos> = []
         let ch_res = solve_block_at_opts_ex(
             mut blocks,
             dom,
@@ -2421,21 +2544,19 @@ priv fn solve_table_children(
             0.0,
             f32_max(cw, 0.0),
             .Some(f32_max(cw, 0.0)),
-            cell_pct_forced_h,
+            cell_scroll_pct_h,
             f32_max(uncollapsed_grid_w - 2.0 * bsp_h, cw),
-            cell_pct_forced_h,
-            cell_pct_forced_h.is_some(),
+            cell_scroll_pct_h,
+            cell_scroll_pct_h.is_some(),
             metrics,
             mut cache,
-            mut abs_queue,
-            mut fixed_queue,
+            mut da_p1,
+            mut df_p1,
         )
-        let abs_e = abs_queue.len()
         if cell_norm_lh {
             blocks[cell_idx].style.line_height = 1.55
         }
-        cell_abs_ranges[pi] = (abs_s, abs_e)
-        let nat_h = if cell_pct_forced_h is .Some(fh) {
+        let nat_h = if cell_scroll_pct_h is .Some(fh) {
             fh
         } else {
             let nh = f32_max(blocks[cell_idx].rect.height, ch_res.bottom)
@@ -2448,93 +2569,39 @@ priv fn solve_table_children(
         cell_natural_h[pi] = nat_h
         if pc.row_span <= 1 {
             if pc.row_idx < nr {
-                if nat_h > row_h[pc.row_idx] { row_h[pc.row_idx] = nat_h }
-                if cell_has_eh {
-                    row_has_explicit_h[pc.row_idx] = true
+                if nat_h > row_states[pc.row_idx].height {
+                    row_states[pc.row_idx].height = nat_h
+                }
+                if nat_h > 0.001 || !is_empty_table_cell(blocks, pc.cell_bid) {
+                    row_states[pc.row_idx].is_empty = false
+                }
+                if cell_has_fixed_h {
+                    row_states[pc.row_idx].is_constrained = true
                 }
             }
         } else {
+            if pc.row_idx < nr {
+                row_states[pc.row_idx].originates_rowspan = true
+            }
             rspan_cells.push(pi)
         }
     }
+    cache.table_intrinsic_pct_mode = saved_tipm_p1
 
-    // 4. Rowspan height redistribution (CSS Tables 3 / TablesNG: sort by row_end asc, row_idx desc, height desc)
-    if rspan_cells.len() > 1 {
-        for i in 1..rspan_cells.len() {
-            let key = rspan_cells[i]
-            let kc = grid.placed[key]
-            let kh = cell_natural_h[key]
-            let j = i
-            while j > 0 {
-                let prev = rspan_cells[j - 1]
-                let pc = grid.placed[prev]
-                let ph = cell_natural_h[prev]
-                let swap_needed = if pc.row_end != kc.row_end {
-                    pc.row_end > kc.row_end
-                } else if pc.row_idx != kc.row_idx {
-                    pc.row_idx < kc.row_idx
-                } else {
-                    ph < kh
-                }
-                if !swap_needed { break }
-                rspan_cells[j] = prev
-                j -= 1
-            }
-            rspan_cells[j] = key
-        }
-    }
-    for si in 0..rspan_cells.len() {
-        let pi = rspan_cells[si]
-        let pc = grid.placed[pi]
-        let r0 = std.num.min(pc.row_idx, nr)
-        let r1 = std.num.min(pc.row_end, nr)
-        if r1 <= r0 { continue }
-        let span_r = r1 - r0
-        let cur_sum: f32 = (span_r - 1).to_f32() * bsp_v
-        for r in r0..r1 { cur_sum += row_h[r] }
-        let needed = cell_natural_h[pi]
-        if needed > cur_sum + 0.001 {
-            let excess = needed - cur_sum
-            let auto_cnt: u64 = 0
-            let auto_sum: f32 = 0.0
-            let all_sum: f32 = 0.0
-            for r in r0..r1 {
-                all_sum += row_h[r]
-                if !row_has_explicit_h[r] {
-                    auto_cnt += 1
-                    auto_sum += row_h[r]
-                }
-            }
-            if auto_sum > 0.001 {
-                for r in r0..r1 {
-                    if !row_has_explicit_h[r] { row_h[r] += excess * (row_h[r] / auto_sum) }
-                }
-            } else if all_sum > 0.001 {
-                for r in r0..r1 { row_h[r] += excess * (row_h[r] / all_sum) }
-            } else if auto_cnt > 0 {
-                let add = excess / auto_cnt.to_f32()
-                for r in r0..r1 {
-                    if !row_has_explicit_h[r] { row_h[r] += add }
-                }
-            } else {
-                let add = excess / span_r.to_f32()
-                for r in r0..r1 { row_h[r] += add }
-            }
-        }
-    }
+    // 4. Unified TablesNG rowspan / row-group / table height distribution
+    // Phase 4A: Natural rowspan redistribution (without percentage resolution basis)
+    distribute_rowspan_cells(mut row_states, grid.placed, cell_natural_h, rspan_cells, bsp_v, .None)
 
-    // 5. Row-group definite height redistribution
+    // Phase 4B: Row-group definite height redistribution
     if ts_idx_opt is .Some(ti) && nr > 0 {
         for rg in extras.tables[ti].row_groups {
             let r0 = std.num.min(rg.row_start, nr)
             let r1 = std.num.min(rg.row_end, nr)
             if r1 <= r0 { continue }
-            let rg_is_pct = false
             let target_rgh: Option<f32> = match rg.height_px {
                 .Some(h) if h > 0.0 => .Some(h)
                 _ => match rg.height_pct {
                     .Some(hp) if hp > 0.0 && min_inner_h > 0.0 => {
-                        rg_is_pct = true
                         let eff_hp = f32_min(hp, 100.0)
                         let avail_rows_h = f32_max(min_inner_h - top_cap_h - (nr + 1).to_f32() * bsp_v, 0.0)
                         .Some(avail_rows_h * eff_hp / 100.0)
@@ -2545,40 +2612,66 @@ priv fn solve_table_children(
             if target_rgh is .Some(rgh) {
                 let cnt = r1 - r0
                 let cur_rg: f32 = (cnt - 1).to_f32() * bsp_v
-                let auto_cnt: u64 = 0
-                let auto_sum: f32 = 0.0
-                let all_sum: f32 = 0.0
-                for r in r0..r1 {
-                    cur_rg += row_h[r]
-                    all_sum += row_h[r]
-                    if !row_has_explicit_h[r] {
-                        auto_cnt += 1
-                        auto_sum += row_h[r]
-                    }
-                }
-                if rgh > cur_rg + 0.001 {
-                    let excess = rgh - cur_rg
-                    if auto_cnt > 0 {
-                        if auto_sum > 0.001 {
-                            for r in r0..r1 {
-                                if !row_has_explicit_h[r] { row_h[r] += excess * (row_h[r] / auto_sum) }
-                            }
-                        } else {
-                            let add = excess / auto_cnt.to_f32()
-                            for r in r0..r1 {
-                                if !row_has_explicit_h[r] { row_h[r] += add }
+                for r in r0..r1 { cur_rg += row_states[r].height }
+                let excess = rgh - cur_rg
+                if excess > 0.001 {
+                    // Priority 1: percentage rows within row-group
+                    let rg_rows_basis = f32_max(rgh - (cnt - 1).to_f32() * bsp_v, 0.0)
+                    let pct_gap_sum: f32 = 0.0
+                    for r in r0..r1 {
+                        if row_states[r].pct is .Some(p) && p > 0.0 {
+                            let tgt = rg_rows_basis * p / 100.0
+                            if tgt > row_states[r].height + 0.001 {
+                                pct_gap_sum += tgt - row_states[r].height
                             }
                         }
-                    } else if all_sum > 0.001 {
-                        for r in r0..r1 { row_h[r] += excess * (row_h[r] / all_sum) }
-                    } else {
-                        let add = excess / cnt.to_f32()
-                        for r in r0..r1 { row_h[r] += add }
+                    }
+                    if pct_gap_sum > 0.001 {
+                        let dist = f32_min(excess, pct_gap_sum)
+                        for r in r0..r1 {
+                            if row_states[r].pct is .Some(p) && p > 0.0 {
+                                let tgt = rg_rows_basis * p / 100.0
+                                if tgt > row_states[r].height + 0.001 {
+                                    row_states[r].height += dist * ((tgt - row_states[r].height) / pct_gap_sum)
+                                }
+                            }
+                        }
+                        excess -= dist
+                    }
+                    if excess > 0.001 {
+                        let auto_cnt: u64 = 0
+                        let auto_sum: f32 = 0.0
+                        let all_sum: f32 = 0.0
+                        for r in r0..r1 {
+                            all_sum += row_states[r].height
+                            if !row_states[r].is_constrained {
+                                auto_cnt += 1
+                                auto_sum += row_states[r].height
+                            }
+                        }
+                        if auto_cnt > 0 {
+                            if auto_sum > 0.001 {
+                                for r in r0..r1 {
+                                    if !row_states[r].is_constrained {
+                                        row_states[r].height += excess * (row_states[r].height / auto_sum)
+                                    }
+                                }
+                            } else {
+                                let add = excess / auto_cnt.to_f32()
+                                for r in r0..r1 {
+                                    if !row_states[r].is_constrained { row_states[r].height += add }
+                                }
+                            }
+                        } else if all_sum > 0.001 {
+                            for r in r0..r1 { row_states[r].height += excess * (row_states[r].height / all_sum) }
+                        } else {
+                            let add = excess / cnt.to_f32()
+                            for r in r0..r1 { row_states[r].height += add }
+                        }
                     }
                 }
                 for r in r0..r1 {
-                    row_has_explicit_h[r] = true
-                    if rg_is_pct { row_is_pct_h[r] = true }
+                    row_states[r].is_constrained = true
                 }
             }
         }
@@ -2587,94 +2680,134 @@ priv fn solve_table_children(
     // Measure bottom captions height before table height redistribution
     let bot_cap_est_h: f32 = 0.0
     if !grid.bottom_captions.is_empty() && min_inner_h > 0.0 {
-        // Estimate bottom caption height if needed
         for cap in grid.bottom_captions {
             let cst = blocks[cap.index()].style
             if cst.height is .Some(ch) { bot_cap_est_h += ch + cst.margin.top + cst.margin.bottom }
         }
     }
 
-    // 6. Table definite height redistribution across rows (CSS Tables 3: prioritize tbody when thead/tfoot is empty or explicitly sized)
+    // Phase 4C: Table definite height redistribution across rows (percent rows first, then unconstrained, then fixed)
+    let table_pct_basis: Option<f32> = .None
     if nr > 0 && min_inner_h > 0.0 {
         let total_bsp_v = (nr + 1).to_f32() * bsp_v
         let cur_grid_h = total_bsp_v
         let any_tbody = false
         let has_non_tbody_auto_content = false
         for r in 0..nr {
-            cur_grid_h += row_h[r]
-            if row_is_tbody[r] {
+            cur_grid_h += row_states[r].height
+            if row_states[r].is_tbody {
                 any_tbody = true
-            } else if !row_has_explicit_h[r] && row_h[r] > 0.001 {
+            } else if !row_states[r].is_constrained && row_states[r].height > 0.001 {
                 has_non_tbody_auto_content = true
             }
         }
         let prio_tbody = any_tbody && !has_non_tbody_auto_content
         let avail_grid_h = f32_max(min_inner_h - top_cap_h - bot_cap_est_h, 0.0)
-        if avail_grid_h > cur_grid_h + 0.001 {
-            let excess = avail_grid_h - cur_grid_h
-            let auto_cnt: u64 = 0
-            let auto_sum: f32 = 0.0
-            let fixed_cnt_h: u64 = 0
-            let fixed_sum_h: f32 = 0.0
-            let all_sum: f32 = 0.0
-            let elig_cnt: u64 = 0
+        let avail_rows_h = f32_max(avail_grid_h - total_bsp_v, 0.0)
+        table_pct_basis = .Some(avail_rows_h)
+        let excess = avail_grid_h - cur_grid_h
+        if excess > 0.001 {
+            // Priority 1: Percentage rows grow up to their percentage target (clamped by available excess)
+            let pct_gap_sum: f32 = 0.0
             for r in 0..nr {
-                if prio_tbody && !row_is_tbody[r] { continue }
-                elig_cnt += 1
-                all_sum += row_h[r]
-                if !row_has_explicit_h[r] {
-                    auto_cnt += 1
-                    auto_sum += row_h[r]
-                } else if !row_is_pct_h[r] {
-                    fixed_cnt_h += 1
-                    fixed_sum_h += row_h[r]
+                if prio_tbody && !row_states[r].is_tbody { continue }
+                if row_states[r].pct is .Some(p) && p > 0.0 {
+                    let tgt = avail_rows_h * p / 100.0
+                    if tgt > row_states[r].height + 0.001 {
+                        pct_gap_sum += tgt - row_states[r].height
+                    }
                 }
             }
-            if auto_cnt > 0 {
-                if auto_sum > 0.001 {
-                    for r in 0..nr {
-                        if (!prio_tbody || row_is_tbody[r]) && !row_has_explicit_h[r] {
-                            row_h[r] += excess * (row_h[r] / auto_sum)
-                        }
-                    }
-                } else {
-                    let add = excess / auto_cnt.to_f32()
-                    for r in 0..nr {
-                        if (!prio_tbody || row_is_tbody[r]) && !row_has_explicit_h[r] {
-                            row_h[r] += add
-                        }
-                    }
-                }
-            } else if fixed_cnt_h > 0 {
-                if fixed_sum_h > 0.001 {
-                    for r in 0..nr {
-                        if (!prio_tbody || row_is_tbody[r]) && row_has_explicit_h[r] && !row_is_pct_h[r] {
-                            row_h[r] += excess * (row_h[r] / fixed_sum_h)
-                        }
-                    }
-                } else {
-                    let add = excess / fixed_cnt_h.to_f32()
-                    for r in 0..nr {
-                        if (!prio_tbody || row_is_tbody[r]) && row_has_explicit_h[r] && !row_is_pct_h[r] {
-                            row_h[r] += add
-                        }
-                    }
-                }
-            } else if all_sum > 0.001 {
+            if pct_gap_sum > 0.001 {
+                let dist = f32_min(excess, pct_gap_sum)
                 for r in 0..nr {
-                    if !prio_tbody || row_is_tbody[r] {
-                        row_h[r] += excess * (row_h[r] / all_sum)
+                    if prio_tbody && !row_states[r].is_tbody { continue }
+                    if row_states[r].pct is .Some(p) && p > 0.0 {
+                        let tgt = avail_rows_h * p / 100.0
+                        if tgt > row_states[r].height + 0.001 {
+                            row_states[r].height += dist * ((tgt - row_states[r].height) / pct_gap_sum)
+                            row_states[r].is_empty = false
+                        }
                     }
                 }
-            } else if elig_cnt > 0 {
-                let add = excess / elig_cnt.to_f32()
+                excess -= dist
+            }
+
+            if excess > 0.001 {
+                let auto_cnt: u64 = 0
+                let auto_sum: f32 = 0.0
+                let fixed_cnt_h: u64 = 0
+                let fixed_sum_h: f32 = 0.0
+                let all_sum: f32 = 0.0
+                let elig_cnt: u64 = 0
                 for r in 0..nr {
-                    if !prio_tbody || row_is_tbody[r] {
-                        row_h[r] += add
+                    if prio_tbody && !row_states[r].is_tbody { continue }
+                    elig_cnt += 1
+                    all_sum += row_states[r].height
+                    if !row_states[r].is_constrained && row_states[r].pct.is_none() {
+                        auto_cnt += 1
+                        auto_sum += row_states[r].height
+                    } else if row_states[r].is_constrained && row_states[r].pct.is_none() {
+                        fixed_cnt_h += 1
+                        fixed_sum_h += row_states[r].height
+                    }
+                }
+                if auto_cnt > 0 {
+                    if auto_sum > 0.001 {
+                        for r in 0..nr {
+                            if (!prio_tbody || row_states[r].is_tbody) && !row_states[r].is_constrained && row_states[r].pct.is_none() {
+                                row_states[r].height += excess * (row_states[r].height / auto_sum)
+                            }
+                        }
+                    } else {
+                        let add = excess / auto_cnt.to_f32()
+                        for r in 0..nr {
+                            if (!prio_tbody || row_states[r].is_tbody) && !row_states[r].is_constrained && row_states[r].pct.is_none() {
+                                row_states[r].height += add
+                            }
+                        }
+                    }
+                } else if fixed_cnt_h > 0 {
+                    if fixed_sum_h > 0.001 {
+                        for r in 0..nr {
+                            if (!prio_tbody || row_states[r].is_tbody) && row_states[r].is_constrained && row_states[r].pct.is_none() {
+                                row_states[r].height += excess * (row_states[r].height / fixed_sum_h)
+                            }
+                        }
+                    } else {
+                        let add = excess / fixed_cnt_h.to_f32()
+                        for r in 0..nr {
+                            if (!prio_tbody || row_states[r].is_tbody) && row_states[r].is_constrained && row_states[r].pct.is_none() {
+                                row_states[r].height += add
+                            }
+                        }
+                    }
+                } else if all_sum > 0.001 {
+                    for r in 0..nr {
+                        if !prio_tbody || row_states[r].is_tbody {
+                            row_states[r].height += excess * (row_states[r].height / all_sum)
+                        }
+                    }
+                } else if elig_cnt > 0 {
+                    let add = excess / elig_cnt.to_f32()
+                    for r in 0..nr {
+                        if !prio_tbody || row_states[r].is_tbody {
+                            row_states[r].height += add
+                        }
                     }
                 }
             }
         }
+    }
+
+    // Phase 4D: Final rowspan verification pass with percentage resolution basis (if definite)
+    distribute_rowspan_cells(mut row_states, grid.placed, cell_natural_h, rspan_cells, bsp_v, table_pct_basis)
+
+    let row_h: Vec<f32> = Vec.with_capacity(nr)
+    let row_collapsed: Vec<bool> = Vec.with_capacity(nr)
+    for r in 0..nr {
+        row_h.push(row_states[r].height)
+        row_collapsed.push(row_states[r].collapsed)
     }
 
     // 7. Apply visibility: collapse on columns & rows
@@ -2807,87 +2940,55 @@ priv fn solve_table_children(
             }
         }
 
-        let old_x = blocks[cell_idx].rect.x
-        let old_y = blocks[cell_idx].rect.y
-        let dx = cell_x - old_x
-        let dy = cell_y - old_y
-        if dx != 0.0 || dy != 0.0 {
-            offset_block_subtree(mut blocks, pc.cell_bid, dx, dy)
-            let (as0, as1) = cell_abs_ranges[pi]
-            for k in as0..as1 {
-                abs_queue[k].static_x += dx
-                abs_queue[k].static_y += dy
-                abs_queue[k].flex_x += dx
-                abs_queue[k].flex_y += dy
-            }
+        // Pass 2: Unconditional final cell layout at definite (cell_w, cell_h)
+        // Percentages resolve against the final cell content box; OOF children populate real queues.
+        let cell_st_p2 = blocks[cell_idx].style
+        let cell_round_para_p2 = blocks[cell_idx].kind is .Paragraph { .. } && cell_st_p2.height.is_none() && cell_st_p2.line_height == 1.55
+        let cell_norm_lh_p2 = extras.keep_all_elements && cell_round_para_p2
+        if cell_norm_lh_p2 {
+            blocks[cell_idx].style.line_height = 1.2
         }
-        let prev_cell_h = blocks[cell_idx].rect.height
+        let saved_tipm_p2 = cache.table_intrinsic_pct_mode
+        let saved_inc_p2 = cache.inc_active
+        cache.table_intrinsic_pct_mode = false
+        cache.inc_active = false
+        let _ = solve_block_at_opts_ex(
+            mut blocks,
+            dom,
+            extras,
+            pc.cell_bid,
+            cell_x,
+            cell_y,
+            f32_max(cell_w, 0.0),
+            .Some(f32_max(cell_w, 0.0)),
+            .Some(f32_max(cell_h, 0.0)),
+            f32_max(uncollapsed_grid_w - 2.0 * bsp_h, cell_w),
+            .Some(f32_max(cell_h, 0.0)),
+            true,
+            metrics,
+            mut cache,
+            mut abs_queue,
+            mut fixed_queue,
+        )
+        cache.table_intrinsic_pct_mode = saved_tipm_p2
+        cache.inc_active = saved_inc_p2
+        if cell_norm_lh_p2 {
+            blocks[cell_idx].style.line_height = 1.55
+        }
         blocks[cell_idx].rect.width = cell_w
         blocks[cell_idx].rect.height = cell_h
-        if cell_h > prev_cell_h + 0.001 && subtree_has_pct_height(blocks, extras, pc.cell_bid) {
-            let cell_has_own_h = blocks[cell_idx].style.height.is_some() || blocks[cell_idx].style.height_mode == .Percent
-            let cell_has_ib_pct = !cell_has_own_h && {
-                let found_ib = false
-                let stk: Vec<BlockId> = [pc.cell_bid]
-                let g_ib: u32 = 0
-                while !stk.is_empty() && g_ib < 32 {
-                    g_ib += 1
-                    let last = stk.len() - 1
-                    let cb = stk[last]
-                    stk.truncate(last)
-                    match blocks[cb.index()].kind {
-                        .Container { children } | .FlexRow { children } => {
-                            for ckid in children {
-                                let ckst = blocks[ckid.index()].style
-                                let ck_dom = blocks[ckid.index()].dom_id
-                                let ck_ex = get_layout_extra(extras, ck_dom)
-                                let ck_h = get_inline_hints(extras, ck_dom)
-                                if (ck_ex.display_inline_block || ck_h.is_inline_block)
-                                    && (ckst.height_mode == .Percent || ckst.height_percent.is_some() || ck_h.height_pct.is_some())
-                                {
-                                    found_ib = true
-                                    break
-                                }
-                                stk.push(ckid)
-                            }
-                        }
-                        _ => {}
-                    }
-                    if found_ib { break }
-                }
-                found_ib
-            }
-            if !cell_has_ib_pct {
-                let da_c: Vec<DeferredPos> = []
-                let df_c: Vec<DeferredPos> = []
-                let _ = solve_block_at_opts_ex(
-                    mut blocks,
-                    dom,
-                    extras,
-                    pc.cell_bid,
-                    cell_x,
-                    cell_y,
-                    f32_max(cell_w, 0.0),
-                    .Some(f32_max(cell_w, 0.0)),
-                    .Some(cell_h),
-                    f32_max(uncollapsed_grid_w - 2.0 * bsp_h, cell_w),
-                    .Some(cell_h),
-                    true,
-                    metrics,
-                    mut cache,
-                    mut da_c,
-                    mut df_c,
-                )
-                blocks[cell_idx].rect.width = cell_w
-                blocks[cell_idx].rect.height = cell_h
-            }
-        }
     }
 
-    // 8B. Vertical alignment of cell contents (CSS 2.1 §17.5.3: top, middle, bottom, baseline)
-    if nr > 0 && !grid.placed.is_empty() {
-        apply_table_cell_vertical_align(mut blocks, extras, grid.placed, nr, uncollapsed_grid_w, bsp_h, metrics)
+    // 8B. Vertical alignment of cell contents (CSS 2.1 §17.5.3) & TablesNG table baseline extraction
+    let tbi = if table_tag == "__anon_table" || nr == 0 {
+        TableBaselineInfo { has_baseline: false, first_baseline_offset: 0.0, last_baseline_offset: 0.0 }
+    } else {
+        apply_table_cell_vertical_align(
+            mut blocks, extras, grid.placed, nr, eff_row_y, eff_row_h, row_collapsed,
+            table_box_y, table_st.table_display == .InlineTable, uncollapsed_grid_w, bsp_h, metrics,
+        )
     }
+    blocks[table_bid.index()].table_baseline = .Some(tbi)
 
     // 9. Record bounding boxes for thead/tbody/tfoot and col/colgroup relative to table border-box
     if cache.record_table_rects {
@@ -3033,18 +3134,35 @@ priv fn apply_table_cell_vertical_align(
     extras: LayoutExtras,
     placed: Vec<TablePlacedCell>,
     nr: u64,
+    eff_row_y: Vec<f32>,
+    eff_row_h: Vec<f32>,
+    row_collapsed: Vec<bool>,
+    table_box_y: f32,
+    is_inline_table: bool,
     uncollapsed_grid_w: f32,
     bsp_h: f32,
     metrics: FontMetricsSpec,
-) {
+) -> TableBaselineInfo {
     let row_bl: Vec<f32> = Vec.with_capacity(nr)
     let row_has_bl: Vec<bool> = Vec.with_capacity(nr)
+    let row_any_cell_bl: Vec<f32> = Vec.with_capacity(nr)
+    let row_has_any_cell_bl: Vec<bool> = Vec.with_capacity(nr)
+    let row_cb_end: Vec<f32> = Vec.with_capacity(nr)
+    let row_has_cb_end: Vec<bool> = Vec.with_capacity(nr)
+    let row_cell_cnt: Vec<u64> = Vec.with_capacity(nr)
     for _ in 0..nr {
         row_bl.push(0.0)
         row_has_bl.push(false)
+        row_any_cell_bl.push(0.0)
+        row_has_any_cell_bl.push(false)
+        row_cb_end.push(0.0)
+        row_has_cb_end.push(false)
+        row_cell_cnt.push(0)
     }
     let cell_valign: Vec<u8> = Vec.with_capacity(placed.len())
     let cell_bl: Vec<f32> = Vec.with_capacity(placed.len())
+    let cell_has_inner_bl: Vec<bool> = Vec.with_capacity(placed.len())
+    let cell_ctop: Vec<f32> = Vec.with_capacity(placed.len())
     let cell_ch: Vec<f32> = Vec.with_capacity(placed.len())
     for pi in 0..placed.len() {
         let pc = placed[pi]
@@ -3060,6 +3178,9 @@ priv fn apply_table_cell_vertical_align(
             4
         }
         cell_valign.push(va)
+        if pc.row_idx < nr {
+            row_cell_cnt[pc.row_idx] += 1
+        }
         let pad_cb = f32_max(uncollapsed_grid_w - 2.0 * bsp_h, blocks[cidx].rect.width)
         let pad_t = match cex.padding_top_pct {
             .Some(p) => f32_max(pad_cb * p / 100.0, 0.0)
@@ -3067,14 +3188,41 @@ priv fn apply_table_cell_vertical_align(
         }
         let bt_c = style_border_top(cst)
         let ctop = blocks[cidx].rect.y + pad_t + bt_c
-        let bl_v = table_cell_first_baseline(blocks, pc.cell_bid, ctop, metrics)
+        let bl_opt = table_cell_first_baseline_opt(blocks, pc.cell_bid, ctop, metrics)
+        let bl_v = match bl_opt {
+            .Some(v) => v
+            .None => f32_max((blocks[cidx].rect.y + blocks[cidx].rect.height) - ctop, 0.0)
+        }
         let ch_v = table_cell_content_height(blocks, pc.cell_bid, ctop)
         cell_bl.push(bl_v)
+        cell_has_inner_bl.push(bl_opt.is_some())
+        cell_ctop.push(ctop)
         cell_ch.push(ch_v)
-        if va == 4 && pc.row_idx < nr {
-            if !row_has_bl[pc.row_idx] || bl_v > row_bl[pc.row_idx] {
-                row_bl[pc.row_idx] = bl_v
-                row_has_bl[pc.row_idx] = true
+        // TablesNG baseline selection: only baseline-aligned cells participate;
+        // empty rowspanned cells do not set row baseline.
+        let skip_empty_rspan = pc.row_span > 1 && bl_opt.is_none()
+        if !skip_empty_rspan && pc.row_idx < nr {
+            let bl_rel_row = (ctop - eff_row_y[pc.row_idx]) + bl_v
+            if va == 4 {
+                if !row_has_bl[pc.row_idx] || bl_rel_row > row_bl[pc.row_idx] {
+                    row_bl[pc.row_idx] = bl_rel_row
+                    row_has_bl[pc.row_idx] = true
+                }
+            } else if !is_inline_table && bl_opt.is_some() && cex.vertical_align == 0 {
+                if !row_has_any_cell_bl[pc.row_idx] || bl_rel_row > row_any_cell_bl[pc.row_idx] {
+                    row_any_cell_bl[pc.row_idx] = bl_rel_row
+                    row_has_any_cell_bl[pc.row_idx] = true
+                }
+            }
+            let pad_b_c = match cex.padding_bottom_pct {
+                .Some(p) => f32_max(pad_cb * p / 100.0, 0.0)
+                .None => f32_max(cst.padding.bottom, 0.0)
+            }
+            let bb_c_bl = style_border_bottom(cst)
+            let cb_end_rel = (blocks[cidx].rect.y + blocks[cidx].rect.height - pad_b_c - bb_c_bl) - eff_row_y[pc.row_idx]
+            if !row_has_cb_end[pc.row_idx] || cb_end_rel > row_cb_end[pc.row_idx] {
+                row_cb_end[pc.row_idx] = cb_end_rel
+                row_has_cb_end[pc.row_idx] = true
             }
         }
     }
@@ -3104,7 +3252,8 @@ priv fn apply_table_cell_vertical_align(
         } else if va == 3 {
             max_shift
         } else if va == 4 && pc.row_idx < nr && row_has_bl[pc.row_idx] {
-            f32_min(f32_max(row_bl[pc.row_idx] - cell_bl[pi], 0.0), max_shift)
+            let cell_bl_rel = (cell_ctop[pi] - eff_row_y[pc.row_idx]) + cell_bl[pi]
+            f32_min(f32_max(row_bl[pc.row_idx] - cell_bl_rel, 0.0), max_shift)
         } else {
             0.0
         }
@@ -3132,23 +3281,80 @@ priv fn apply_table_cell_vertical_align(
             }
         }
     }
+
+    // Recompute post-shift cell baseline for block-level table rows with vertical-align: middle
+    if !is_inline_table {
+        for r in 0..nr {
+            row_any_cell_bl[r] = 0.0
+            row_has_any_cell_bl[r] = false
+        }
+        for pi in 0..placed.len() {
+            let pc = placed[pi]
+            if pc.row_idx >= nr { continue }
+            let cidx = pc.cell_bid.index()
+            let cex = get_layout_extra(extras, blocks[cidx].dom_id)
+            if cex.vertical_align != 0 { continue }
+            if table_cell_first_baseline_opt(blocks, pc.cell_bid, cell_ctop[pi], metrics) is .Some(post_bl) {
+                let bl_rel_row = (cell_ctop[pi] - eff_row_y[pc.row_idx]) + post_bl
+                if !row_has_any_cell_bl[pc.row_idx] || bl_rel_row > row_any_cell_bl[pc.row_idx] {
+                    row_any_cell_bl[pc.row_idx] = bl_rel_row
+                    row_has_any_cell_bl[pc.row_idx] = true
+                }
+            }
+        }
+    }
+
+    // Compute table first and last row baselines (relative to table border-box top).
+    // Empty row (0 cells) -> fallback baseline is row top (`eff_row_y[r]`).
+    // Row with baseline-aligned cell -> max cell baseline (`eff_row_y[r] + row_bl[r]`).
+    // Block-level table row with default UA alignment -> max post-shift cell baseline.
+    // Non-empty inline-table row without baseline-aligned cells -> row bottom (`eff_row_y[r] + eff_row_h[r]`).
+    let first_bl: Option<f32> = .None
+    let last_bl: Option<f32> = .None
+    for r in 0..nr {
+        if row_collapsed[r] { continue }
+        let rbl_abs = if row_has_bl[r] {
+            eff_row_y[r] + row_bl[r]
+        } else if !is_inline_table && row_has_any_cell_bl[r] {
+            eff_row_y[r] + row_any_cell_bl[r]
+        } else if row_cell_cnt[r] == 0 {
+            eff_row_y[r]
+        } else if row_has_cb_end[r] {
+            eff_row_y[r] + row_cb_end[r]
+        } else {
+            eff_row_y[r] + eff_row_h[r]
+        }
+        let rbl_off = rbl_abs - table_box_y
+        if first_bl.is_none() {
+            first_bl = .Some(rbl_off)
+        }
+        last_bl = .Some(rbl_off)
+    }
+    match first_bl {
+        .Some(fb) => TableBaselineInfo {
+            has_baseline: true
+            first_baseline_offset: fb
+            last_baseline_offset: last_bl ?? fb
+        }
+        .None => TableBaselineInfo { has_baseline: false, first_baseline_offset: 0.0, last_baseline_offset: 0.0 }
+    }
 }
 
-priv fn table_cell_first_baseline(blocks: Vec<BlockNode>, bid: BlockId, cell_content_top: f32, metrics: FontMetricsSpec) -> f32 {
+priv fn table_cell_first_baseline_opt(blocks: Vec<BlockNode>, bid: BlockId, cell_content_top: f32, metrics: FontMetricsSpec) -> Option<f32> {
     let idx = bid.index()
-    if idx >= blocks.len() { return 0.0 }
+    if idx >= blocks.len() { return .None }
     let st = blocks[idx].style
     match blocks[idx].kind {
         .Paragraph { text, .. } => {
             if !blocks[idx].lines.is_empty() && !text.is_empty() {
                 let line0 = blocks[idx].lines[0]
                 let fs = st.font_size
-                let lh = line0.height
-                let ascent = fs * 0.8
+                let lh = if line0.height > 0.0 { line0.height } else { resolved_line_height(fs, st.line_height, metrics) }
+                let ascent = fs * metrics.ascent_ratio
                 let half_lead = (lh - fs) * 0.5
-                return f32_max((line0.y - cell_content_top) + half_lead + ascent, 0.0)
+                return .Some(f32_max((line0.y - cell_content_top) + half_lead + ascent, 0.0))
             }
-            f32_max((blocks[idx].rect.y + blocks[idx].rect.height) - cell_content_top, 0.0)
+            .None
         }
         .Container { children } | .FlexRow { children } => {
             for c in children {
@@ -3156,11 +3362,16 @@ priv fn table_cell_first_baseline(blocks: Vec<BlockNode>, bid: BlockId, cell_con
                 if cidx >= blocks.len() { continue }
                 let cst = blocks[cidx].style
                 if cst.position == .Absolute || cst.position == .Fixed { continue }
-                return table_cell_first_baseline(blocks, c, cell_content_top, metrics)
+                if table_cell_first_baseline_opt(blocks, c, cell_content_top, metrics) is .Some(v) {
+                    return .Some(v)
+                }
+                if blocks[idx].tag == "__inline_row" && !blocks[cidx].tag.starts_with("__") && blocks[cidx].rect.height > 0.0 {
+                    return .Some(f32_max((blocks[cidx].rect.y + blocks[cidx].rect.height) - cell_content_top, 0.0))
+                }
             }
-            f32_max((blocks[idx].rect.y + blocks[idx].rect.height) - cell_content_top, 0.0)
+            .None
         }
-        _ => f32_max((blocks[idx].rect.y + blocks[idx].rect.height) - cell_content_top, 0.0)
+        _ => .None
     }
 }
 

@@ -239,10 +239,16 @@ pub struct RegChunk {
     pub is_numeric_leaf: bool = false
     pub is_inline_leaf: bool = false
     pub leaf_kind: u8 = 0u8
+    pub rec_leaf: Option<RecProgram> = .None
+    pub cb_fast: Option<CbFastPlan> = .None
+    pub cb_fast_arms: Vec<CbFastArm> = []
+    pub num_loops: Vec<NumProgram> = []
+    pub num_loop_by_pc: Vec<u16> = []
     pub hot_calls: u32 = 0u32
     pub hot_loop_iters: u32 = 0u32
     pub tier2_id: i32 = TIER2_NONE
     pub ics: Vec<IcEntry> = []
+    pub chain_ics: Vec<ChainIc> = []
 }
 
 @derive(Copy)
@@ -1537,6 +1543,7 @@ pub fn compile_chunk_to_reg(chunk: Chunk) -> Option<RegChunk> {
 
     optimize_reg_ops(mut l.ops, mut l.ics, mut l.max_regs, num_locals)
 
+    let (num_loops, num_loop_by_pc) = build_num_programs(chunk, l.ops, l.consts, l.max_regs)
     let (op_tags, op_data) = encode_reg_ops_flat(l.ops)
     let ts: Option<u16> = match chunk.this_slot {
         .Some(s) => .Some(s.to_u16())
@@ -1557,7 +1564,23 @@ pub fn compile_chunk_to_reg(chunk: Chunk) -> Option<RegChunk> {
         && num_locals <= 4u16
         && l.max_regs <= 8u16
         && detect_inline_leaf(l.ops, l.consts)
-    let leaf_kind: u8 = if is_numeric_leaf { 1u8 } else if is_inline_leaf { 2u8 } else { 0u8 }
+    let rec_leaf: Option<RecProgram> = if !is_numeric_leaf && !is_inline_leaf {
+        detect_rec_leaf(chunk, l.ops, l.consts, num_locals, l.max_regs)
+    } else {
+        .None
+    }
+    let (cb_fast, cb_fast_arms) = compile_cb_fast_plan(chunk, l.ops, l.max_regs)
+    let leaf_kind: u8 = if is_numeric_leaf {
+        LEAF_KIND_NUMERIC
+    } else if is_inline_leaf {
+        LEAF_KIND_INLINE
+    } else if rec_leaf.is_some() {
+        LEAF_KIND_REC
+    } else {
+        LEAF_KIND_NONE
+    }
+    let chain_ics: Vec<ChainIc> = Vec.with_capacity(l.ics.len())
+    for _ in 0..l.ics.len() { chain_ics.push(ChainIc {}) }
     .Some(RegChunk {
         ops: move l.ops
         op_tags: move op_tags
@@ -1572,10 +1595,16 @@ pub fn compile_chunk_to_reg(chunk: Chunk) -> Option<RegChunk> {
         is_numeric_leaf
         is_inline_leaf
         leaf_kind
+        rec_leaf: move rec_leaf
+        cb_fast: move cb_fast
+        cb_fast_arms: move cb_fast_arms
+        num_loops: move num_loops
+        num_loop_by_pc: move num_loop_by_pc
         hot_calls: 0u32
         hot_loop_iters: 0u32
         tier2_id: TIER2_NONE
         ics: move l.ics
+        chain_ics: move chain_ics
     })
 }
 
@@ -3125,7 +3154,8 @@ priv fn try_exec_str_native_fast_nan(
 @inline(never)
 priv fn try_get_obj_str_elem_nan(mut heap: Heap, obj: NanVal, key: NanVal) -> Option<NanVal> {
     if !obj.is_obj() { return .None }
-    let oidx = obj.raw.to_u32().to_u64()
+    let oid = obj.as_obj()
+    let oidx = oid.raw.to_u64()
     if oidx >= heap.objects.len()
         || !heap.objects[oidx].alive
         || heap.objects[oidx].is_exotic
@@ -3142,12 +3172,9 @@ priv fn try_get_obj_str_elem_nan(mut heap: Heap, obj: NanVal, key: NanVal) -> Op
     if kidx >= heap.strings.len() || (!heap.strings[kidx].is_empty() && heap.strings[kidx].byte(0) == 0u8) {
         return .None
     }
-    if heap.lookup_atom(heap.strings[kidx]) is .Some(atom) {
-        if heap.shape_slot_atom(heap.objects[oidx].shape, atom) is .Some(slot) {
-            let su = slot.to_u64()
-            if su < heap.obj_slot_len(oidx) {
-                return .Some(heap.obj_slot_nan(oidx, su))
-            }
+    if heap.lookup_atom_for_str_id(ksid) is .Some(atom) {
+        if heap.get_own_prop_atom_nan(oid, atom) is .Some(v) {
+            return .Some(v)
         } else if heap.objects[oidx].proto.is_none() {
             return .Some(NAN_UNDEF)
         } else if heap.objects[oidx].proto == heap.default_object_proto {
@@ -3158,7 +3185,7 @@ priv fn try_get_obj_str_elem_nan(mut heap: Heap, obj: NanVal, key: NanVal) -> Op
                     && !heap.objects[pidx].has_meta
                     && heap.objects[pidx].proto.is_none()
                     && heap.objects[pidx].proto_proxy.is_none()
-                    && heap.shape_slot_atom(heap.objects[pidx].shape, atom).is_none()
+                    && heap.get_own_prop_atom_nan(dop, atom).is_none()
                 {
                     return .Some(NAN_UNDEF)
                 }
@@ -3180,6 +3207,62 @@ priv fn try_get_obj_str_elem_nan(mut heap: Heap, obj: NanVal, key: NanVal) -> Op
         }
     }
     .None
+}
+
+/// Out-of-line fast path for plain-object dynamic string store `obj[keyStr] = val`.
+@inline(never)
+priv fn try_set_obj_str_elem_nan(mut heap: Heap, obj: NanVal, key: NanVal, val: NanVal) -> bool {
+    if !obj.is_obj() { return false }
+    let oid = obj.as_obj()
+    let oidx = oid.raw.to_u64()
+    if oidx >= heap.objects.len()
+        || !heap.objects[oidx].alive
+        || heap.objects[oidx].is_exotic
+        || heap.objects[oidx].has_meta
+        || heap.objects[oidx].proto_proxy.is_some()
+        || heap.objects[oidx].proto_arr.is_some()
+        || heap.objects[oidx].proto_val.is_some()
+    {
+        return false
+    }
+    let ksid = key.as_str()
+    heap.ensure_flat_str(ksid)
+    let kidx = ksid.raw.to_u64()
+    if kidx >= heap.strings.len() { return false }
+    let klen = heap.strings[kidx].len()
+    if klen > 0u64 && heap.strings[kidx].byte(0) == 0u8 {
+        return false
+    }
+    // Reject `__proto__` so `Object.prototype.__proto__` setter runs on slow path.
+    if klen == 9u64 && heap.strings[kidx] == "__proto__" {
+        return false
+    }
+    let atom = heap.intern_atom_for_str_id(ksid)
+    let shp = heap.objects[oidx].shape
+    if shp != DICT_SHAPE {
+        if heap.shape_slot_atom(shp, atom) is .Some(slot) {
+            let su = slot.to_u64()
+            if su < heap.obj_slot_len(oidx) {
+                heap.write_barrier_obj_nan(oidx, val)
+                heap.obj_set_slot_nan(oidx, su, val)
+                if heap.obj_is_proto(oidx) {
+                    heap.proto_epoch = heap.proto_epoch.wrapping_add(1u32)
+                }
+                return true
+            }
+        }
+    } else if heap.get_own_prop_atom_nan(oid, atom).is_some() {
+        let _ = heap.set_prop_atom_with_slot_nan(oid, atom, val)
+        return true
+    }
+    if !heap.objects[oidx].extensible {
+        return false
+    }
+    if heap.objects[oidx].proto.is_some() && heap.proto_chain_prop_blocks_set(oid, heap.strings[kidx]) {
+        return false
+    }
+    let _ = heap.set_prop_atom_with_slot_nan(oid, atom, val)
+    true
 }
 
 /// Out-of-line fast path for dense plain `Array.prototype.join`.
@@ -3691,6 +3774,16 @@ priv fn exec_reg_lite(
                     regs[idx] = nan_add_smi(v.as_smi(), 1i32)
                     if t <= op_pc {
                         if ins > max_ins { return .FuelExhausted(ins, ic_hits) }
+                        if tier2_loop_threshold == 0u32 && op_pc < reg_chunks[cid].num_loop_by_pc.len() {
+                            let nl_id = reg_chunks[cid].num_loop_by_pc[op_pc]
+                            if nl_id != NUM_LOOP_NONE {
+                                match run_num_loop(reg_chunks[cid].num_loops[nl_id.to_u64()], reg_chunks[cid].ics, mut heap, mut regs, bp, cur_env, array_proto, has_adopted_sheets, ins, max_ins, result_slot) {
+                                    .Done(ex_pc, nins, nres) => { ins = nins; result_slot = nres; pc = ex_pc; continue }
+                                    .Bail(b_pc, nins, nres) => { ins = nins; result_slot = nres; pc = b_pc; continue }
+                                    .Skipped => {}
+                                }
+                            }
+                        }
                         if tier2_loop_threshold > 0u32 {
                             let osr_key = (cid << 32u64) | t
                             if osr_key != skip_osr_key {
@@ -3723,6 +3816,16 @@ priv fn exec_reg_lite(
                     let take = if nv.is_smi() { nv.as_smi() < lim } else { nv.as_f64() < lim.to_f64() }
                     if take {
                         if ins > max_ins { return .FuelExhausted(ins, ic_hits) }
+                        if tier2_loop_threshold == 0u32 && op_pc < reg_chunks[cid].num_loop_by_pc.len() {
+                            let nl_id = reg_chunks[cid].num_loop_by_pc[op_pc]
+                            if nl_id != NUM_LOOP_NONE {
+                                match run_num_loop(reg_chunks[cid].num_loops[nl_id.to_u64()], reg_chunks[cid].ics, mut heap, mut regs, bp, cur_env, array_proto, has_adopted_sheets, ins, max_ins, result_slot) {
+                                    .Done(ex_pc, nins, nres) => { ins = nins; result_slot = nres; pc = ex_pc; continue }
+                                    .Bail(b_pc, nins, nres) => { ins = nins; result_slot = nres; pc = b_pc; continue }
+                                    .Skipped => {}
+                                }
+                            }
+                        }
                         if tier2_loop_threshold > 0u32 {
                             let osr_key = (cid << 32u64) | t
                             if osr_key != skip_osr_key {
@@ -3758,6 +3861,16 @@ priv fn exec_reg_lite(
                     let take = if nv.is_smi() { nv.as_smi() < lv.as_smi() } else { nv.as_f64() < lv.as_smi().to_f64() }
                     if take {
                         if ins > max_ins { return .FuelExhausted(ins, ic_hits) }
+                        if tier2_loop_threshold == 0u32 && op_pc < reg_chunks[cid].num_loop_by_pc.len() {
+                            let nl_id = reg_chunks[cid].num_loop_by_pc[op_pc]
+                            if nl_id != NUM_LOOP_NONE {
+                                match run_num_loop(reg_chunks[cid].num_loops[nl_id.to_u64()], reg_chunks[cid].ics, mut heap, mut regs, bp, cur_env, array_proto, has_adopted_sheets, ins, max_ins, result_slot) {
+                                    .Done(ex_pc, nins, nres) => { ins = nins; result_slot = nres; pc = ex_pc; continue }
+                                    .Bail(b_pc, nins, nres) => { ins = nins; result_slot = nres; pc = b_pc; continue }
+                                    .Skipped => {}
+                                }
+                            }
+                        }
                         if tier2_loop_threshold > 0u32 {
                             let osr_key = (cid << 32u64) | t
                             if osr_key != skip_osr_key {
@@ -3912,6 +4025,26 @@ priv fn exec_reg_lite(
                                     regs[bp + dst.to_u64()] = heap.obj_slot_nan(hidx, hsu)
                                     continue
                                 }
+                            }
+                        }
+                        if ic_u < reg_chunks[cid].chain_ics.len()
+                            && reg_chunks[cid].chain_ics[ic_u].w0.meta != 0u32
+                            && heap.objects[oidx].proto_proxy.is_none()
+                            && heap.objects[oidx].proto_arr.is_none()
+                            && heap.objects[oidx].proto_val.is_none()
+                        {
+                            match heap.chain_probe_ic_checked(ObjId { raw: obj.raw.to_u32() }, oidx, obj_shape, reg_chunks[cid].chain_ics[ic_u]) {
+                                .Hit(hoid, hslot) => {
+                                    ic_hits += 1u64
+                                    regs[bp + dst.to_u64()] = heap.obj_slot_nan(hoid.raw.to_u64(), hslot.to_u64())
+                                    continue
+                                }
+                                .Missing => {
+                                    ic_hits += 1u64
+                                    regs[bp + dst.to_u64()] = NAN_UNDEF
+                                    continue
+                                }
+                                .Miss => {}
                             }
                         }
                     }
@@ -4115,14 +4248,7 @@ priv fn exec_reg_lite(
                                             continue
                                         } else if ta.kind == .Float64 && ta.byte_offset + ta.length * 8u64 <= heap.array_buffers[bidx].bytes.len() {
                                             let bpos = ta.byte_offset + idx_u * 8u64
-                                            let bits = heap.array_buffers[bidx].bytes[bpos].to_u64()
-                                                | (heap.array_buffers[bidx].bytes[bpos + 1u64].to_u64() << 8u64)
-                                                | (heap.array_buffers[bidx].bytes[bpos + 2u64].to_u64() << 16u64)
-                                                | (heap.array_buffers[bidx].bytes[bpos + 3u64].to_u64() << 24u64)
-                                                | (heap.array_buffers[bidx].bytes[bpos + 4u64].to_u64() << 32u64)
-                                                | (heap.array_buffers[bidx].bytes[bpos + 5u64].to_u64() << 40u64)
-                                                | (heap.array_buffers[bidx].bytes[bpos + 6u64].to_u64() << 48u64)
-                                                | (heap.array_buffers[bidx].bytes[bpos + 7u64].to_u64() << 56u64)
+                                            let bits = std.bytes.load_u64_le(heap.array_buffers[bidx].bytes, bpos)
                                             regs[bp + dst.to_u64()] = NanVal.from_f64_raw(std.f64.from_bits(bits))
                                             continue
                                         }
@@ -4186,20 +4312,17 @@ priv fn exec_reg_lite(
                                         } else if ta.kind == .Float64 && ta.byte_offset + ta.length * 8u64 <= heap.array_buffers[bidx].bytes.len() {
                                             let bpos = ta.byte_offset + idx_u * 8u64
                                             let bits = std.f64.to_bits(val.as_num_f64())
-                                            heap.array_buffers[bidx].bytes[bpos] = (bits & 255u64).to_u8()
-                                            heap.array_buffers[bidx].bytes[bpos + 1u64] = ((bits >> 8u64) & 255u64).to_u8()
-                                            heap.array_buffers[bidx].bytes[bpos + 2u64] = ((bits >> 16u64) & 255u64).to_u8()
-                                            heap.array_buffers[bidx].bytes[bpos + 3u64] = ((bits >> 24u64) & 255u64).to_u8()
-                                            heap.array_buffers[bidx].bytes[bpos + 4u64] = ((bits >> 32u64) & 255u64).to_u8()
-                                            heap.array_buffers[bidx].bytes[bpos + 5u64] = ((bits >> 40u64) & 255u64).to_u8()
-                                            heap.array_buffers[bidx].bytes[bpos + 6u64] = ((bits >> 48u64) & 255u64).to_u8()
-                                            heap.array_buffers[bidx].bytes[bpos + 7u64] = ((bits >> 56u64) & 255u64).to_u8()
+                                            heap.array_buffers[bidx].bytes.put_u64_le(bpos, bits)
                                             continue
                                         }
                                     }
                                 }
                             }
                         }
+                    }
+                } else if iv.is_str() {
+                    if try_set_obj_str_elem_nan(mut heap, regs[bp + obj_r.to_u64()], iv, regs[bp + val_r.to_u64()]) {
+                        continue
                     }
                 }
                 return .SlowOp { cid, pc: op_pc, bp, cur_env, fn_env, result_slot, ins, ic_hits, loop_backedge_hits }
@@ -4282,16 +4405,39 @@ priv fn exec_reg_lite(
                                 let a1 = if argc > 1u8 { regs[sb + 1u64].raw } else { NAN_UNDEF.raw }
                                 let a2 = if argc > 2u8 { regs[sb + 2u64].raw } else { NAN_UNDEF.raw }
                                 let a3 = if argc > 3u8 { regs[sb + 3u64].raw } else { NAN_UNDEF.raw }
-                                let rv_opt = if lk == 1u8 {
-                                    try_exec_numeric_leaf(reg_chunks[fn_cid], a0, a1, a2, a3, argc)
+                                if lk == LEAF_KIND_REC {
+                                    if tier2_call_threshold == 0u32 {
+                                        let fn_parent_env = heap.functions[fidx].env ?? global_env
+                                        if try_exec_rec_leaf(heap, reg_chunks[fn_cid], chunks[fn_cid], FnId { raw: fidx.to_u32() }, fn_parent_env, NanVal.from_raw(a0), NanVal.from_raw(a1), argc, call_depth, ins, max_ins) is .Some((rv_raw, steps)) {
+                                            regs[bp + dst.to_u64()] = NanVal.from_raw(rv_raw)
+                                            ins += steps
+                                            continue
+                                        }
+                                    }
                                 } else {
-                                    let fn_parent_env = heap.functions[fidx].env ?? global_env
-                                    let recv_raw = if reg_chunks[fn_cid].is_strict { NAN_UNDEF.raw } else { NanVal.from_obj(global_obj).raw }
-                                    try_exec_inline_leaf(reg_chunks[fn_cid], chunks[fn_cid], heap, fn_parent_env, recv_raw, a0, a1, a2, a3, argc, mut ic_hits)
+                                    let rv_opt = if lk == 1u8 {
+                                        try_exec_numeric_leaf(reg_chunks[fn_cid], a0, a1, a2, a3, argc)
+                                    } else {
+                                        let fn_parent_env = heap.functions[fidx].env ?? global_env
+                                        let recv_raw = if reg_chunks[fn_cid].is_strict { NAN_UNDEF.raw } else { NanVal.from_obj(global_obj).raw }
+                                        try_exec_inline_leaf(reg_chunks[fn_cid], chunks[fn_cid], heap, fn_parent_env, recv_raw, a0, a1, a2, a3, argc, mut ic_hits)
+                                    }
+                                    if rv_opt is .Some(rv_raw) {
+                                        regs[bp + dst.to_u64()] = NanVal.from_raw(rv_raw)
+                                        ins += reg_chunks[fn_cid].op_tags.len()
+                                        continue
+                                    }
                                 }
-                                if rv_opt is .Some(rv_raw) {
+                            } else if reg_chunks[fn_cid].cb_fast is .Some(cb_plan) && argc <= 4u8 {
+                                let sb = bp + arg_base.to_u64()
+                                let a0 = if argc > 0u8 { regs[sb].raw } else { NAN_UNDEF.raw }
+                                let a1 = if argc > 1u8 { regs[sb + 1u64].raw } else { NAN_UNDEF.raw }
+                                let a2 = if argc > 2u8 { regs[sb + 2u64].raw } else { NAN_UNDEF.raw }
+                                let a3 = if argc > 3u8 { regs[sb + 3u64].raw } else { NAN_UNDEF.raw }
+                                let fn_parent_env = heap.functions[fidx].env ?? global_env
+                                if cb_fast_eval(cb_plan, reg_chunks[fn_cid].cb_fast_arms, reg_chunks[fn_cid].consts, reg_chunks[fn_cid].ics, heap, fn_parent_env, a0, a1, a2, a3, argc, mut ic_hits) is .Hit(rv_raw, used) {
                                     regs[bp + dst.to_u64()] = NanVal.from_raw(rv_raw)
-                                    ins += reg_chunks[fn_cid].op_tags.len()
+                                    ins += used.to_u64()
                                     continue
                                 }
                             }
@@ -4377,7 +4523,7 @@ priv fn exec_reg_lite(
                                         }
                                     }
                                     let lk = reg_chunks[fn_cid].leaf_kind
-                                    if lk != 0u8 {
+                                    if lk == 1u8 || lk == 2u8 {
                                         let sb = bp + arg_base.to_u64()
                                         let a0 = if argc > 0u8 { regs[sb].raw } else { NAN_UNDEF.raw }
                                         let a1 = if argc > 1u8 { regs[sb + 1u64].raw } else { NAN_UNDEF.raw }
@@ -4620,7 +4766,14 @@ priv fn exec_reg_lite(
                                     }
                                 }
                             }
-                            if reg_chunks[fn_cid].is_numeric_leaf {
+                            if reg_chunks[fn_cid].leaf_kind == LEAF_KIND_REC && tier2_call_threshold == 0u32 {
+                                let fn_parent_env = EnvId { raw: reg_chunks[cid].ics[ic_u].target1 }
+                                if try_exec_rec_leaf(heap, reg_chunks[fn_cid], chunks[fn_cid], FnId { raw: reg_chunks[cid].ics[ic_u].shape1 }, fn_parent_env, arg0_v, NAN_UNDEF, 1u8, call_depth, ins, max_ins) is .Some((rv_raw, steps)) {
+                                    regs[bp + dst.to_u64()] = NanVal.from_raw(rv_raw)
+                                    ins += steps
+                                    continue
+                                }
+                            } else if reg_chunks[fn_cid].is_numeric_leaf {
                                 if try_exec_numeric_leaf(reg_chunks[fn_cid], arg0_v.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, NAN_UNDEF.raw, 1u8) is .Some(rv_raw) {
                                     regs[bp + dst.to_u64()] = NanVal.from_raw(rv_raw)
                                     ins += reg_chunks[fn_cid].op_tags.len()
@@ -4712,17 +4865,28 @@ priv fn exec_reg_lite(
                             let a1 = if argc > 1u8 { regs[sb + 1u64].raw } else { NAN_UNDEF.raw }
                             let a2 = if argc > 2u8 { regs[sb + 2u64].raw } else { NAN_UNDEF.raw }
                             let a3 = if argc > 3u8 { regs[sb + 3u64].raw } else { NAN_UNDEF.raw }
-                            let rv_opt = if lk == 1u8 {
-                                try_exec_numeric_leaf(reg_chunks[fn_cid], a0, a1, a2, a3, argc)
+                            if lk == LEAF_KIND_REC {
+                                if tier2_call_threshold == 0u32 {
+                                    let fn_parent_env = EnvId { raw: reg_chunks[cid].ics[ic_u].target1 }
+                                    if try_exec_rec_leaf(heap, reg_chunks[fn_cid], chunks[fn_cid], FnId { raw: reg_chunks[cid].ics[ic_u].shape1 }, fn_parent_env, NanVal.from_raw(a0), NanVal.from_raw(a1), argc, call_depth, ins, max_ins) is .Some((rv_raw, steps)) {
+                                        regs[bp + dst.to_u64()] = NanVal.from_raw(rv_raw)
+                                        ins += steps
+                                        continue
+                                    }
+                                }
                             } else {
-                                let fn_parent_env = EnvId { raw: reg_chunks[cid].ics[ic_u].target1 }
-                                let recv_raw = if reg_chunks[fn_cid].is_strict { NAN_UNDEF.raw } else { NanVal.from_obj(global_obj).raw }
-                                try_exec_inline_leaf(reg_chunks[fn_cid], chunks[fn_cid], heap, fn_parent_env, recv_raw, a0, a1, a2, a3, argc, mut ic_hits)
-                            }
-                            if rv_opt is .Some(rv_raw) {
-                                regs[bp + dst.to_u64()] = NanVal.from_raw(rv_raw)
-                                ins += reg_chunks[fn_cid].op_tags.len()
-                                continue
+                                let rv_opt = if lk == 1u8 {
+                                    try_exec_numeric_leaf(reg_chunks[fn_cid], a0, a1, a2, a3, argc)
+                                } else {
+                                    let fn_parent_env = EnvId { raw: reg_chunks[cid].ics[ic_u].target1 }
+                                    let recv_raw = if reg_chunks[fn_cid].is_strict { NAN_UNDEF.raw } else { NanVal.from_obj(global_obj).raw }
+                                    try_exec_inline_leaf(reg_chunks[fn_cid], chunks[fn_cid], heap, fn_parent_env, recv_raw, a0, a1, a2, a3, argc, mut ic_hits)
+                                }
+                                if rv_opt is .Some(rv_raw) {
+                                    regs[bp + dst.to_u64()] = NanVal.from_raw(rv_raw)
+                                    ins += reg_chunks[fn_cid].op_tags.len()
+                                    continue
+                                }
                             }
                         }
                         let new_bp = bp + reg_chunks[cid].num_regs.to_u64()
@@ -4831,17 +4995,28 @@ priv fn exec_reg_lite(
                                                 let a1 = if argc > 1u8 { regs[sb + 1u64].raw } else { NAN_UNDEF.raw }
                                                 let a2 = if argc > 2u8 { regs[sb + 2u64].raw } else { NAN_UNDEF.raw }
                                                 let a3 = if argc > 3u8 { regs[sb + 3u64].raw } else { NAN_UNDEF.raw }
-                                                let rv_opt = if lk == 1u8 {
-                                                    try_exec_numeric_leaf(reg_chunks[fn_cid], a0, a1, a2, a3, argc)
+                                                if lk == LEAF_KIND_REC {
+                                                    if tier2_call_threshold == 0u32 {
+                                                        let fn_parent_env = heap.functions[fidx].env ?? global_env
+                                                        if try_exec_rec_leaf(heap, reg_chunks[fn_cid], chunks[fn_cid], FnId { raw: fidx.to_u32() }, fn_parent_env, NanVal.from_raw(a0), NanVal.from_raw(a1), argc, call_depth, ins, max_ins) is .Some((rv_raw, steps)) {
+                                                            regs[bp + dst.to_u64()] = NanVal.from_raw(rv_raw)
+                                                            ins += steps
+                                                            continue
+                                                        }
+                                                    }
                                                 } else {
-                                                    let fn_parent_env = heap.functions[fidx].env ?? global_env
-                                                    let recv_raw = if reg_chunks[fn_cid].is_strict { NAN_UNDEF.raw } else { NanVal.from_obj(global_obj).raw }
-                                                    try_exec_inline_leaf(reg_chunks[fn_cid], chunks[fn_cid], heap, fn_parent_env, recv_raw, a0, a1, a2, a3, argc, mut ic_hits)
-                                                }
-                                                if rv_opt is .Some(rv_raw) {
-                                                    regs[bp + dst.to_u64()] = NanVal.from_raw(rv_raw)
-                                                    ins += reg_chunks[fn_cid].op_tags.len()
-                                                    continue
+                                                    let rv_opt = if lk == 1u8 {
+                                                        try_exec_numeric_leaf(reg_chunks[fn_cid], a0, a1, a2, a3, argc)
+                                                    } else {
+                                                        let fn_parent_env = heap.functions[fidx].env ?? global_env
+                                                        let recv_raw = if reg_chunks[fn_cid].is_strict { NAN_UNDEF.raw } else { NanVal.from_obj(global_obj).raw }
+                                                        try_exec_inline_leaf(reg_chunks[fn_cid], chunks[fn_cid], heap, fn_parent_env, recv_raw, a0, a1, a2, a3, argc, mut ic_hits)
+                                                    }
+                                                    if rv_opt is .Some(rv_raw) {
+                                                        regs[bp + dst.to_u64()] = NanVal.from_raw(rv_raw)
+                                                        ins += reg_chunks[fn_cid].op_tags.len()
+                                                        continue
+                                                    }
                                                 }
                                             }
                                             let new_bp = bp + reg_chunks[cid].num_regs.to_u64()
@@ -4925,6 +5100,15 @@ priv fn exec_reg_lite(
                         } else {
                             .None
                         }
+                        if callee_opt.is_none() && ic_u < reg_chunks[cid].chain_ics.len() && reg_chunks[cid].chain_ics[ic_u].w0.meta != 0u32 {
+                            match heap.chain_probe_ic_checked(ObjId { raw: recv.raw.to_u32() }, oidx, obj_shape, reg_chunks[cid].chain_ics[ic_u]) {
+                                .Hit(hoid, hslot) => {
+                                    ic_hits += 1u64
+                                    callee_opt = .Some(heap.obj_slot_nan(hoid.raw.to_u64(), hslot.to_u64()))
+                                }
+                                _ => {}
+                            }
+                        }
                         if callee_opt is .Some(callee) && callee.is_fn() {
                             let fidx = callee.raw.to_u32().to_u64()
                             if fidx < heap.functions.len() && heap.functions[fidx].alive {
@@ -4964,7 +5148,7 @@ priv fn exec_reg_lite(
                                             }
                                         }
                                         let lk = reg_chunks[fn_cid].leaf_kind
-                                        if lk != 0u8 {
+                                        if lk == 1u8 || lk == 2u8 {
                                             let sb = bp + arg_base.to_u64()
                                             let a0 = if argc > 0u8 { regs[sb].raw } else { NAN_UNDEF.raw }
                                             let a1 = if argc > 1u8 { regs[sb + 1u64].raw } else { NAN_UNDEF.raw }
@@ -5278,7 +5462,7 @@ priv fn run_reg_safepoint_gc(
     cur_env: EnvId,
     fn_env: EnvId,
     result_slot: NanVal,
-) {
+) needs { HostBridge } {
     let lim = if live_top < regs.len() { live_top } else { regs.len() }
     let roots: Vec<Value> = Vec.with_capacity(lim + frames.len() + 4)
     for i in 0..lim {
@@ -5290,7 +5474,8 @@ priv fn run_reg_safepoint_gc(
         if fr.result_slot.is_gc_ref() { roots.push(fr.result_slot.to_value()) }
     }
     for ar in vm.gc_active_roots { roots.push(ar) }
-    for task in vm.microtasks {
+    for mi in vm.microtask_head..vm.microtasks.len() {
+        let task = vm.microtasks[mi]
         match task {
             .Callback(cb) => roots.push(cb)
             .PromiseReactionJob { handler, settled_val, child, .. } => {
@@ -5303,7 +5488,7 @@ priv fn run_reg_safepoint_gc(
                 roots.push(.Generator(gid))
                 roots.push(value)
             }
-            .DeliverMutationObserver(_) | .DeliverResizeObserver(_) | .DeliverSlotChange(_) | .DeliverIntersectionObserver(_) => {}
+            .Host { .. } => {}
         }
     }
     let env_roots: Vec<EnvId> = Vec.with_capacity(frames.len() * 2 + 4)
@@ -5321,6 +5506,9 @@ priv fn run_reg_safepoint_gc(
             for v in f.stack { roots.push(v) }
             for h in f.handlers { env_roots.push(h.env) }
         }
+    }
+    if vm.has_host {
+        HostBridge.host_collect_gc_roots(vm, mut roots)
     }
     if !vm.heap.nursery_dirty && vm.heap.allocs_since_gc < 32768u32 {
         let _ = vm.heap.collect_minor_nursery(roots, env_roots)
@@ -5366,9 +5554,7 @@ pub fn exec_reg_chunk(
     start_env: EnvId,
     init_fn_env: EnvId,
     entry_call_depth: u32,
-    mut dom: web_html.Arena,
-    has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { HostBridge } fails { ExecError } {
     let cid = chunk_id.to_u64()
     if cid < vm.chunk_hot_calls.len() {
         vm.chunk_hot_calls[cid] = vm.chunk_hot_calls[cid].wrapping_add(1u32)
@@ -5401,7 +5587,7 @@ pub fn exec_reg_chunk(
 
     loop {
         let has_realms = !vm.realm_by_env.is_empty()
-        let has_adopted_sheets = !vm.doc_adopted_sheets.is_empty() || !vm.shadow_adopted_sheets.is_empty()
+        let has_adopted_sheets = vm.has_exotic_arrays
         let yld = exec_reg_lite(
             vm.reg_chunks,
             vm.chunks,
@@ -5497,7 +5683,7 @@ pub fn exec_reg_chunk(
                 let op = vm.reg_chunks[cid].ops[pc]
                 pc += 1u64
                 if frames.is_empty() && op is .AddReturnR(ra, rb) {
-                    let sres = try eval_binary_op_vm(mut vm, .Add, regs[bp + ra.to_u64()].to_value(), regs[bp + rb.to_u64()].to_value(), mut dom, has_dom)
+                    let sres = try eval_binary_op_vm(mut vm, .Add, regs[bp + ra.to_u64()].to_value(), regs[bp + rb.to_u64()].to_value())
                     recycle_reg_buffers(mut vm, move regs, move frames)
                     match move sres {
                         .Ok(v) => return v
@@ -5517,8 +5703,7 @@ pub fn exec_reg_chunk(
                         mut fn_env,
                         mut result_slot,
                         entry_call_depth,
-                        mut dom,
-                        has_dom,
+                        true,
                     )?
                 }
                 if step_res is .Err(err) {
@@ -5538,9 +5723,7 @@ pub fn exec_reg_chunk_1arg(
     arg0: NanVal,
     start_env: EnvId,
     entry_call_depth: u32,
-    mut dom: web_html.Arena,
-    has_dom: bool,
-) -> Value needs { Fetch } fails { ExecError } {
+) -> Value needs { HostBridge } fails { ExecError } {
     let cid = chunk_id.to_u64()
     if cid < vm.reg_chunks.len() {
         if vm.reg_chunks[cid].is_numeric_leaf {
@@ -5583,7 +5766,7 @@ pub fn exec_reg_chunk_1arg(
 
     loop {
         let has_realms = !vm.realm_by_env.is_empty()
-        let has_adopted_sheets = !vm.doc_adopted_sheets.is_empty() || !vm.shadow_adopted_sheets.is_empty()
+        let has_adopted_sheets = vm.has_exotic_arrays
         let yld = exec_reg_lite(
             vm.reg_chunks,
             vm.chunks,
@@ -5679,7 +5862,7 @@ pub fn exec_reg_chunk_1arg(
                 let op = vm.reg_chunks[cid].ops[pc]
                 pc += 1u64
                 if frames.is_empty() && op is .AddReturnR(ra, rb) {
-                    let sres2 = try eval_binary_op_vm(mut vm, .Add, regs[bp + ra.to_u64()].to_value(), regs[bp + rb.to_u64()].to_value(), mut dom, has_dom)
+                    let sres2 = try eval_binary_op_vm(mut vm, .Add, regs[bp + ra.to_u64()].to_value(), regs[bp + rb.to_u64()].to_value())
                     recycle_reg_buffers(mut vm, move regs, move frames)
                     match move sres2 {
                         .Ok(v) => return v
@@ -5699,8 +5882,7 @@ pub fn exec_reg_chunk_1arg(
                         mut fn_env,
                         mut result_slot,
                         entry_call_depth,
-                        mut dom,
-                        has_dom,
+                        true,
                     )?
                 }
                 if step_res is .Err(err) {
@@ -5796,9 +5978,8 @@ priv fn exec_reg_slow_op(
     mut fn_env: EnvId,
     mut result_slot: NanVal,
     entry_call_depth: u32,
-    mut dom: web_html.Arena,
-    has_dom: bool,
-) -> () needs { Fetch } fails { ExecError } {
+    allow_tier05: bool,
+) -> () needs { HostBridge } fails { ExecError } {
     match op {
         .CheckInit(src) => {
             if regs[bp + src.to_u64()].is_uninit() {
@@ -5806,152 +5987,150 @@ priv fn exec_reg_slow_op(
             }
         }
         .AddRR(dst, a, b) => {
-            let v = eval_binary_op_vm(mut vm, .Add, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Add, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .AddRI(dst, a, imm) => {
-            let v = eval_binary_op_vm(mut vm, .Add, regs[bp + a.to_u64()].to_value(), .Number(imm.to_f64()), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Add, regs[bp + a.to_u64()].to_value(), .Number(imm.to_f64()))?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .AddI32RR(dst, a, b) => {
-            let sum = eval_binary_op_vm(mut vm, .Add, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
-            let v = eval_binary_op_vm(mut vm, .BitOr, sum, .Number(0.0), mut dom, has_dom)?
+            let sum = eval_binary_op_vm(mut vm, .Add, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
+            let v = eval_binary_op_vm(mut vm, .BitOr, sum, .Number(0.0))?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .AddI32RI(dst, a, imm) => {
-            let sum = eval_binary_op_vm(mut vm, .Add, regs[bp + a.to_u64()].to_value(), .Number(imm.to_f64()), mut dom, has_dom)?
-            let v = eval_binary_op_vm(mut vm, .BitOr, sum, .Number(0.0), mut dom, has_dom)?
+            let sum = eval_binary_op_vm(mut vm, .Add, regs[bp + a.to_u64()].to_value(), .Number(imm.to_f64()))?
+            let v = eval_binary_op_vm(mut vm, .BitOr, sum, .Number(0.0))?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .MulAddI32RI(dst, a, k1, k2) => {
-            let p = eval_binary_op_vm(mut vm, .Mul, regs[bp + a.to_u64()].to_value(), .Number(k1.to_f64()), mut dom, has_dom)?
-            let s = eval_binary_op_vm(mut vm, .Add, p, .Number(k2.to_f64()), mut dom, has_dom)?
-            let v = eval_binary_op_vm(mut vm, .BitOr, s, .Number(0.0), mut dom, has_dom)?
+            let p = eval_binary_op_vm(mut vm, .Mul, regs[bp + a.to_u64()].to_value(), .Number(k1.to_f64()))?
+            let s = eval_binary_op_vm(mut vm, .Add, p, .Number(k2.to_f64()))?
+            let v = eval_binary_op_vm(mut vm, .BitOr, s, .Number(0.0))?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .SubRR(dst, a, b) => {
-            let v = eval_binary_op_vm(mut vm, .Sub, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Sub, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .SubRI(dst, a, imm) => {
-            let v = eval_binary_op_vm(mut vm, .Sub, regs[bp + a.to_u64()].to_value(), .Number(imm.to_f64()), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Sub, regs[bp + a.to_u64()].to_value(), .Number(imm.to_f64()))?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .MulRR(dst, a, b) => {
-            let v = eval_binary_op_vm(mut vm, .Mul, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Mul, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .MulRI(dst, a, imm) => {
-            let v = eval_binary_op_vm(mut vm, .Mul, regs[bp + a.to_u64()].to_value(), .Number(imm.to_f64()), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Mul, regs[bp + a.to_u64()].to_value(), .Number(imm.to_f64()))?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .DivRR(dst, a, b) => {
-            let v = eval_binary_op_vm(mut vm, .Div, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Div, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .RemRR(dst, a, b) => {
-            let v = eval_binary_op_vm(mut vm, .Rem, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Rem, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .BitAndRR(dst, a, b) => {
-            let v = eval_binary_op_vm(mut vm, .BitAnd, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .BitAnd, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .BitAndRI(dst, a, imm) => {
-            let v = eval_binary_op_vm(mut vm, .BitAnd, regs[bp + a.to_u64()].to_value(), .Number(imm.to_f64()), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .BitAnd, regs[bp + a.to_u64()].to_value(), .Number(imm.to_f64()))?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .BitOrRR(dst, a, b) => {
-            let v = eval_binary_op_vm(mut vm, .BitOr, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .BitOr, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .BitOrRI(dst, a, imm) => {
-            let v = eval_binary_op_vm(mut vm, .BitOr, regs[bp + a.to_u64()].to_value(), .Number(imm.to_f64()), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .BitOr, regs[bp + a.to_u64()].to_value(), .Number(imm.to_f64()))?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .BitXorRR(dst, a, b) => {
-            let v = eval_binary_op_vm(mut vm, .BitXor, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .BitXor, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .ShlRR(dst, a, b) => {
-            let v = eval_binary_op_vm(mut vm, .Shl, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Shl, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .ShrRR(dst, a, b) => {
-            let v = eval_binary_op_vm(mut vm, .Shr, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Shr, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .UshrRR(dst, a, b) => {
-            let v = eval_binary_op_vm(mut vm, .Ushr, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Ushr, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .UshrRI(dst, a, sh) => {
-            let v = eval_binary_op_vm(mut vm, .Ushr, regs[bp + a.to_u64()].to_value(), .Number(sh.to_f64()), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Ushr, regs[bp + a.to_u64()].to_value(), .Number(sh.to_f64()))?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .NegR(dst, a) => {
-            let v = eval_unary_op_vm(mut vm, .Neg, regs[bp + a.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_unary_op_vm(mut vm, .Neg, regs[bp + a.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .BitNotR(dst, a) => {
-            let v = eval_unary_op_vm(mut vm, .BitNot, regs[bp + a.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_unary_op_vm(mut vm, .BitNot, regs[bp + a.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .LtRR(dst, a, b) => {
-            let v = eval_binary_op_vm(mut vm, .Lt, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Lt, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .LeRR(dst, a, b) => {
-            let v = eval_binary_op_vm(mut vm, .Le, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Le, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .GtRR(dst, a, b) => {
-            let v = eval_binary_op_vm(mut vm, .Gt, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Gt, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .GeRR(dst, a, b) => {
-            let v = eval_binary_op_vm(mut vm, .Ge, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Ge, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .EqRR(dst, a, b) => {
-            let v = eval_binary_op_vm(mut vm, .Eq, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Eq, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .NeRR(dst, a, b) => {
-            let v = eval_binary_op_vm(mut vm, .Ne, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Ne, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .LtRIJumpFalse(a, imm, target) => {
-            let v = eval_binary_op_vm(mut vm, .Lt, regs[bp + a.to_u64()].to_value(), .Number(imm.to_f64()), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Lt, regs[bp + a.to_u64()].to_value(), .Number(imm.to_f64()))?
             if !v.is_truthy(vm.heap) { pc = target.to_u64() }
         }
         .LeRIJumpFalse(a, imm, target) => {
-            let v = eval_binary_op_vm(mut vm, .Le, regs[bp + a.to_u64()].to_value(), .Number(imm.to_f64()), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Le, regs[bp + a.to_u64()].to_value(), .Number(imm.to_f64()))?
             if !v.is_truthy(vm.heap) { pc = target.to_u64() }
         }
         .LtRRJumpFalse(a, b, target) => {
-            let v = eval_binary_op_vm(mut vm, .Lt, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Lt, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?
             if !v.is_truthy(vm.heap) { pc = target.to_u64() }
         }
         .IncRJump(reg, target) => {
-            let v = eval_binary_op_vm(mut vm, .Add, regs[bp + reg.to_u64()].to_value(), .Number(1.0), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Add, regs[bp + reg.to_u64()].to_value(), .Number(1.0))?
             regs[bp + reg.to_u64()] = v.to_nan()
             pc = target.to_u64()
         }
         .IncR(reg) => {
-            let v = eval_binary_op_vm(mut vm, .Add, regs[bp + reg.to_u64()].to_value(), .Number(1.0), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Add, regs[bp + reg.to_u64()].to_value(), .Number(1.0))?
             regs[bp + reg.to_u64()] = v.to_nan()
         }
         .DecR(reg) => {
-            let v = eval_binary_op_vm(mut vm, .Sub, regs[bp + reg.to_u64()].to_value(), .Number(1.0), mut dom, has_dom)?
+            let v = eval_binary_op_vm(mut vm, .Sub, regs[bp + reg.to_u64()].to_value(), .Number(1.0))?
             regs[bp + reg.to_u64()] = v.to_nan()
         }
         .GetVarR(dst, ni, ic_i) => {
-            if !vm.streams_installed {
+            if vm.has_lazy_globals {
                 let sname = vm.chunks[cid].names[ni.to_u64()].clone()
-                if is_streams_global_name(sname) {
-                    ensure_web_streams_installed(mut vm, mut dom, has_dom)
-                }
+                HostBridge.host_on_missing_global(mut vm, sname)
             }
             let name: view str = vm.chunks[cid].names[ni.to_u64()]
             let walk: Option<EnvId> = .Some(cur_env)
@@ -5977,17 +6156,15 @@ priv fn exec_reg_slow_op(
             }
             if !found {
                 let tmp_st: Vec<Value> = []
-                let v = exec_fallible_op(mut vm, cid, .LoadVar(ni.to_u32()), cur_env, fn_env, mut tmp_st, mut dom, has_dom)? ?? .Undefined
+                let v = exec_fallible_op(mut vm, cid, .LoadVar(ni.to_u32()), cur_env, fn_env, mut tmp_st)? ?? .Undefined
                 regs[bp + dst.to_u64()] = v.to_nan()
             }
         }
         .SetVarR(ni, src, ic_i, sr) => {
             let nv = regs[bp + src.to_u64()]
-            if !vm.streams_installed {
+            if vm.has_lazy_globals {
                 let sname = vm.chunks[cid].names[ni.to_u64()].clone()
-                if is_streams_global_name(sname) {
-                    ensure_web_streams_installed(mut vm, mut dom, has_dom)
-                }
+                HostBridge.host_on_missing_global(mut vm, sname)
             }
             let name: view str = vm.chunks[cid].names[ni.to_u64()]
             let walk: Option<EnvId> = .Some(cur_env)
@@ -6023,7 +6200,7 @@ priv fn exec_reg_slow_op(
             }
             if !stored {
                 let tmp_st: Vec<Value> = [nv.to_value()]
-                let _ = exec_fallible_op(mut vm, cid, .StoreVar(ni.to_u32()), cur_env, fn_env, mut tmp_st, mut dom, has_dom)?
+                let _ = exec_fallible_op(mut vm, cid, .StoreVar(ni.to_u32()), cur_env, fn_env, mut tmp_st)?
                 if sr { result_slot = nv }
             }
         }
@@ -6062,7 +6239,7 @@ priv fn exec_reg_slow_op(
             regs[bp + dst.to_u64()] = NanVal.from_str(vm.heap.alloc_str(ts))
         }
         .PosR(dst, src) => {
-            let v = eval_unary_op_vm(mut vm, .Pos, regs[bp + src.to_u64()].to_value(), mut dom, has_dom)?
+            let v = eval_unary_op_vm(mut vm, .Pos, regs[bp + src.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .DefineConstR(ni, src) => {
@@ -6116,11 +6293,9 @@ priv fn exec_reg_slow_op(
             let obj = regs[bp + obj_r.to_u64()]
             if obj.is_obj() {
                 let oid = obj.as_obj()
-                if !vm.streams_installed && oid == vm.global_obj {
+                if vm.has_lazy_globals && oid == vm.global_obj {
                     let sname = vm.chunks[cid].names[ni.to_u64()].clone()
-                    if is_streams_global_name(sname) {
-                        ensure_web_streams_installed(mut vm, mut dom, has_dom)
-                    }
+                    HostBridge.host_on_missing_global(mut vm, sname)
                 }
                 let oidx = oid.raw.to_u64()
                 if oidx < vm.heap.objects.len()
@@ -6130,24 +6305,48 @@ priv fn exec_reg_slow_op(
                 {
                     let obj_shape = vm.heap.objects[oidx].shape.raw
                     let patom = vm.chunks[cid].name_atoms[ni.to_u64()]
-                    if vm.heap.shape_slot_atom(ShapeId { raw: obj_shape }, patom) is .Some(slot) {
-                        let su = slot.to_u64()
-                        if su < vm.heap.obj_slot_len(oidx) {
-                            ic_record_own_prop(mut vm.reg_chunks[cid].ics[ic_i.to_u64()], obj_shape, slot)
-                            vm.ic_misses += 1u64
-                            regs[bp + dst.to_u64()] = vm.heap.obj_slot_nan(oidx, su)
+                    if obj_shape == DICT_SHAPE.raw {
+                        if vm.heap.get_own_prop_atom_nan(oid, patom) is .Some(dv) {
+                            regs[bp + dst.to_u64()] = dv
                             return
                         }
-                    }
-                    let prop: view str = vm.chunks[cid].names[ni.to_u64()]
-                    if !prop.starts_with("\0priv:") {
-                        if vm.heap.objects[oidx].proto is .Some(poid)
-                            && vm.heap.get_proto_prop_atom_ic_nan(oid, patom) is .Some((h_oid, h_slot, pv))
-                        {
-                            ic_record_proto_prop(mut vm.reg_chunks[cid].ics[ic_i.to_u64()], obj_shape, poid.raw, h_oid.raw, h_slot, vm.heap.proto_epoch)
-                            vm.ic_misses += 1u64
-                            regs[bp + dst.to_u64()] = pv
-                            return
+                    } else {
+                        if vm.heap.shape_slot_atom(ShapeId { raw: obj_shape }, patom) is .Some(slot) {
+                            let su = slot.to_u64()
+                            if su < vm.heap.obj_slot_len(oidx) {
+                                ic_record_own_prop(mut vm.reg_chunks[cid].ics[ic_i.to_u64()], obj_shape, slot)
+                                vm.ic_misses += 1u64
+                                regs[bp + dst.to_u64()] = vm.heap.obj_slot_nan(oidx, su)
+                                return
+                            }
+                        }
+                        let prop: view str = vm.chunks[cid].names[ni.to_u64()]
+                        if !prop.starts_with("\0priv:") {
+                            if vm.heap.resolve_chain_ic(oid, patom) is .Some((cway, cv)) {
+                                let is_missing = (cway.meta & CHAIN_F_MISSING) != 0u32
+                                if !is_missing || (!vm.has_lazy_globals || oid != vm.global_obj) {
+                                    let ic_u = ic_i.to_u64()
+                                    if ic_u < vm.reg_chunks[cid].chain_ics.len() {
+                                        vm.reg_chunks[cid].chain_ics[ic_u].record(cway)
+                                    }
+                                    if !is_missing && vm.heap.objects[oidx].proto is .Some(poid)
+                                        && vm.heap.get_proto_prop_atom_ic_nan(oid, patom) is .Some((h_oid, h_slot, _))
+                                    {
+                                        ic_record_proto_prop(mut vm.reg_chunks[cid].ics[ic_u], obj_shape, poid.raw, h_oid.raw, h_slot, vm.heap.proto_epoch)
+                                    }
+                                    vm.ic_misses += 1u64
+                                    regs[bp + dst.to_u64()] = cv
+                                    return
+                                }
+                            }
+                            if vm.heap.objects[oidx].proto is .Some(poid)
+                                && vm.heap.get_proto_prop_atom_ic_nan(oid, patom) is .Some((h_oid, h_slot, pv))
+                            {
+                                ic_record_proto_prop(mut vm.reg_chunks[cid].ics[ic_i.to_u64()], obj_shape, poid.raw, h_oid.raw, h_slot, vm.heap.proto_epoch)
+                                vm.ic_misses += 1u64
+                                regs[bp + dst.to_u64()] = pv
+                                return
+                            }
                         }
                     }
                 }
@@ -6212,7 +6411,7 @@ priv fn exec_reg_slow_op(
             }
             let prop = vm.chunks[cid].names[ni.to_u64()].clone()
             if prop.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
-            let v = get_member(mut vm, obj.to_value(), prop, mut dom, has_dom)?
+            let v = get_member(mut vm, obj.to_value(), prop)?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .SetPropR(obj_r, ni, val_r, ic_i) => {
@@ -6256,7 +6455,7 @@ priv fn exec_reg_slow_op(
             }
             let prop = vm.chunks[cid].names[ni.to_u64()].clone()
             if prop.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
-            let ok = set_member(mut vm, obj.to_value(), prop, nval.to_value(), mut dom, has_dom)?
+            let ok = set_member(mut vm, obj.to_value(), prop, nval.to_value())?
             if !ok && vm.reg_chunks[cid].is_strict {
                 fail ExecError.JsThrow(make_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot assign to read only property '$prop'"))
             }
@@ -6277,6 +6476,7 @@ priv fn exec_reg_slow_op(
                     if nval.is_fn() {
                         let mfidx = nval.raw.to_u32().to_u64()
                         if mfidx < vm.heap.functions.len() && vm.heap.functions[mfidx].alive {
+                            vm.heap.write_barrier_root(.Object(oid))
                             vm.heap.functions[mfidx].home_obj = .Some(oid)
                         }
                     }
@@ -6289,14 +6489,14 @@ priv fn exec_reg_slow_op(
                     return
                 }
             }
-            let _ = set_prop_init_define_slow(mut vm, obj.to_value(), key, nval.to_value(), mut dom, has_dom)?
+            let _ = set_prop_init_define_slow(mut vm, obj.to_value(), key, nval.to_value())?
         }
         .GetElemR(dst, obj_r, idx_r) => {
-            let v = get_index(mut vm, regs[bp + obj_r.to_u64()].to_value(), regs[bp + idx_r.to_u64()].to_value(), mut dom, has_dom)?
+            let v = get_index(mut vm, regs[bp + obj_r.to_u64()].to_value(), regs[bp + idx_r.to_u64()].to_value())?
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .SetElemR(obj_r, idx_r, val_r) => {
-            let ok = set_index(mut vm, regs[bp + obj_r.to_u64()].to_value(), regs[bp + idx_r.to_u64()].to_value(), regs[bp + val_r.to_u64()].to_value(), mut dom, has_dom)?
+            let ok = set_index(mut vm, regs[bp + obj_r.to_u64()].to_value(), regs[bp + idx_r.to_u64()].to_value(), regs[bp + val_r.to_u64()].to_value())?
             if !ok && vm.reg_chunks[cid].is_strict {
                 fail ExecError.JsThrow(make_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot assign to read only property"))
             }
@@ -6327,20 +6527,17 @@ priv fn exec_reg_slow_op(
             regs[bp + dst.to_u64()] = NanVal.from_arr(aid)
         }
         .MakeClosureR(dst, fn_cid) => {
-            vm.heap.mark_nursery_dirty()
             let fidx = fn_cid.to_u64()
-            let params = vm.chunks[fidx].params.clone()
             let fname = vm.chunks[fidx].name.clone()
             let is_async = vm.chunks[fidx].is_async
             let is_generator = vm.chunks[fidx].is_generator
             let is_arrow = vm.chunks[fidx].is_arrow
             let is_method = vm.chunks[fidx].is_method
-            let fid = heap_alloc_closure_full(mut vm.heap, move params, fn_cid, .Some(cur_env), fname, is_async, is_generator)
+            let fid = heap_alloc_closure_full(mut vm.heap, [], fn_cid, .Some(cur_env), fname, is_async, is_generator)
             let fi = fid.raw.to_u64()
             vm.heap.functions[fi].is_arrow = is_arrow
             vm.heap.functions[fi].is_constructor = !is_arrow && !is_method && !is_async && !is_generator
-            vm.heap.functions[fi].arity = vm.chunks[fidx].arity
-            vm.heap.functions[fi].source_text = vm.chunks[fidx].source_text.clone()
+            vm.heap.functions[fi].arity = .Some(vm.chunks[fidx].arity ?? vm.chunks[fidx].params.len().to_u32())
             regs[bp + dst.to_u64()] = NanVal.from_fn(fid)
         }
         .MakeRegExpR(dst, pni, fni) => {
@@ -6351,7 +6548,7 @@ priv fn exec_reg_slow_op(
         }
         .SetupClassR(dst, super_r, ctor_r) => {
             let tmp_st: Vec<Value> = [regs[bp + super_r.to_u64()].to_value(), regs[bp + ctor_r.to_u64()].to_value()]
-            let v = exec_fallible_op(mut vm, cid, .SetupClass, cur_env, fn_env, mut tmp_st, mut dom, has_dom)? ?? .Undefined
+            let v = exec_fallible_op(mut vm, cid, .SetupClass, cur_env, fn_env, mut tmp_st)? ?? .Undefined
             regs[bp + dst.to_u64()] = v.to_nan()
         }
         .DefineClassMethodR(ctor_r, method_r, ni, is_static) => {
@@ -6360,13 +6557,16 @@ priv fn exec_reg_slow_op(
         }
         .CallR(dst, callee_r, arg_base, argc) => {
             let callee = regs[bp + callee_r.to_u64()].to_value()
+            if allow_tier05 && try_exec_rec_leaf_slow(mut vm, callee, dst, arg_base, argc, mut regs, bp) {
+                return
+            }
             if try_push_reg_call_frame(mut vm, callee, .None, dst, arg_base, argc, mut regs, mut frames, mut cid, mut pc, mut bp, mut cur_env, mut fn_env, mut result_slot) {
                 return
             }
             let args: Vec<Value> = Vec.with_capacity(argc.to_u64())
             let base = bp + arg_base.to_u64()
             for i in 0..argc.to_u64() { args.push(regs[base + i].to_value()) }
-            let ret = invoke_value(mut vm, callee, .Undefined, args, mut dom, has_dom)?
+            let ret = invoke_value(mut vm, callee, .Undefined, args)?
             regs[bp + dst.to_u64()] = ret.to_nan()
         }
         .CallBoundR(dst, recv_r, callee_r, arg_base, argc) => {
@@ -6378,7 +6578,7 @@ priv fn exec_reg_slow_op(
             let args: Vec<Value> = Vec.with_capacity(argc.to_u64())
             let base = bp + arg_base.to_u64()
             for i in 0..argc.to_u64() { args.push(regs[base + i].to_value()) }
-            let ret = invoke_value(mut vm, callee, recv.to_value(), args, mut dom, has_dom)?
+            let ret = invoke_value(mut vm, callee, recv.to_value(), args)?
             regs[bp + dst.to_u64()] = ret.to_nan()
         }
         .CallVar1SubRI(dst, arg_r, sub_imm, ni, ic_i) => {
@@ -6388,13 +6588,11 @@ priv fn exec_reg_slow_op(
             } else if va.is_f64() {
                 NanVal.from_f64_raw(va.as_f64() - sub_imm.to_f64())
             } else {
-                eval_binary_op_vm(mut vm, .Sub, va.to_value(), .Number(sub_imm.to_f64()), mut dom, has_dom)?.to_nan()
+                eval_binary_op_vm(mut vm, .Sub, va.to_value(), .Number(sub_imm.to_f64()))?.to_nan()
             }
-            if !vm.streams_installed {
+            if vm.has_lazy_globals {
                 let sname = vm.chunks[cid].names[ni.to_u64()].clone()
-                if is_streams_global_name(sname) {
-                    ensure_web_streams_installed(mut vm, mut dom, has_dom)
-                }
+                HostBridge.host_on_missing_global(mut vm, sname)
             }
             let name: view str = vm.chunks[cid].names[ni.to_u64()]
             let walk: Option<EnvId> = .Some(cur_env)
@@ -6421,7 +6619,7 @@ priv fn exec_reg_slow_op(
                 .Some(v) => v
                 .None => {
                     let tmp_st: Vec<Value> = []
-                    (exec_fallible_op(mut vm, cid, .LoadVar(ni.to_u32()), cur_env, fn_env, mut tmp_st, mut dom, has_dom)? ?? .Undefined).to_nan()
+                    (exec_fallible_op(mut vm, cid, .LoadVar(ni.to_u32()), cur_env, fn_env, mut tmp_st)? ?? .Undefined).to_nan()
                 }
             }
             if callee_opt.is_some() && callee_nan.is_fn() && vm.call_depth < MAX_CALL_DEPTH {
@@ -6478,15 +6676,13 @@ priv fn exec_reg_slow_op(
                     }
                 }
             }
-            let ret = invoke_value(mut vm, callee_nan.to_value(), .Undefined, [arg_nan.to_value()], mut dom, has_dom)?
+            let ret = invoke_value(mut vm, callee_nan.to_value(), .Undefined, [arg_nan.to_value()])?
             regs[bp + dst.to_u64()] = ret.to_nan()
         }
         .CallVarR(dst, ni, arg_base, argc, ic_i) => {
-            if !vm.streams_installed {
+            if vm.has_lazy_globals {
                 let sname = vm.chunks[cid].names[ni.to_u64()].clone()
-                if is_streams_global_name(sname) {
-                    ensure_web_streams_installed(mut vm, mut dom, has_dom)
-                }
+                HostBridge.host_on_missing_global(mut vm, sname)
             }
             let name: view str = vm.chunks[cid].names[ni.to_u64()]
             let walk: Option<EnvId> = .Some(cur_env)
@@ -6519,8 +6715,11 @@ priv fn exec_reg_slow_op(
                 .Some(v) => v.to_value()
                 .None => {
                     let tmp_st: Vec<Value> = []
-                    exec_fallible_op(mut vm, cid, .LoadVar(ni.to_u32()), cur_env, fn_env, mut tmp_st, mut dom, has_dom)? ?? .Undefined
+                    exec_fallible_op(mut vm, cid, .LoadVar(ni.to_u32()), cur_env, fn_env, mut tmp_st)? ?? .Undefined
                 }
+            }
+            if allow_tier05 && try_exec_rec_leaf_slow(mut vm, callee, dst, arg_base, argc, mut regs, bp) {
+                return
             }
             if try_push_reg_call_frame(mut vm, callee, .None, dst, arg_base, argc, mut regs, mut frames, mut cid, mut pc, mut bp, mut cur_env, mut fn_env, mut result_slot) {
                 if callee_opt.is_some() && callee is .Function(fid) {
@@ -6538,7 +6737,7 @@ priv fn exec_reg_slow_op(
             let args: Vec<Value> = Vec.with_capacity(argc.to_u64())
             let base = bp + arg_base.to_u64()
             for i in 0..argc.to_u64() { args.push(regs[base + i].to_value()) }
-            let ret = invoke_value(mut vm, callee, .Undefined, args, mut dom, has_dom)?
+            let ret = invoke_value(mut vm, callee, .Undefined, args)?
             regs[bp + dst.to_u64()] = ret.to_nan()
         }
         .CallMethodR(dst, recv_r, ni, arg_base, argc, ic_i) => {
@@ -6581,8 +6780,7 @@ priv fn exec_reg_slow_op(
                     && vm.heap.arrays[aidx].virtual_len.is_none()
                     && vm.heap.arrays[aidx].sparse.is_none()
                     && !vm.heap.array_proto_has_indices
-                    && vm.doc_adopted_sheets.is_empty()
-                    && vm.shadow_adopted_sheets.is_empty()
+                    && !vm.has_exotic_arrays
                 {
                     if vm.heap.get_own_prop(vm.array_proto, "push") is .Some(.Function(pfid)) {
                         let pfidx = pfid.raw.to_u64()
@@ -6722,27 +6920,43 @@ priv fn exec_reg_slow_op(
                     && vm.heap.objects[oidx].proto_val.is_none()
                 {
                     let obj_shape = vm.heap.objects[oidx].shape.raw
-                    if vm.heap.shape_slot_atom(ShapeId { raw: obj_shape }, matom) is .Some(slot) {
-                        ic_record_own_prop(mut vm.reg_chunks[cid].ics[ic_i.to_u64()], obj_shape, slot)
-                        vm.ic_misses += 1u64
-                    } else if vm.heap.objects[oidx].proto is .Some(poid)
-                        && vm.heap.get_proto_prop_atom_ic_nan(oid, matom) is .Some((h_oid, h_slot, _))
-                    {
-                        ic_record_proto_prop(mut vm.reg_chunks[cid].ics[ic_i.to_u64()], obj_shape, poid.raw, h_oid.raw, h_slot, vm.heap.proto_epoch)
-                        vm.ic_misses += 1u64
+                    if obj_shape != DICT_SHAPE.raw {
+                        if vm.heap.shape_slot_atom(ShapeId { raw: obj_shape }, matom) is .Some(slot) {
+                            let ic_u = ic_i.to_u64()
+                            ic_record_own_prop(mut vm.reg_chunks[cid].ics[ic_u], obj_shape, slot)
+                            if ic_u < vm.reg_chunks[cid].chain_ics.len() {
+                                vm.reg_chunks[cid].chain_ics[ic_u].record(ChainWay {
+                                    receiver_shape: obj_shape
+                                    slot
+                                    meta: CHAIN_F_VALID
+                                })
+                            }
+                            vm.ic_misses += 1u64
+                        } else if vm.heap.objects[oidx].proto is .Some(poid)
+                            && vm.heap.get_proto_prop_atom_ic_nan(oid, matom) is .Some((h_oid, h_slot, _))
+                        {
+                            let ic_u = ic_i.to_u64()
+                            ic_record_proto_prop(mut vm.reg_chunks[cid].ics[ic_u], obj_shape, poid.raw, h_oid.raw, h_slot, vm.heap.proto_epoch)
+                            if ic_u < vm.reg_chunks[cid].chain_ics.len() {
+                                if vm.heap.resolve_chain_ic(oid, matom) is .Some((cway, _)) && (cway.meta & CHAIN_F_MISSING) == 0u32 {
+                                    vm.reg_chunks[cid].chain_ics[ic_u].record(cway)
+                                }
+                            }
+                            vm.ic_misses += 1u64
+                        }
                     }
                 }
             }
             if mname.starts_with("\0priv:") { vm.current_priv_env = .Some(cur_env) }
             let recv_v = recv.to_value()
-            let callee = get_member(mut vm, recv_v, mname, mut dom, has_dom)?
+            let callee = get_member(mut vm, recv_v, mname)?
             if recv.is_obj() && try_push_reg_call_frame(mut vm, callee, .Some(recv), dst, arg_base, argc, mut regs, mut frames, mut cid, mut pc, mut bp, mut cur_env, mut fn_env, mut result_slot) {
                 return
             }
             let args: Vec<Value> = Vec.with_capacity(argc.to_u64())
             let base = bp + arg_base.to_u64()
             for i in 0..argc.to_u64() { args.push(regs[base + i].to_value()) }
-            let ret = invoke_value(mut vm, callee, recv_v, args, mut dom, has_dom)?
+            let ret = invoke_value(mut vm, callee, recv_v, args)?
             regs[bp + dst.to_u64()] = ret.to_nan()
         }
         .ConstructR(dst, callee_r, arg_base, argc) => {
@@ -6750,11 +6964,11 @@ priv fn exec_reg_slow_op(
             let args: Vec<Value> = Vec.with_capacity(argc.to_u64())
             let base = bp + arg_base.to_u64()
             for i in 0..argc.to_u64() { args.push(regs[base + i].to_value()) }
-            let ret = construct_value(mut vm, callee, args, mut dom, has_dom)?
+            let ret = construct_value(mut vm, callee, args)?
             regs[bp + dst.to_u64()] = ret.to_nan()
         }
         .AddReturnR(a, b) => {
-            let rv = eval_binary_op_vm(mut vm, .Add, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value(), mut dom, has_dom)?.to_nan()
+            let rv = eval_binary_op_vm(mut vm, .Add, regs[bp + a.to_u64()].to_value(), regs[bp + b.to_u64()].to_value())?.to_nan()
             if frames.try_pop() is .Some(fr) {
                 vm.call_depth -= 1u32
                 if !vm.realm_by_env.is_empty() {
@@ -6775,23 +6989,21 @@ priv fn exec_reg_slow_op(
             }
         }
         .IncRLtRIJump(reg, lim, target) => {
-            let nv = eval_binary_op_vm(mut vm, .Add, regs[bp + reg.to_u64()].to_value(), .Number(1.0), mut dom, has_dom)?
+            let nv = eval_binary_op_vm(mut vm, .Add, regs[bp + reg.to_u64()].to_value(), .Number(1.0))?
             regs[bp + reg.to_u64()] = nv.to_nan()
-            let cmp = eval_binary_op_vm(mut vm, .Lt, nv, .Number(lim.to_f64()), mut dom, has_dom)?
+            let cmp = eval_binary_op_vm(mut vm, .Lt, nv, .Number(lim.to_f64()))?
             if cmp.is_truthy(vm.heap) { pc = target.to_u64() }
         }
         .IncRLtRRJump(reg, lim_r, target) => {
-            let nv = eval_binary_op_vm(mut vm, .Add, regs[bp + reg.to_u64()].to_value(), .Number(1.0), mut dom, has_dom)?
+            let nv = eval_binary_op_vm(mut vm, .Add, regs[bp + reg.to_u64()].to_value(), .Number(1.0))?
             regs[bp + reg.to_u64()] = nv.to_nan()
-            let cmp = eval_binary_op_vm(mut vm, .Lt, nv, regs[bp + lim_r.to_u64()].to_value(), mut dom, has_dom)?
+            let cmp = eval_binary_op_vm(mut vm, .Lt, nv, regs[bp + lim_r.to_u64()].to_value())?
             if cmp.is_truthy(vm.heap) { pc = target.to_u64() }
         }
         .GuardVarMut(ni, ic_i, fb) => {
-            if !vm.streams_installed {
+            if vm.has_lazy_globals {
                 let sname = vm.chunks[cid].names[ni.to_u64()].clone()
-                if is_streams_global_name(sname) {
-                    ensure_web_streams_installed(mut vm, mut dom, has_dom)
-                }
+                HostBridge.host_on_missing_global(mut vm, sname)
             }
             let name: view str = vm.chunks[cid].names[ni.to_u64()]
             let walk: Option<EnvId> = .Some(cur_env)
@@ -7079,14 +7291,7 @@ pub fn Vm.read_f64_typed_array_into(vm: Vm, uid: Uint8ArrayId, mut dst: Vec<f64>
     let off = meta.byte_offset
     for i in 0u64..meta.length {
         let p = off + i * 8u64
-        let bits = bytes[p].to_u64()
-            | (bytes[p + 1u64].to_u64() << 8u64)
-            | (bytes[p + 2u64].to_u64() << 16u64)
-            | (bytes[p + 3u64].to_u64() << 24u64)
-            | (bytes[p + 4u64].to_u64() << 32u64)
-            | (bytes[p + 5u64].to_u64() << 40u64)
-            | (bytes[p + 6u64].to_u64() << 48u64)
-            | (bytes[p + 7u64].to_u64() << 56u64)
+        let bits = std.bytes.load_u64_le(bytes, p)
         dst.push(std.f64.from_bits(bits))
     }
     true
@@ -7103,14 +7308,7 @@ pub fn Vm.write_f64_typed_array_from(mut vm: Vm, uid: Uint8ArrayId, src: [f64], 
     for i in 0u64..meta.length {
         let p = off + i * 8u64
         let bits = std.f64.to_bits(src[src_offset + i])
-        vm.heap.array_buffers[bidx].bytes[p] = (bits & 255u64).to_u8()
-        vm.heap.array_buffers[bidx].bytes[p + 1u64] = ((bits >> 8u64) & 255u64).to_u8()
-        vm.heap.array_buffers[bidx].bytes[p + 2u64] = ((bits >> 16u64) & 255u64).to_u8()
-        vm.heap.array_buffers[bidx].bytes[p + 3u64] = ((bits >> 24u64) & 255u64).to_u8()
-        vm.heap.array_buffers[bidx].bytes[p + 4u64] = ((bits >> 32u64) & 255u64).to_u8()
-        vm.heap.array_buffers[bidx].bytes[p + 5u64] = ((bits >> 40u64) & 255u64).to_u8()
-        vm.heap.array_buffers[bidx].bytes[p + 6u64] = ((bits >> 48u64) & 255u64).to_u8()
-        vm.heap.array_buffers[bidx].bytes[p + 7u64] = ((bits >> 56u64) & 255u64).to_u8()
+        vm.heap.array_buffers[bidx].bytes.put_u64_le(p, bits)
     }
     true
 }
@@ -7226,12 +7424,11 @@ pub fn Vm.step_reg_session(mut vm: Vm, mut sess: RegSession) -> RegStepEvent fai
     if sess.finished {
         return .Done(.Undefined)
     }
-    let dom = web_html.Arena.new()
     let max_ins = vm.max_instructions
-    provide { Fetch.Offline } {
-        loop {
+    provide { HostBridge.None } {
+    loop {
             let has_realms = !vm.realm_by_env.is_empty()
-            let has_adopted_sheets = !vm.doc_adopted_sheets.is_empty() || !vm.shadow_adopted_sheets.is_empty()
+            let has_adopted_sheets = vm.has_exotic_arrays
             let yld = exec_reg_lite(
                 vm.reg_chunks,
                 vm.chunks,
@@ -7352,7 +7549,7 @@ pub fn Vm.step_reg_session(mut vm: Vm, mut sess: RegSession) -> RegStepEvent fai
                     let op = vm.reg_chunks[sess.cid].ops[sess.pc]
                     sess.pc += 1u64
                     if sess.frames.is_empty() && op is .AddReturnR(ra, rb) {
-                        let sres_add = try eval_binary_op_vm(mut vm, .Add, sess.regs[sess.bp + ra.to_u64()].to_value(), sess.regs[sess.bp + rb.to_u64()].to_value(), mut dom, false)
+                        let sres_add = try eval_binary_op_vm(mut vm, .Add, sess.regs[sess.bp + ra.to_u64()].to_value(), sess.regs[sess.bp + rb.to_u64()].to_value())
                         sess.finished = true
                         match move sres_add {
                             .Ok(v) => return .Done(v)
@@ -7373,8 +7570,7 @@ pub fn Vm.step_reg_session(mut vm: Vm, mut sess: RegSession) -> RegStepEvent fai
                             mut sess.fn_env,
                             mut sess.result_slot,
                             sess.entry_call_depth,
-                            mut dom,
-                            false,
+                            sess.tier2_call_threshold == 0u32,
                         )?
                     }
                     if step_res is .Err(err) {
@@ -7387,7 +7583,7 @@ pub fn Vm.step_reg_session(mut vm: Vm, mut sess: RegSession) -> RegStepEvent fai
                     }
                 }
             }
-        }
+    }
     }
 }
 

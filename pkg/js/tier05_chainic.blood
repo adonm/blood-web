@@ -1,0 +1,239 @@
+namespace js
+
+// ============================================================================
+// Tier-0.5 Self-Validating `ChainIc` + `CHAIN_MISSING` (P03)
+// ============================================================================
+// 2-way associative `(receiver_shape, proto_shape0..3, slot, depth)` +
+// `CHAIN_MISSING` table that validates live prototype chain node shapes on
+// every hit without relying on the global `Heap.proto_epoch`. Eliminates
+// whole-VM prototype-IC invalidation thrash when unrelated prototypes mutate.
+
+pub const CHAIN_F_VALID: u32 = 1u32 << 0u32
+pub const CHAIN_F_MISSING: u32 = 1u32 << 1u32
+pub const CHAIN_MAX_DEPTH: u32 = 4u32
+
+@derive(Copy, Eq)
+pub struct ChainWay {
+    pub receiver_shape: u32 = 4294967295u32
+    pub proto_shape0: u32 = 4294967295u32
+    pub proto_shape1: u32 = 4294967295u32
+    pub proto_shape2: u32 = 4294967295u32
+    pub proto_shape3: u32 = 4294967295u32
+    pub slot: u32 = 0u32
+    pub meta: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct ChainIc {
+    pub rr: u8 = 0u8
+    pub w0: ChainWay = ChainWay {}
+    pub w1: ChainWay = ChainWay {}
+}
+
+@derive(Copy, Eq)
+pub enum ChainProbe {
+    Hit(ObjId, u32)
+    Missing
+    Miss
+}
+
+@inline(always)
+priv fn chain_way_proto_shape(way: ChainWay, level: u32) -> u32 {
+    match level {
+        0u32 => way.proto_shape0
+        1u32 => way.proto_shape1
+        2u32 => way.proto_shape2
+        _ => way.proto_shape3
+    }
+}
+
+@inline(always)
+priv fn chain_way_set_proto_shape(mut way: ChainWay, level: u32, shp: u32) {
+    match level {
+        0u32 => way.proto_shape0 = shp
+        1u32 => way.proto_shape1 = shp
+        2u32 => way.proto_shape2 = shp
+        _ => way.proto_shape3 = shp
+    }
+}
+
+/// Fast self-validating probe when receiver `oidx` has already been verified
+/// alive, `!is_exotic`, `!has_meta`, and free of exotic prototype hooks.
+@inline(always)
+pub fn Heap.chain_probe_way_checked(h: Heap, obj: ObjId, oidx: u64, obj_shape: u32, way: ChainWay) -> ChainProbe {
+    let meta = way.meta
+    if (meta & CHAIN_F_VALID) == 0u32 || obj_shape != way.receiver_shape { return .Miss }
+    let depth = (meta >> 4u32) & 7u32
+    let absent = (meta & CHAIN_F_MISSING) != 0u32
+    if depth == 0u32 {
+        if absent {
+            if h.objects[oidx].proto.is_none() { return .Missing }
+            return .Miss
+        }
+        let su = way.slot.to_u64()
+        if su < h.obj_slot_len(oidx) {
+            return .Hit(obj, way.slot)
+        }
+        return .Miss
+    }
+    if depth == 1u32 {
+        let .Some(cid) = h.objects[oidx].proto else { return .Miss }
+        let cidx = cid.raw.to_u64()
+        if cidx >= h.objects.len() || !h.objects[cidx].alive { return .Miss }
+        if h.objects[cidx].shape.raw != way.proto_shape0
+            || h.objects[cidx].is_exotic
+            || h.obj_has_prop_meta(cidx)
+            || h.objects[cidx].proto_proxy.is_some()
+            || h.objects[cidx].proto_arr.is_some()
+            || h.objects[cidx].proto_val.is_some()
+        {
+            return .Miss
+        }
+        if absent {
+            if h.objects[cidx].proto.is_none() { return .Missing }
+            return .Miss
+        }
+        let su = way.slot.to_u64()
+        if su < h.obj_slot_len(cidx) {
+            return .Hit(cid, way.slot)
+        }
+        return .Miss
+    }
+    let cur = h.objects[oidx].proto
+    let level: u32 = 0u32
+    while level < depth {
+        let .Some(cid) = cur else { return .Miss }
+        let cidx = cid.raw.to_u64()
+        if cidx >= h.objects.len() || !h.objects[cidx].alive { return .Miss }
+        if h.objects[cidx].shape.raw != chain_way_proto_shape(way, level)
+            || h.objects[cidx].is_exotic
+            || h.obj_has_prop_meta(cidx)
+            || h.objects[cidx].proto_proxy.is_some()
+            || h.objects[cidx].proto_arr.is_some()
+            || h.objects[cidx].proto_val.is_some()
+        {
+            return .Miss
+        }
+        let next_level = level + 1u32
+        if next_level == depth {
+            if absent {
+                if h.objects[cidx].proto.is_none() { return .Missing }
+                return .Miss
+            }
+            let su = way.slot.to_u64()
+            if su < h.obj_slot_len(cidx) {
+                return .Hit(cid, way.slot)
+            }
+            return .Miss
+        }
+        cur = h.objects[cidx].proto
+        level = next_level
+    }
+    .Miss
+}
+
+/// 2-way associative `ChainIc` probe on an already-validated receiver (zero `proto_epoch` checks).
+@inline(always)
+pub fn Heap.chain_probe_ic_checked(h: Heap, obj: ObjId, oidx: u64, obj_shape: u32, ic: ChainIc) -> ChainProbe {
+    let p0 = h.chain_probe_way_checked(obj, oidx, obj_shape, ic.w0)
+    if !(p0 is .Miss) { return p0 }
+    if ic.w1.meta != 0u32 {
+        return h.chain_probe_way_checked(obj, oidx, obj_shape, ic.w1)
+    }
+    .Miss
+}
+
+/// Record a validated `ChainWay` into a 2-way `ChainIc` (filling empty slot first,
+/// updating matching receiver shape, else round-robin replacement).
+pub fn ChainIc.record(mut ic: ChainIc, way: ChainWay) {
+    if (way.meta & CHAIN_F_VALID) == 0u32 { return }
+    if (ic.w0.meta & CHAIN_F_VALID) == 0u32 || ic.w0.receiver_shape == way.receiver_shape {
+        ic.w0 = way
+        return
+    }
+    if (ic.w1.meta & CHAIN_F_VALID) == 0u32 || ic.w1.receiver_shape == way.receiver_shape {
+        ic.w1 = way
+        return
+    }
+    if ic.rr == 0u8 {
+        ic.w0 = way
+        ic.rr = 1u8
+    } else {
+        ic.w1 = way
+        ic.rr = 0u8
+    }
+}
+
+/// Slow-path prototype-chain resolver for `ChainIc`: walks up to `CHAIN_MAX_DEPTH`
+/// clean prototype nodes, returning `.Some((way, value))` for either a found
+/// prototype data property (`depth` 1..=4) or a verified full-chain absence
+/// (`CHAIN_F_MISSING` when `proto` terminates at `.None`).
+pub fn Heap.resolve_chain_ic(h: Heap, receiver: ObjId, atom: AtomId) -> Option<(ChainWay, NanVal)> {
+    let oidx = receiver.raw.to_u64()
+    if oidx >= h.objects.len() || !h.objects[oidx].alive { return .None }
+    if h.objects[oidx].is_exotic
+        || h.obj_has_prop_meta(oidx)
+        || h.objects[oidx].proto_proxy.is_some()
+        || h.objects[oidx].proto_arr.is_some()
+        || h.objects[oidx].proto_val.is_some()
+    {
+        return .None
+    }
+    let rshp = h.objects[oidx].shape
+    if rshp == DICT_SHAPE { return .None }
+    let ridx = rshp.raw.to_u64()
+    if ridx >= h.shapes.len() || h.shapes[ridx].owned_shape { return .None }
+
+    let way = ChainWay { receiver_shape: rshp.raw }
+    if h.shape_slot_atom(rshp, atom) is .Some(own_slot) {
+        let su = own_slot.to_u64()
+        if su < h.obj_slot_len(oidx) {
+            way.slot = own_slot
+            way.meta = CHAIN_F_VALID
+            return .Some((way, h.obj_slot_nan(oidx, su)))
+        }
+        return .None
+    }
+
+    if h.objects[oidx].proto.is_none() {
+        way.meta = CHAIN_F_VALID | CHAIN_F_MISSING
+        return .Some((way, NAN_UNDEF))
+    }
+
+    let cur = h.objects[oidx].proto
+    let level: u32 = 0u32
+    while cur is .Some(cid) && level < CHAIN_MAX_DEPTH {
+        let cidx = cid.raw.to_u64()
+        if cidx >= h.objects.len() || !h.objects[cidx].alive { return .None }
+        if h.objects[cidx].is_exotic
+            || h.obj_has_prop_meta(cidx)
+            || h.objects[cidx].proto_proxy.is_some()
+            || h.objects[cidx].proto_arr.is_some()
+            || h.objects[cidx].proto_val.is_some()
+        {
+            return .None
+        }
+        let cshp = h.objects[cidx].shape
+        if cshp == DICT_SHAPE { return .None }
+        let csidx = cshp.raw.to_u64()
+        if csidx >= h.shapes.len() || h.shapes[csidx].owned_shape { return .None }
+        chain_way_set_proto_shape(mut way, level, cshp.raw)
+        let depth = level + 1u32
+        if h.shape_slot_atom(cshp, atom) is .Some(pslot) {
+            let su = pslot.to_u64()
+            if su < h.obj_slot_len(cidx) {
+                way.slot = pslot
+                way.meta = CHAIN_F_VALID | (depth << 4u32)
+                return .Some((way, h.obj_slot_nan(cidx, su)))
+            }
+            return .None
+        }
+        if h.objects[cidx].proto.is_none() {
+            way.meta = CHAIN_F_VALID | CHAIN_F_MISSING | (depth << 4u32)
+            return .Some((way, NAN_UNDEF))
+        }
+        cur = h.objects[cidx].proto
+        level = depth
+    }
+    .None
+}

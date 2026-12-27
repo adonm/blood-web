@@ -12,6 +12,10 @@ pub struct OptStats {
     pub structured_loops: u32
     pub vectorized_loops: u32 = 0u32
     pub used_structured_cfg: bool
+    pub eliminated_ovf_checks: u32 = 0u32
+    pub eliminated_bounds_checks: u32 = 0u32
+    pub pea_virtualized_allocs: u32 = 0u32
+    pub slp_vectorized_groups: u32 = 0u32
 }
 
 /// Result of optimizing a verified `FnSpec`.
@@ -698,38 +702,179 @@ pub fn optimize_fn(spec: FnSpec) -> OptResult {
                     clear_map_vals(mut unboxed_i32_of, dst)
                     new_ops.push(.StrBufByteAt { dst, buf_id, idx_reg, deopt_pc })
                 }
+                .GuardTypedF64Range { len_reg, base_offset, deopt_pc } => {
+                    new_ops.push(.GuardTypedF64Range { len_reg, base_offset, deopt_pc })
+                }
+                .LoadTypedF64Unchecked { dst, idx_reg, base_offset } => {
+                    clear_map_vals(mut boxed_from_f64, dst)
+                    clear_map_vals(mut unboxed_f64_of, dst)
+                    new_ops.push(.LoadTypedF64Unchecked { dst, idx_reg, base_offset })
+                }
+                .StoreTypedF64Unchecked { idx_reg, base_offset, src } => {
+                    new_ops.push(.StoreTypedF64Unchecked { idx_reg, base_offset, src })
+                }
+                .AllocObjSlots { dst, shape, n_slots, deopt_pc } => {
+                    invalidate_tagged_reg(dst, mut known_i32, mut known_f64, mut known_shape, mut boxed_from_i32, mut boxed_from_f64, mut unboxed_i32_of, mut unboxed_f64_of)
+                    known_shape.insert(dst, shape)
+                    new_ops.push(.AllocObjSlots { dst, shape, n_slots, deopt_pc })
+                }
+                .VecPlanLoop { plan } => {
+                    new_ops.push(.VecPlanLoop { plan: plan.clone() })
+                }
+                .VecSlpF64x4 { op_kind, dst_base, lhs_base, rhs_base, idx_reg, deopt_pc } => {
+                    new_ops.push(.VecSlpF64x4 { op_kind, dst_base, lhs_base, rhs_base, idx_reg, deopt_pc })
+                }
             }
         }
         new_blocks.push(Block { id: b.id, ops: new_ops, term: b.term })
     }
 
-    // Automatic loop-vectorizer pass: rewrite canonical strided Float64Array dot-product
-    // and SAXPY loops into explicit `std.simd.f64x4` IR ops (`VecF64Dot` / `VecF64Saxpy`).
+    // Legacy canonical strided Float64Array dot/SAXPY fast-path (runs first for exact parity on legacy 5/6-op specs).
     let vec_res = try_vectorize_f64_loops(move new_blocks)
-    let final_blocks = vec_res.0
+    let cur_spec = FnSpec {
+        name: spec.name.clone()
+        reg_count: spec.reg_count
+        arg_count: spec.arg_count
+        blocks: vec_res.0
+        ic_guards: dedup_guards
+        source_hash: spec.source_hash
+        ic_profile_hash: spec.ic_profile_hash
+        deopt_maps: spec.deopt_maps.clone()
+    }
     let vectorized_loops = vec_res.1
+    let eliminated_ovf_checks = 0u32
+    let eliminated_bounds_checks = 0u32
+    let pea_virtualized_allocs = 0u32
+    let slp_vectorized_groups = 0u32
+
+    // General P04 CFG-SSA pipeline: AV fixed-point (widen + 2 narrow) -> guard/ovf/bounds
+    // elimination -> PEA scalar replacement -> general std.simd.{f64x4,i32x4} loop & SLP vectorizer.
+    // Skip re-lifting specs already lowered from `T2Fn` (which carry explicit `deopt_maps`).
+    if cur_spec.deopt_maps.is_empty() && lift_fn_spec_to_t2fn(cur_spec) is .Some(t2) {
+        let av = analyze_av(t2)
+        let av_stats = apply_av_rewrites(mut t2, av)
+        let pea_stats = run_pea(mut t2)
+        let vec_stats = plan_vectorize_t2fn(mut t2, av)
+        let improved = av_stats.eliminated_ovf_checks > 0u32
+            || av_stats.eliminated_bounds_checks > 0u32
+            || av_stats.eliminated_av_guards > 0u32
+            || av_stats.folded_branches > 0u32
+            || pea_stats.virtualized_allocs > 0u32
+            || pea_stats.scalarized_loads > 0u32
+            || vec_stats.vectorized_loops > 0u32
+            || vec_stats.slp_groups > 0u32
+        let structural_change = pea_stats.virtualized_allocs > 0u32
+            || pea_stats.scalarized_loads > 0u32
+            || vec_stats.vectorized_loops > 0u32
+            || vec_stats.slp_groups > 0u32
+            || av_stats.eliminated_bounds_checks > 0u32
+            || av_stats.folded_branches > 0u32
+        if improved && (try verify_t2fn(t2)).is_ok() {
+            if !structural_change {
+                // Preserve exact register indices, reg_count, deopt register state, and structured-loop naming!
+                let in_place = apply_av_proofs_in_place(mut cur_spec, t2)
+                if in_place > 0u32 {
+                    eliminated_ovf_checks = in_place
+                }
+            } else if lower_t2fn_to_fn_spec(t2, cur_spec.ic_guards) is .Some(opt_spec) {
+                if (try verify_fn(opt_spec)).is_ok() {
+                    cur_spec = opt_spec
+                    eliminated_guards += av_stats.eliminated_av_guards
+                    eliminated_ovf_checks = av_stats.eliminated_ovf_checks
+                    eliminated_bounds_checks = av_stats.eliminated_bounds_checks
+                    pea_virtualized_allocs = pea_stats.virtualized_allocs
+                    vectorized_loops += vec_stats.vectorized_loops
+                    slp_vectorized_groups = vec_stats.slp_groups
+                }
+            }
+        }
+    }
 
     OptResult {
-        spec: FnSpec {
-            name: spec.name.clone()
-            reg_count: spec.reg_count
-            arg_count: spec.arg_count
-            blocks: final_blocks
-            ic_guards: dedup_guards
-            source_hash: spec.source_hash
-            ic_profile_hash: spec.ic_profile_hash
-        }
+        spec: cur_spec
         stats: OptStats {
             eliminated_guards
             eliminated_unboxes
             structured_loops: 0u32
             vectorized_loops
             used_structured_cfg: false
+            eliminated_ovf_checks
+            eliminated_bounds_checks
+            pea_virtualized_allocs
+            slp_vectorized_groups
         }
         entry_known_i32: entry_i32
         entry_known_f64: entry_f64
         entry_known_shape: entry_shape
     }
+}
+
+priv fn apply_av_proofs_in_place(mut spec: FnSpec, t2: T2Fn) -> u32 {
+    let applied = 0u32
+    // Map block_id -> index in spec.blocks
+    let b_idx: Map<u32, u64> = Map.new()
+    for i in 0u64..spec.blocks.len() {
+        b_idx.insert(spec.blocks[i].id, i)
+    }
+    for tb in t2.blocks {
+        let .Some(si) = b_idx.get_cloned(tb.id) else { continue }
+        // Match proven AV-rewritten ops against original spec ops by register hint & op kind.
+        for oid in tb.ops {
+            let tv = t2.values[oid.to_u64()]
+            if tv.proof == .AvI32Range {
+                if tv.reg_hint is .Some(dst_r) {
+                    for oi in 0u64..spec.blocks[si].ops.len() {
+                        match spec.blocks[si].ops[oi] {
+                            .AddI32Ovf { dst, lhs, rhs, .. } if dst == dst_r && tv.op is .AddI32Wrap { .. } => {
+                                spec.blocks[si].ops[oi] = .AddI32Wrap { dst, lhs, rhs }
+                                applied += 1u32
+                                break
+                            }
+                            .SubI32Ovf { dst, lhs, rhs, .. } if dst == dst_r && tv.op is .SubI32Wrap { .. } => {
+                                spec.blocks[si].ops[oi] = .SubI32Wrap { dst, lhs, rhs }
+                                applied += 1u32
+                                break
+                            }
+                            .MulI32Ovf { dst, lhs, rhs, .. } if dst == dst_r && tv.op is .MulI32Wrap { .. } => {
+                                spec.blocks[si].ops[oi] = .MulI32Wrap { dst, lhs, rhs }
+                                applied += 1u32
+                                break
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    applied
+}
+
+priv fn min_regs_for_entry(spec: FnSpec, usage: UsageInfo) -> u32 {
+    let req = spec.arg_count
+    if req == 0u32 {
+        req = 1u32
+    }
+    for g in spec.ic_guards {
+        if g.reg + 1u32 > req {
+            req = g.reg + 1u32
+        }
+    }
+    for r in usage.r_read.items_view() {
+        if (r < spec.arg_count || !usage.r_write.contains(r)) && r + 1u32 > req {
+            req = r + 1u32
+        }
+    }
+    for b in spec.blocks {
+        for op in b.ops {
+            if op is .WriteBackReg { reg, .. } {
+                if reg + 1u32 > req {
+                    req = reg + 1u32
+                }
+            }
+        }
+    }
+    if req > spec.reg_count { spec.reg_count } else { req }
 }
 
 priv fn find_block_idx(blocks: [Block], id: u32) -> Option<u64> {
@@ -1623,6 +1768,65 @@ priv fn analyze_usage(spec: FnSpec) -> UsageInfo {
                     i_write.insert(dst)
                     i_used.insert(idx_reg)
                 }
+                .GuardTypedF64Range { len_reg, .. } => {
+                    i_used.insert(len_reg)
+                    uses_f64_read = true
+                }
+                .LoadTypedF64Unchecked { dst, idx_reg, .. } => {
+                    f_used.insert(dst)
+                    f_write.insert(dst)
+                    i_used.insert(idx_reg)
+                    uses_f64_read = true
+                }
+                .StoreTypedF64Unchecked { idx_reg, src, .. } => {
+                    i_used.insert(idx_reg)
+                    f_used.insert(src)
+                    uses_f64_write = true
+                }
+                .AllocObjSlots { dst, .. } => {
+                    r_write.insert(dst)
+                    uses_slots_write = true
+                }
+                .VecPlanLoop { plan } => {
+                    i_used.insert(plan.iv_reg)
+                    i_write.insert(plan.iv_reg)
+                    i_used.insert(plan.bound_reg)
+                    if plan.lane_kind == .F64 {
+                        uses_f64_read = true
+                        if !plan.stores.is_empty() {
+                            uses_f64_write = true
+                        }
+                    } else {
+                        uses_slots_read = true
+                        need_is_i32 = true
+                        need_unbox_i32 = true
+                        if !plan.stores.is_empty() {
+                            uses_slots_write = true
+                            need_box_i32 = true
+                        }
+                    }
+                    for n in plan.nodes {
+                        match n {
+                            .SplatF64Reg { reg } => f_used.insert(reg)
+                            .SplatI32Reg { reg } => i_used.insert(reg)
+                            _ => {}
+                        }
+                    }
+                    for r in plan.reductions {
+                        if r.kind == .SumF64 {
+                            f_used.insert(r.acc_reg)
+                            f_write.insert(r.acc_reg)
+                        } else {
+                            i_used.insert(r.acc_reg)
+                            i_write.insert(r.acc_reg)
+                        }
+                    }
+                }
+                .VecSlpF64x4 { idx_reg, .. } => {
+                    i_used.insert(idx_reg)
+                    uses_f64_read = true
+                    uses_f64_write = true
+                }
             }
         }
         match b.term {
@@ -1649,6 +1853,24 @@ priv fn analyze_usage(spec: FnSpec) -> UsageInfo {
                 }
             }
             .Deopt { .. } => {}
+        }
+    }
+    for dm in spec.deopt_maps {
+        if !dm.spills.is_empty() {
+            uses_regs_write = true
+        }
+        for sp in dm.spills {
+            match sp.kind {
+                .Tagged => r_read.insert(sp.src_reg)
+                .Int32 => {
+                    i_used.insert(sp.src_reg)
+                    need_box_i32 = true
+                }
+                .Float64 => {
+                    f_used.insert(sp.src_reg)
+                    need_box_f64 = true
+                }
+            }
         }
     }
 
@@ -1699,7 +1921,11 @@ priv fn analyze_usage(spec: FnSpec) -> UsageInfo {
                 | .MapGetI32 { .. }
                 | .SetLoadFromSlots { .. }
                 | .SetWriteToSlots { .. }
-                | .StrBufByteAt { .. } => can_deopt = true
+                | .StrBufByteAt { .. }
+                | .GuardTypedF64Range { .. }
+                | .AllocObjSlots { .. }
+                | .VecPlanLoop { .. }
+                | .VecSlpF64x4 { .. } => can_deopt = true
                 _ => {}
             }
         }
@@ -1834,65 +2060,74 @@ priv fn format_u64_hex(v: u64) -> str {
     buf.into_str_lossy()
 }
 
+priv fn find_deopt_site_spills(spec: FnSpec, pc: u32) -> Option<Vec<DeoptRegSpill>> {
+    for dm in spec.deopt_maps {
+        if dm.pc == pc {
+            return .Some(dm.spills.clone())
+        }
+    }
+    .None
+}
+
+priv fn emit_deopt_reg_spills(ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, pc: u32, bounds_check: bool) {
+    if find_deopt_site_spills(ctx.spec, pc) is .Some(spills) {
+        for sp in spills {
+            push_indent(mut out, depth)
+            let assign = match sp.kind {
+                .Tagged => "regs[${sp.dst_reg}] = r${sp.src_reg}"
+                .Int32 => "regs[${sp.dst_reg}] = box_i32(i${sp.src_reg})"
+                .Float64 => "regs[${sp.dst_reg}] = box_f64(f${sp.src_reg})"
+            }
+            if bounds_check {
+                out.push_str("if ${sp.dst_reg}u64 < regs.len { $assign }\n")
+            } else {
+                out.push_str("$assign\n")
+            }
+        }
+        return
+    }
+    // Fallback for non-SSA RegIR specs where register indices match Tier-0 slots 1:1.
+    for k in 0u32..ctx.spec.reg_count {
+        if ctx.live_lane.get_cloned(k) is .Some(lane) {
+            let assign = if lane == 1u8 {
+                "regs[$k] = r$k"
+            } else if lane == 2u8 {
+                "regs[$k] = box_i32(i$k)"
+            } else if lane == 3u8 {
+                "regs[$k] = box_f64(f$k)"
+            } else {
+                ""
+            }
+            if !assign.is_empty() {
+                push_indent(mut out, depth)
+                if bounds_check {
+                    out.push_str("if ${k}u64 < regs.len { $assign }\n")
+                } else {
+                    out.push_str("$assign\n")
+                }
+            }
+        }
+    }
+}
+
 priv fn emit_deopt_return(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, pc: u32) {
     let code = encode_deopt_pc(pc)
     match ctx.target {
         .CdylibEntry | .AotStatic => {
-            // Materialize ONLY registers already updated along the current execution path
-            // so untouched input registers remain 100% preserved for Tier-0 resumption.
-            for k in 0u32..ctx.spec.reg_count {
-                if ctx.live_lane.get_cloned(k) is .Some(lane) {
-                    if lane == 1u8 {
-                        push_indent(mut out, depth)
-                        out.push_str("regs[$k] = r$k\n")
-                    } else if lane == 2u8 {
-                        push_indent(mut out, depth)
-                        out.push_str("regs[$k] = box_i32(i$k)\n")
-                    } else if lane == 3u8 {
-                        push_indent(mut out, depth)
-                        out.push_str("regs[$k] = box_f64(f$k)\n")
-                    }
-                }
-            }
+            emit_deopt_reg_spills(ctx, mut out, depth, pc, false)
             push_indent(mut out, depth)
             out.push_str("return ${code}i64\n")
         }
         .SelfI32Kernel => {
             if ctx.usage.uses_regs_write {
-                for k in 0u32..ctx.spec.reg_count {
-                    if ctx.live_lane.get_cloned(k) is .Some(lane) {
-                        if lane == 1u8 {
-                            push_indent(mut out, depth)
-                            out.push_str("if ${k}u64 < regs.len { regs[$k] = r$k }\n")
-                        } else if lane == 2u8 {
-                            push_indent(mut out, depth)
-                            out.push_str("if ${k}u64 < regs.len { regs[$k] = box_i32(i$k) }\n")
-                        } else if lane == 3u8 {
-                            push_indent(mut out, depth)
-                            out.push_str("if ${k}u64 < regs.len { regs[$k] = box_f64(f$k) }\n")
-                        }
-                    }
-                }
+                emit_deopt_reg_spills(ctx, mut out, depth, pc, true)
             }
             push_indent(mut out, depth)
             out.push_str("return ${code}i64\n")
         }
         .SelfTaggedKernel => {
             if ctx.usage.uses_regs_write {
-                for k in 0u32..ctx.spec.reg_count {
-                    if ctx.live_lane.get_cloned(k) is .Some(lane) {
-                        if lane == 1u8 {
-                            push_indent(mut out, depth)
-                            out.push_str("if ${k}u64 < regs.len { regs[$k] = r$k }\n")
-                        } else if lane == 2u8 {
-                            push_indent(mut out, depth)
-                            out.push_str("if ${k}u64 < regs.len { regs[$k] = box_i32(i$k) }\n")
-                        } else if lane == 3u8 {
-                            push_indent(mut out, depth)
-                            out.push_str("if ${k}u64 < regs.len { regs[$k] = box_f64(f$k) }\n")
-                        }
-                    }
-                }
+                emit_deopt_reg_spills(ctx, mut out, depth, pc, true)
             }
             if ctx.usage.vec_i32_ids.contains(0u32) && ctx.usage.uses_slots_write {
                 let dvid = ctx.tmp_id
@@ -2081,6 +2316,21 @@ priv fn record_op_write_lane(mut ctx: EmitCtx, op: Op) {
         | .StrBufLen { dst, .. }
         | .StrBufByteAt { dst, .. } => {
             ctx.live_lane.insert(dst, 2u8)
+        }
+        .GuardTypedF64Range { .. }
+        | .StoreTypedF64Unchecked { .. }
+        | .VecSlpF64x4 { .. } => {}
+        .LoadTypedF64Unchecked { dst, .. } => {
+            ctx.live_lane.insert(dst, 3u8)
+        }
+        .AllocObjSlots { dst, .. } => {
+            ctx.live_lane.insert(dst, 1u8)
+        }
+        .VecPlanLoop { plan } => {
+            ctx.live_lane.insert(plan.iv_reg, 2u8)
+            for r in plan.reductions {
+                ctx.live_lane.insert(r.acc_reg, if r.kind == .SumF64 { 3u8 } else { 2u8 })
+            }
         }
     }
 }
@@ -3478,8 +3728,369 @@ priv fn emit_op_ext(mut ctx: EmitCtx, mut out: std.bytes.Bytes, depth: u32, op: 
             push_indent(mut out, depth)
             out.push_str("i$dst = sb$buf_id.view_of()[sbi_$tid].to_i32()\n")
         }
+        .GuardTypedF64Range { len_reg, base_offset, deopt_pc } => {
+            let tid = ctx.tmp_id
+            ctx.tmp_id += 1u32
+            let end_e = if base_offset == 0u32 { "i$len_reg.to_u64()" } else { "${base_offset}u64 + i$len_reg.to_u64()" }
+            push_indent(mut out, depth)
+            out.push_str("if i$len_reg < 0i32 || ($end_e) > f64_buf.len {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+            let _ = tid
+        }
+        .LoadTypedF64Unchecked { dst, idx_reg, base_offset } => {
+            push_indent(mut out, depth)
+            if base_offset == 0u32 {
+                out.push_str("f$dst = f64_buf[i$idx_reg.to_u64()]\n")
+            } else {
+                out.push_str("f$dst = f64_buf[${base_offset}u64 + i$idx_reg.to_u64()]\n")
+            }
+        }
+        .StoreTypedF64Unchecked { idx_reg, base_offset, src } => {
+            push_indent(mut out, depth)
+            if base_offset == 0u32 {
+                out.push_str("f64_buf[i$idx_reg.to_u64()] = f$src\n")
+            } else {
+                out.push_str("f64_buf[${base_offset}u64 + i$idx_reg.to_u64()] = f$src\n")
+            }
+        }
+        .AllocObjSlots { dst, shape, n_slots, deopt_pc } => {
+            let tid = ctx.tmp_id
+            ctx.tmp_id += 1u32
+            let need = n_slots.to_u64() + 1u64
+            push_indent(mut out, depth)
+            out.push_str("if alloc_top < ${need}u64 {\n")
+            emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+            push_indent(mut out, depth)
+            out.push_str("alloc_top -= ${need}u64\n")
+            push_indent(mut out, depth)
+            out.push_str("slots[alloc_top] = ${shape}u64\n")
+            push_indent(mut out, depth)
+            out.push_str("for ai_$tid in 1u64..${need}u64 {\n")
+            push_indent(mut out, depth + 1u32)
+            out.push_str("slots[alloc_top + ai_$tid] = 0xFFFC_0000_0000_0000u64\n")
+            push_indent(mut out, depth)
+            out.push_str("}\n")
+            push_indent(mut out, depth)
+            out.push_str("r$dst = box_obj(alloc_top)\n")
+        }
+        .VecPlanLoop { plan } => {
+            emit_vec_plan_loop(mut ctx, mut out, depth, plan)
+        }
+        .VecSlpF64x4 { op_kind, dst_base, lhs_base, rhs_base, idx_reg, deopt_pc } => {
+            emit_vec_slp_f64x4(mut ctx, mut out, depth, op_kind, dst_base, lhs_base, rhs_base, idx_reg, deopt_pc)
+        }
         _ => {}
     }
+}
+
+priv fn emit_vec_slp_f64x4(
+    mut ctx: EmitCtx,
+    mut out: std.bytes.Bytes,
+    depth: u32,
+    op_kind: u8,
+    dst_base: u32,
+    lhs_base: u32,
+    rhs_base: u32,
+    idx_reg: u32,
+    deopt_pc: u32,
+) {
+    let tid = ctx.tmp_id
+    ctx.tmp_id += 1u32
+    let iv = "si_$tid"
+    let le = emit_idx_expr(lhs_base, iv, 0u64)
+    let re = emit_idx_expr(rhs_base, iv, 0u64)
+    let de = emit_idx_expr(dst_base, iv, 0u64)
+    let fn_op = if op_kind == 0u8 { "add" } else if op_kind == 1u8 { "sub" } else if op_kind == 2u8 { "mul" } else { "div" }
+    push_indent(mut out, depth)
+    out.push_str("if i$idx_reg < 0i32 {\n")
+    emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+    push_indent(mut out, depth)
+    out.push_str("}\n")
+    push_indent(mut out, depth)
+    out.push_str("let $iv = i$idx_reg.to_u64()\n")
+    push_indent(mut out, depth)
+    out.push_str("if ($le) + 4u64 > f64_buf.len || ($re) + 4u64 > f64_buf.len || ($de) + 4u64 > f64_buf.len {\n")
+    emit_deopt_return(mut ctx, mut out, depth + 1u32, deopt_pc)
+    push_indent(mut out, depth)
+    out.push_str("}\n")
+    push_indent(mut out, depth)
+    out.push_str("let sl_$tid = std.simd.f64x4.load_slice(f64_buf, $le)\n")
+    push_indent(mut out, depth)
+    out.push_str("let sr_$tid = std.simd.f64x4.load_slice(f64_buf, $re)\n")
+    push_indent(mut out, depth)
+    out.push_str("std.simd.f64x4.store_slice(std.simd.f64x4.$fn_op(sl_$tid, sr_$tid), mut f64_buf, $de)\n")
+}
+
+priv fn emit_vec_plan_loop(
+    mut ctx: EmitCtx,
+    mut out: std.bytes.Bytes,
+    depth: u32,
+    plan: VecPlan,
+) {
+    let tid = ctx.tmp_id
+    ctx.tmp_id += 1u32
+    ctx.structured_loops += 1u32
+    let iv = "vi_$tid"
+    let buf_name = if plan.lane_kind == .F64 { "f64_buf" } else { "slots" }
+
+    // Collect all unique buffer base offsets touched by loads & stores.
+    let bases: Vec<u32> = []
+    let seen_b: Set<u32> = Set.new()
+    for n in plan.nodes {
+        match n {
+            .LoadF64 { base_offset } | .LoadI32Boxed { base_offset } => {
+                if !seen_b.contains(base_offset) {
+                    seen_b.insert(base_offset)
+                    bases.push(base_offset)
+                }
+            }
+            _ => {}
+        }
+    }
+    for st in plan.stores {
+        if !seen_b.contains(st.dst_base) {
+            seen_b.insert(st.dst_base)
+            bases.push(st.dst_base)
+        }
+    }
+
+    push_indent(mut out, depth)
+    out.push_str("let vn_$tid = i${plan.bound_reg}\n")
+    push_indent(mut out, depth)
+    out.push_str("if vn_$tid > 0i32 {\n")
+    push_indent(mut out, depth + 1u32)
+    out.push_str("let vlen_$tid = vn_$tid.to_u64()\n")
+    for b_off in bases {
+        let end_e = if b_off == 0u32 { "vlen_$tid" } else { "${b_off}u64 + vlen_$tid" }
+        push_indent(mut out, depth + 1u32)
+        out.push_str("if $end_e > $buf_name.len {\n")
+        emit_deopt_return(mut ctx, mut out, depth + 2u32, plan.deopt_pc)
+        push_indent(mut out, depth + 1u32)
+        out.push_str("}\n")
+    }
+    push_indent(mut out, depth + 1u32)
+    out.push_str("let $iv = 0u64\n")
+
+    // Runtime alias-disjointness guard: falls through cleanly to scalar loop if buffers overlap.
+    let has_alias = !plan.alias_checks.is_empty()
+    if has_alias {
+        push_indent(mut out, depth + 1u32)
+        out.push_str("let valias_$tid = ")
+        let first_ap = true
+        for ap in plan.alias_checks {
+            if !first_ap {
+                out.push_str(" && ")
+            }
+            first_ap = false
+            out.push_str("(${ap.base_a}u64 + vlen_$tid <= ${ap.base_b}u64 || ${ap.base_b}u64 + vlen_$tid <= ${ap.base_a}u64)")
+        }
+        out.push_str("\n")
+        push_indent(mut out, depth + 1u32)
+        out.push_str("if valias_$tid {\n")
+    }
+    let vd = if has_alias { depth + 2u32 } else { depth + 1u32 }
+
+    // Emit preheader splats and vector reduction accumulators.
+    for ni in 0u64..plan.nodes.len() {
+        match plan.nodes[ni] {
+            .SplatF64Const { bits } => {
+                push_indent(mut out, vd)
+                out.push_str("let vn_${tid}_$ni = std.simd.f64x4.splat(std.f64.from_bits(${bits}u64))\n")
+            }
+            .SplatF64Reg { reg } => {
+                push_indent(mut out, vd)
+                out.push_str("let vn_${tid}_$ni = std.simd.f64x4.splat(f$reg)\n")
+            }
+            .SplatI32Const { val } => {
+                push_indent(mut out, vd)
+                out.push_str("let vn_${tid}_$ni = std.simd.i32x4.splat(${val}i32)\n")
+            }
+            .SplatI32Reg { reg } => {
+                push_indent(mut out, vd)
+                out.push_str("let vn_${tid}_$ni = std.simd.i32x4.splat(i$reg)\n")
+            }
+            _ => {}
+        }
+    }
+    for ri in 0u64..plan.reductions.len() {
+        let r = plan.reductions[ri]
+        push_indent(mut out, vd)
+        if r.kind == .SumF64 {
+            out.push_str("let vr_${tid}_$ri = std.simd.f64x4.splat(0.0)\n")
+        } else {
+            out.push_str("let vr_${tid}_$ri = std.simd.i32x4.splat(0i32)\n")
+        }
+    }
+
+    // 4-wide std.simd.{f64x4, i32x4} vector loop (exact two-rounding IEEE-754 mul+add, zero FMA!).
+    push_indent(mut out, vd)
+    out.push_str("while $iv + 4u64 <= vlen_$tid {\n")
+    for ni in 0u64..plan.nodes.len() {
+        match plan.nodes[ni] {
+            .LoadF64 { base_offset } => {
+                let idx_e = emit_idx_expr(base_offset, iv, 0u64)
+                push_indent(mut out, vd + 1u32)
+                out.push_str("let vn_${tid}_$ni = std.simd.f64x4.load_slice(f64_buf, $idx_e)\n")
+            }
+            .LoadI32Boxed { base_offset } => {
+                let e0 = emit_idx_expr(base_offset, iv, 0u64)
+                let e1 = emit_idx_expr(base_offset, iv, 1u64)
+                let e2 = emit_idx_expr(base_offset, iv, 2u64)
+                let e3 = emit_idx_expr(base_offset, iv, 3u64)
+                push_indent(mut out, vd + 1u32)
+                out.push_str("let vb0_${tid}_$ni = slots[$e0]\n")
+                push_indent(mut out, vd + 1u32)
+                out.push_str("let vb1_${tid}_$ni = slots[$e1]\n")
+                push_indent(mut out, vd + 1u32)
+                out.push_str("let vb2_${tid}_$ni = slots[$e2]\n")
+                push_indent(mut out, vd + 1u32)
+                out.push_str("let vb3_${tid}_$ni = slots[$e3]\n")
+                push_indent(mut out, vd + 1u32)
+                out.push_str("if !is_i32(vb0_${tid}_$ni) || !is_i32(vb1_${tid}_$ni) || !is_i32(vb2_${tid}_$ni) || !is_i32(vb3_${tid}_$ni) { break }\n")
+                push_indent(mut out, vd + 1u32)
+                out.push_str("let vn_${tid}_$ni = std.simd.i32x4.from_array([unbox_i32(vb0_${tid}_$ni), unbox_i32(vb1_${tid}_$ni), unbox_i32(vb2_${tid}_$ni), unbox_i32(vb3_${tid}_$ni)])\n")
+            }
+            .AddF64 { lhs, rhs } => {
+                push_indent(mut out, vd + 1u32)
+                out.push_str("let vn_${tid}_$ni = std.simd.f64x4.add(vn_${tid}_$lhs, vn_${tid}_$rhs)\n")
+            }
+            .SubF64 { lhs, rhs } => {
+                push_indent(mut out, vd + 1u32)
+                out.push_str("let vn_${tid}_$ni = std.simd.f64x4.sub(vn_${tid}_$lhs, vn_${tid}_$rhs)\n")
+            }
+            .MulF64 { lhs, rhs } => {
+                push_indent(mut out, vd + 1u32)
+                out.push_str("let vn_${tid}_$ni = std.simd.f64x4.mul(vn_${tid}_$lhs, vn_${tid}_$rhs)\n")
+            }
+            .DivF64 { lhs, rhs } => {
+                push_indent(mut out, vd + 1u32)
+                out.push_str("let vn_${tid}_$ni = std.simd.f64x4.div(vn_${tid}_$lhs, vn_${tid}_$rhs)\n")
+            }
+            .WrapAddI32 { lhs, rhs } => {
+                push_indent(mut out, vd + 1u32)
+                out.push_str("let vn_${tid}_$ni = std.simd.i32x4.wrapping_add(vn_${tid}_$lhs, vn_${tid}_$rhs)\n")
+            }
+            .WrapSubI32 { lhs, rhs } => {
+                push_indent(mut out, vd + 1u32)
+                out.push_str("let vn_${tid}_$ni = std.simd.i32x4.wrapping_sub(vn_${tid}_$lhs, vn_${tid}_$rhs)\n")
+            }
+            _ => {}
+        }
+    }
+    for si in 0u64..plan.stores.len() {
+        let st = plan.stores[si]
+        if plan.lane_kind == .F64 {
+            let dst_e = emit_idx_expr(st.dst_base, iv, 0u64)
+            push_indent(mut out, vd + 1u32)
+            out.push_str("std.simd.f64x4.store_slice(vn_${tid}_${st.val_node}, mut f64_buf, $dst_e)\n")
+        } else {
+            let d0 = emit_idx_expr(st.dst_base, iv, 0u64)
+            let d1 = emit_idx_expr(st.dst_base, iv, 1u64)
+            let d2 = emit_idx_expr(st.dst_base, iv, 2u64)
+            let d3 = emit_idx_expr(st.dst_base, iv, 3u64)
+            push_indent(mut out, vd + 1u32)
+            out.push_str("let va_${tid}_$si = std.simd.i32x4.to_array(vn_${tid}_${st.val_node})\n")
+            push_indent(mut out, vd + 1u32)
+            out.push_str("slots[$d0] = box_i32(va_${tid}_$si[0])\n")
+            push_indent(mut out, vd + 1u32)
+            out.push_str("slots[$d1] = box_i32(va_${tid}_$si[1])\n")
+            push_indent(mut out, vd + 1u32)
+            out.push_str("slots[$d2] = box_i32(va_${tid}_$si[2])\n")
+            push_indent(mut out, vd + 1u32)
+            out.push_str("slots[$d3] = box_i32(va_${tid}_$si[3])\n")
+        }
+    }
+    for ri in 0u64..plan.reductions.len() {
+        let r = plan.reductions[ri]
+        push_indent(mut out, vd + 1u32)
+        if r.kind == .SumF64 {
+            out.push_str("vr_${tid}_$ri = std.simd.f64x4.add(vr_${tid}_$ri, vn_${tid}_${r.val_node})\n")
+        } else {
+            out.push_str("vr_${tid}_$ri = std.simd.i32x4.wrapping_add(vr_${tid}_$ri, vn_${tid}_${r.val_node})\n")
+        }
+    }
+    push_indent(mut out, vd + 1u32)
+    out.push_str("$iv += 4u64\n")
+    push_indent(mut out, vd)
+    out.push_str("}\n")
+
+    for ri in 0u64..plan.reductions.len() {
+        let r = plan.reductions[ri]
+        push_indent(mut out, vd)
+        if r.kind == .SumF64 {
+            out.push_str("f${r.acc_reg} = f${r.acc_reg} + std.simd.f64x4.reduce_add(vr_${tid}_$ri)\n")
+        } else {
+            out.push_str("i${r.acc_reg} = js_add_wrap(i${r.acc_reg}, std.simd.i32x4.reduce_add(vr_${tid}_$ri))\n")
+        }
+    }
+
+    if has_alias {
+        push_indent(mut out, depth + 1u32)
+        out.push_str("}\n")
+    }
+
+    // Exact scalar epilogue & runtime-alias fallback loop.
+    push_indent(mut out, depth + 1u32)
+    out.push_str("while $iv < vlen_$tid {\n")
+    for ni in 0u64..plan.nodes.len() {
+        push_indent(mut out, depth + 2u32)
+        match plan.nodes[ni] {
+            .SplatF64Const { bits } => out.push_str("let sn_${tid}_$ni = std.f64.from_bits(${bits}u64)\n")
+            .SplatF64Reg { reg } => out.push_str("let sn_${tid}_$ni = f$reg\n")
+            .SplatI32Const { val } => out.push_str("let sn_${tid}_$ni = ${val}i32\n")
+            .SplatI32Reg { reg } => out.push_str("let sn_${tid}_$ni = i$reg\n")
+            .LoadF64 { base_offset } => {
+                let idx_e = emit_idx_expr(base_offset, iv, 0u64)
+                out.push_str("let sn_${tid}_$ni = f64_buf[$idx_e]\n")
+            }
+            .LoadI32Boxed { base_offset } => {
+                let idx_e = emit_idx_expr(base_offset, iv, 0u64)
+                out.push_str("let sb_${tid}_$ni = slots[$idx_e]\n")
+                push_indent(mut out, depth + 2u32)
+                out.push_str("if !is_i32(sb_${tid}_$ni) {\n")
+                emit_deopt_return(mut ctx, mut out, depth + 3u32, plan.deopt_pc)
+                push_indent(mut out, depth + 2u32)
+                out.push_str("}\n")
+                push_indent(mut out, depth + 2u32)
+                out.push_str("let sn_${tid}_$ni = unbox_i32(sb_${tid}_$ni)\n")
+            }
+            .AddF64 { lhs, rhs } => out.push_str("let sn_${tid}_$ni = sn_${tid}_$lhs + sn_${tid}_$rhs\n")
+            .SubF64 { lhs, rhs } => out.push_str("let sn_${tid}_$ni = sn_${tid}_$lhs - sn_${tid}_$rhs\n")
+            .MulF64 { lhs, rhs } => out.push_str("let sn_${tid}_$ni = sn_${tid}_$lhs * sn_${tid}_$rhs\n")
+            .DivF64 { lhs, rhs } => out.push_str("let sn_${tid}_$ni = sn_${tid}_$lhs / sn_${tid}_$rhs\n")
+            .WrapAddI32 { lhs, rhs } => out.push_str("let sn_${tid}_$ni = js_add_wrap(sn_${tid}_$lhs, sn_${tid}_$rhs)\n")
+            .WrapSubI32 { lhs, rhs } => out.push_str("let sn_${tid}_$ni = js_sub_wrap(sn_${tid}_$lhs, sn_${tid}_$rhs)\n")
+        }
+    }
+    for st in plan.stores {
+        let dst_e = emit_idx_expr(st.dst_base, iv, 0u64)
+        push_indent(mut out, depth + 2u32)
+        if plan.lane_kind == .F64 {
+            out.push_str("f64_buf[$dst_e] = sn_${tid}_${st.val_node}\n")
+        } else {
+            out.push_str("slots[$dst_e] = box_i32(sn_${tid}_${st.val_node})\n")
+        }
+    }
+    for r in plan.reductions {
+        push_indent(mut out, depth + 2u32)
+        if r.kind == .SumF64 {
+            out.push_str("f${r.acc_reg} = f${r.acc_reg} + sn_${tid}_${r.val_node}\n")
+        } else {
+            out.push_str("i${r.acc_reg} = js_add_wrap(i${r.acc_reg}, sn_${tid}_${r.val_node})\n")
+        }
+    }
+    push_indent(mut out, depth + 2u32)
+    out.push_str("$iv += 1u64\n")
+    push_indent(mut out, depth + 1u32)
+    out.push_str("}\n")
+    push_indent(mut out, depth)
+    out.push_str("}\n")
+    push_indent(mut out, depth)
+    out.push_str("i${plan.iv_reg} = vn_$tid\n")
 }
 
 priv fn cond_expr(cond_reg: u32, cond_is_i32: bool) -> str {
@@ -3949,6 +4560,11 @@ priv fn emit_helpers(mut out: std.bytes.Bytes, body_text: str) {
     if source_uses_ident(body_text, "obj_base") {
         out.push_str("priv fn obj_base(bits: u64) -> u64 {\n")
         out.push_str("    bits & 0x0000_FFFF_FFFF_FFFFu64\n")
+        out.push_str("}\n\n")
+    }
+    if source_uses_ident(body_text, "box_obj") {
+        out.push_str("priv fn box_obj(base: u64) -> u64 {\n")
+        out.push_str("    0xFFFD_0000_0000_0000u64 | (base & 0x0000_FFFF_FFFF_FFFFu64)\n")
         out.push_str("}\n\n")
     }
     if source_uses_ident(body_text, "is_truthy") {
@@ -4567,7 +5183,8 @@ priv fn emit_module_core(
 
         // Emit entry wrapper
         let wrapper_body = std.bytes.Bytes.with_capacity(512u64)
-        wrapper_body.push_str("    if regs.len < ${ctx.spec.reg_count}u64")
+        let min_regs = min_regs_for_entry(ctx.spec, ctx.usage)
+        wrapper_body.push_str("    if regs.len < ${min_regs}u64")
         if is_cdylib {
             wrapper_body.push_str(" || out_val.len == 0u64")
         }
@@ -4716,7 +5333,8 @@ priv fn emit_module_core(
         structured_loops = res.2
 
         let full_body = std.bytes.Bytes.with_capacity(body_str.len() + 256u64)
-        full_body.push_str("    if regs.len < ${ctx.spec.reg_count}u64")
+        let min_regs = min_regs_for_entry(ctx.spec, ctx.usage)
+        full_body.push_str("    if regs.len < ${min_regs}u64")
         if is_cdylib {
             full_body.push_str(" || out_val.len == 0u64")
         }
@@ -4725,7 +5343,11 @@ priv fn emit_module_core(
 
         for k in 0u32..ctx.spec.reg_count {
             if source_uses_ident(body_str, "r$k") {
-                full_body.push_str("    let r$k = regs[$k]\n")
+                if k < min_regs {
+                    full_body.push_str("    let r$k = regs[$k]\n")
+                } else {
+                    full_body.push_str("    let r$k = 0u64\n")
+                }
             }
             if source_uses_ident(body_str, "i$k") {
                 full_body.push_str("    let i$k = 0i32\n")
@@ -4753,6 +5375,9 @@ priv fn emit_module_core(
             if source_uses_ident(body_str, "sb$bid") {
                 full_body.push_str("    let sb$bid = std.bytes.Bytes.with_capacity(1024u64)\n")
             }
+        }
+        if source_uses_ident(body_str, "alloc_top") {
+            full_body.push_str("    let alloc_top = slots.len\n")
         }
         full_body.push_str(body_str)
         let fb_str = full_body.into_str_lossy()
@@ -4891,6 +5516,10 @@ priv fn emit_module_core(
         structured_loops
         vectorized_loops: opt_in_stats.vectorized_loops
         used_structured_cfg: used_structured
+        eliminated_ovf_checks: opt_in_stats.eliminated_ovf_checks
+        eliminated_bounds_checks: opt_in_stats.eliminated_bounds_checks
+        pea_virtualized_allocs: opt_in_stats.pea_virtualized_allocs
+        slp_vectorized_groups: opt_in_stats.slp_vectorized_groups
     }
     (out.into_str_lossy(), stats)
 }
@@ -5038,12 +5667,20 @@ priv fn emit_module_batch_core(
     let total_elim_guards = 0u32
     let total_elim_unboxes = 0u32
     let total_vec_loops = 0u32
+    let total_elim_ovf = 0u32
+    let total_elim_bounds = 0u32
+    let total_pea_virt = 0u32
+    let total_slp_groups = 0u32
 
     for f in mspec.fns {
         let o = optimize_fn(f)
         total_elim_guards += o.stats.eliminated_guards
         total_elim_unboxes += o.stats.eliminated_unboxes
         total_vec_loops += o.stats.vectorized_loops
+        total_elim_ovf += o.stats.eliminated_ovf_checks
+        total_elim_bounds += o.stats.eliminated_bounds_checks
+        total_pea_virt += o.stats.pea_virtualized_allocs
+        total_slp_groups += o.stats.slp_vectorized_groups
         usages.push(analyze_usage(o.spec))
         opts.push(move o)
     }
@@ -5301,6 +5938,9 @@ priv fn emit_module_batch_core(
                 fn_code.push_str("    let sb$bid = std.bytes.Bytes.with_capacity(1024u64)\n")
             }
         }
+        if source_uses_ident(fb_str, "alloc_top") {
+            fn_code.push_str("    let alloc_top = slots.len\n")
+        }
         fn_code.push_str(fb_str)
         fn_code.push_str("}\n\n")
     }
@@ -5315,7 +5955,8 @@ priv fn emit_module_batch_core(
         let fspec = opts[i].spec
         let sig = sigs[i]
         disp.push_str("        ${i}u32 => {\n")
-        disp.push_str("            if regs.len < ${fspec.reg_count}u64 { return -1i64 }\n")
+        let min_regs = min_regs_for_entry(fspec, usages[i])
+        disp.push_str("            if regs.len < ${min_regs}u64 { return -1i64 }\n")
         if sig.i32_fast {
             emit_entry_guards(fspec, mut disp, 3u32)
             for a in 0u32..fspec.arg_count {
@@ -5531,6 +6172,10 @@ priv fn emit_module_batch_core(
         structured_loops: total_structured_loops
         vectorized_loops: total_vec_loops
         used_structured_cfg: all_structured
+        eliminated_ovf_checks: total_elim_ovf
+        eliminated_bounds_checks: total_elim_bounds
+        pea_virtualized_allocs: total_pea_virt
+        slp_vectorized_groups: total_slp_groups
     }
     (out.into_str_lossy(), stats)
 }
