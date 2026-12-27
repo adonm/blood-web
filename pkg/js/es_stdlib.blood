@@ -328,6 +328,85 @@ priv fn string_match_regexp(mut vm: Vm, input: str, rid: RegExpId) -> Value {
     .Array(vm.heap.alloc_array_with(move items))
 }
 
+/// Stream RegExp `$&`, `` $` ``, `$'`, `$$`, `$1..$99` replacement directly into `out` without temp allocations.
+priv fn push_regex_replacement_stream(
+    mut out: std.bytes.Bytes,
+    repl: str,
+    input: str,
+    lo0: u64,
+    hi0: u64,
+    ncaps: u64,
+    cap_lo: [u64; 17],
+    cap_hi: [u64; 17],
+    cap_set: [bool; 17],
+) {
+    let rb: [u8] = repl
+    let rlen = rb.len
+    let ib: [u8] = input
+    let first_dollar = std.bytes.find_byte(rb, 0u64, rlen, '$')
+    if first_dollar >= rlen {
+        out.push_bytes(rb)
+        return
+    }
+    let pos: u64 = 0u64
+    let next_d = first_dollar
+    loop {
+        if next_d > pos {
+            out.push_bytes(rb[pos..next_d])
+        }
+        if next_d + 1u64 >= rlen {
+            if next_d < rlen { out.push_byte('$') }
+            return
+        }
+        let c = rb[next_d + 1u64]
+        if c == '$' {
+            out.push_byte('$')
+            pos = next_d + 2u64
+        } else if c == '&' {
+            out.push_bytes(ib[lo0..hi0])
+            pos = next_d + 2u64
+        } else if c == '`' {
+            out.push_bytes(ib[0u64..lo0])
+            pos = next_d + 2u64
+        } else if c == '\'' {
+            out.push_bytes(ib[hi0..ib.len])
+            pos = next_d + 2u64
+        } else if c >= '0' && c <= '9' {
+            let d1 = (c - '0').to_u64()
+            let used2 = false
+            let grp = d1
+            if next_d + 2u64 < rlen {
+                let c2 = rb[next_d + 2u64]
+                if c2 >= '0' && c2 <= '9' {
+                    let two = d1 * 10u64 + (c2 - '0').to_u64()
+                    if two >= 1u64 && two <= ncaps {
+                        grp = two
+                        used2 = true
+                    }
+                }
+            }
+            if grp >= 1u64 && grp <= ncaps {
+                if grp <= 16u64 && cap_set[grp] {
+                    out.push_bytes(ib[cap_lo[grp]..cap_hi[grp]])
+                }
+                pos = next_d + (if used2 { 3u64 } else { 2u64 })
+            } else {
+                out.push_byte('$')
+                pos = next_d + 1u64
+            }
+        } else {
+            out.push_byte('$')
+            pos = next_d + 1u64
+        }
+        if pos >= rlen { return }
+        next_d = std.bytes.find_byte(rb, pos, rlen, '$')
+        if next_d >= rlen {
+            out.push_bytes(rb[pos..rlen])
+            return
+        }
+    }
+}
+
 priv fn string_replace_regexp(
     mut vm: Vm,
     input: str,
@@ -340,6 +419,94 @@ priv fn string_replace_regexp(
     }
     let is_global = vm.heap.regexps[idx].options.global
     let is_sticky = vm.heap.regexps[idx].options.sticky
+    // Streaming zero-Vec fast path for compiled ASCII RegExps
+    if vm.heap.regexps[idx].fast_kind == 0u8
+        && !vm.heap.regexps[idx].use_bt
+        && !vm.heap.regexps[idx].has_named_groups
+        && vm.heap.regexps[idx].ascii_fast.is_some()
+        && bytes_are_ascii_simd(input)
+    {
+        let ilen = input.len()
+        let ib: [u8] = input
+        let is_fn = repl_val is .Function(_)
+        let repl_str = if is_fn { "" } else { repl_val.to_display(vm.heap) }
+        let ncaps = match vm.heap.regexps[idx].ascii_fast {
+            .Some(af0) => af0.num_caps.to_u64()
+            .None => 0u64
+        }
+        let need_caps = is_fn || (ncaps > 0u64 && std.bytes.find_byte(repl_str, 0u64, repl_str.len(), '$') < repl_str.len())
+        let cap_lo: [u64; 17] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let cap_hi: [u64; 17] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let cap_set: [bool; 17] = [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+        let scan_pos: u64 = if is_global {
+            vm.heap.regexps[idx].last_index = 0u64
+            0u64
+        } else if is_sticky {
+            vm.heap.regexps[idx].last_index
+        } else {
+            0u64
+        }
+        if scan_pos > ilen {
+            if is_sticky { vm.heap.regexps[idx].last_index = 0u64 }
+            return .Str(vm.heap.alloc_str(input))
+        }
+        let first_hit: Option<(u64, u64)> = match vm.heap.regexps[idx].ascii_fast {
+            .Some(af1) => exec_ascii_fast_re_match_inline(af1, input, scan_pos, is_sticky && !is_global, need_caps, mut cap_lo, mut cap_hi, mut cap_set)
+            .None => .None
+        }
+        let .Some((lo0_init, hi0_init)) = first_hit else {
+            if is_sticky { vm.heap.regexps[idx].last_index = 0u64 }
+            return .Str(vm.heap.alloc_str(input))
+        }
+        let out = std.bytes.Bytes.with_capacity(ilen + 16u64)
+        let input_sid_opt: Option<StrId> = if is_fn { .Some(vm.heap.alloc_str(input)) } else { .None }
+        let cursor: u64 = 0u64
+        let lo = lo0_init
+        let hi = hi0_init
+        loop {
+            if is_sticky && !is_global {
+                vm.heap.regexps[idx].last_index = hi
+            }
+            if lo > cursor {
+                out.push_bytes(ib[cursor..lo])
+            }
+            if is_fn {
+                let isid = input_sid_opt ?? vm.heap.alloc_str(input)
+                let isidx = isid.raw.to_u64()
+                let cb_args: Vec<Value> = Vec.with_capacity(ncaps + 3u64)
+                cb_args.push(.Str(vm.heap.alloc_ascii_slice(isidx, lo, hi)))
+                for g in 1u64..=ncaps {
+                    if cap_set[g] {
+                        cb_args.push(.Str(vm.heap.alloc_ascii_slice(isidx, cap_lo[g], cap_hi[g])))
+                    } else {
+                        cb_args.push(.Undefined)
+                    }
+                }
+                cb_args.push(.Number(lo.to_f64()))
+                cb_args.push(.Str(isid))
+                let res = invoke_value(mut vm, repl_val, .Undefined, cb_args)?
+                out.push_str(res.to_display(vm.heap))
+            } else {
+                push_regex_replacement_stream(mut out, repl_str, input, lo, hi, ncaps, cap_lo, cap_hi, cap_set)
+            }
+            cursor = hi
+            if !is_global { break }
+            let next_start = if hi == lo { hi + 1u64 } else { hi }
+            if next_start > ilen { break }
+            let next_hit: Option<(u64, u64)> = match vm.heap.regexps[idx].ascii_fast {
+                .Some(af2) => exec_ascii_fast_re_match_inline(af2, input, next_start, is_sticky, need_caps, mut cap_lo, mut cap_hi, mut cap_set)
+                .None => .None
+            }
+            let .Some((nlo, nhi)) = next_hit else { break }
+            lo = nlo
+            hi = nhi
+        }
+        if cursor < ilen {
+            out.push_bytes(ib[cursor..ilen])
+        }
+        let out_s = (try out.to_str()).ok() ?? ""
+        return .Str(vm.heap.alloc_str_owned(move out_s))
+    }
     let all_caps: Vec<JsRegExpMatch> = if is_global {
         vm.heap.regexps[idx].last_index = 0
         regexp_match_all(vm.heap, vm.heap.regexps[idx], input)
@@ -430,6 +597,49 @@ priv fn string_split_regexp(mut vm: Vm, input: str, rid: RegExpId, limit: Option
     let idx = rid.raw.to_u64()
     if idx >= vm.heap.regexps.len() || !vm.heap.regexps[idx].alive {
         return .Array(vm.heap.alloc_array_with([.Str(vm.heap.alloc_str(input))]))
+    }
+    if limit == .Some(0u64) {
+        return .Array(vm.heap.alloc_array())
+    }
+    // Streaming zero-copy ASCII RegExp split (zero Vec<JsRegExpMatch>, zero per-segment byte-buffer allocs)
+    if vm.heap.regexps[idx].fast_kind == 0u8
+        && !vm.heap.regexps[idx].use_bt
+        && vm.heap.regexps[idx].ascii_fast is .Some(af)
+        && bytes_are_ascii_simd(input)
+    {
+        let ilen = input.len()
+        if ilen == 0u64 {
+            if exec_ascii_fast_re_test(af, input, 0u64, false).is_some() {
+                return .Array(vm.heap.alloc_array())
+            }
+            return .Array(vm.heap.alloc_array_with_nan([NanVal.from_str(vm.heap.empty_str_id())]))
+        }
+        let src_sid = vm.heap.alloc_str(input)
+        let src_idx = src_sid.raw.to_u64()
+        let items: Vec<NanVal> = Vec.with_capacity(16)
+        let cursor: u64 = 0u64
+        let scan_pos: u64 = 0u64
+        while scan_pos <= ilen {
+            if limit is .Some(lim) && items.len() >= lim { break }
+            let .Some((lo, hi)) = exec_ascii_fast_re_test(af, input, scan_pos, false) else {
+                break
+            }
+            if lo < cursor {
+                scan_pos = cursor
+                continue
+            }
+            if lo == hi && (lo == cursor || lo == ilen) {
+                scan_pos = hi + 1u64
+                continue
+            }
+            items.push(NanVal.from_str(vm.heap.alloc_ascii_slice(src_idx, cursor, lo)))
+            cursor = hi
+            scan_pos = if hi == lo { hi + 1u64 } else { hi }
+        }
+        if limit.is_none() || items.len() < (limit ?? 0u64) {
+            items.push(NanVal.from_str(vm.heap.alloc_ascii_slice(src_idx, cursor, ilen)))
+        }
+        return .Array(vm.heap.alloc_array_with_nan(move items))
     }
     let matches = regexp_match_all(vm.heap, vm.heap.regexps[idx], input)
     if input.is_empty() {
