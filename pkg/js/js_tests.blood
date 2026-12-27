@@ -3835,3 +3835,240 @@ test "Accel-1: C08 async generator yield*, GDI preflight, and fast uri_decode" {
     let .Ok(v3) = move r3 else { assert false; return }
     assert v3.to_display(vm.heap) == "true|true|true"
 }
+
+test "Tier-0.5 P01: RecLeaf self-recursion, overflow bailout, rebinding, and budget" {
+    let vm = Vm.new()
+    let src = """
+        function fib(n) {
+            if (n < 2) return n;
+            return fib(n - 1) + fib(n - 2);
+        }
+        function fact(n) {
+            if (n <= 1) return 1;
+            return n * fact(n - 1);
+        }
+        function gcd(a, b) {
+            if (b === 0) return a;
+            return gcd(b, a - ((a / b) | 0) * b);
+        }
+        const r1 = fib(20);
+        const r2 = fact(12);
+        // Int32 overflow must bail cleanly to f64 semantics
+        const r3 = fact(15);
+        // Rebinding self-name invalidates RecLeaf self-binding guard
+        let origFib = fib;
+        let rebound = 0;
+        {
+            function f2(n) { if (n < 2) return n; return f2(n - 1) + 1; }
+            const a = f2(5);
+            f2 = function(x) { return x + 100; };
+            rebound = a + f2(5);
+        }
+        // Infinite recursion still throws RangeError (stack overflow)
+        let stackThrew = false;
+        function inf(n) { return inf(n + 1); }
+        try { inf(0); } catch (e) { stackThrew = e instanceof RangeError; }
+        r1 + "|" + r2 + "|" + r3 + "|" + rebound + "|" + stackThrew;
+        """
+    let res = try vm.eval_standalone(src)
+    let .Ok(val) = move res else { assert false; return }
+    assert val.to_display(vm.heap) == "6765|479001600|1307674368000|110|true"
+}
+
+test "Tier-0.5 P01: num_loop i64->f64 widening, -0, TypedArray/Array borrow & OOB bailout" {
+    let vm = Vm.new()
+    let src = """
+        // 1. i64 -> f64 adaptive widening on int32 overflow & -0 preservation
+        let ov = 2147483640;
+        for (let i = 0; i < 20; i++) {
+            ov = ov + 1;
+        }
+        let nz = 1;
+        for (let i = 0; i < 4; i++) {
+            nz = (i === 3 ? 0 : 1) * -1;
+        }
+        // Pure straight-line -0 via mul
+        let negZero = 0;
+        let m = -2;
+        for (let i = 0; i < 4; i++) {
+            negZero = (i & 0) * m;
+        }
+        const nzOk = Object.is(negZero, -0);
+
+        // 2. Float64Array, Int32Array, Uint8Array borrowed loops
+        const f64 = new Float64Array(16);
+        const i32 = new Int32Array(16);
+        const u8 = new Uint8Array(16);
+        for (let i = 0; i < 16; i++) {
+            f64[i] = i * 0.5;
+            i32[i] = -i * 100000;
+            u8[i] = (i * 37) & 255;
+        }
+        let fsum = 0;
+        let isum = 0;
+        let usum = 0;
+        for (let i = 0; i < 16; i++) {
+            f64[i] = f64[i] + 0.25;
+            fsum += f64[i];
+            i32[i] = (i32[i] + 1) | 0;
+            isum = (isum + i32[i]) | 0;
+            u8[i] = (u8[i] + 10) & 255;
+            usum += u8[i];
+        }
+
+        // 3. Aliased views sharing one ArrayBuffer must not corrupt via double-take
+        const ab = new ArrayBuffer(64);
+        const v1 = new Float64Array(ab, 0, 8);
+        const v2 = new Float64Array(ab, 0, 8);
+        for (let i = 0; i < 8; i++) v1[i] = i + 1;
+        let aliasSum = 0;
+        for (let i = 0; i < 8; i++) {
+            v2[i] = v1[i] * 2;
+            aliasSum += v1[i];
+        }
+
+        // 4. OOB read bailout preserves buffer integrity and returns undefined
+        let lastOob = 0;
+        for (let i = 0; i < 18; i++) {
+            lastOob = f64[i];
+        }
+        const oobOk = lastOob === undefined && f64.byteLength === 128;
+
+        // 5. Dense Array push + RMW sum + hole bailout
+        const arr = [];
+        for (let i = 0; i < 64; i++) arr.push(i * 2);
+        let arrSum = 0;
+        for (let i = 0; i < arr.length; i++) {
+            arr[i] = arr[i] + 1;
+            arrSum += arr[i];
+        }
+        const holeArr = [1, 2, , 4];
+        let holeCheck = 0;
+        for (let i = 0; i < holeArr.length; i++) {
+            const x = holeArr[i];
+            if (x !== undefined) holeCheck += x;
+        }
+        ov + "|" + nzOk + "|" + fsum + "|" + isum + "|" + usum + "|" + aliasSum + "|" + oobOk + "|" + arrSum + "|" + holeCheck;
+        """
+    let res = try vm.eval_standalone(src)
+    let .Ok(val) = move res else { assert false; return }
+    assert val.to_display(vm.heap) == "2147483660|true|64|-11999984|1784|72|true|4096|7"
+}
+
+test "Tier-0.5 P02: cb_fast HOFs (forEach/map/filter/reduce/flatMap) and DSU Powersort" {
+    let vm = Vm.new()
+    let src = """
+        const items = [];
+        for (let i = 0; i < 40; i++) {
+            items.push({ id: i, score: (i * 7) % 10, active: (i & 1) === 0, tags: [i, i + 100] });
+        }
+        // Polymorphic 2-shape + 3rd-shape bailout in filter/map/reduce/flatMap/forEach
+        const kept = items.filter(r => r.active && r.score >= 5);
+        const mapped = kept.map(r => r.score * 2 + r.id);
+        const reduced = kept.reduce((s, r) => s + r.score, 0);
+        const flat = kept.flatMap(r => r.tags);
+        let feCount = 0;
+        kept.forEach(r => { if (r.score >= 5) return r.id; });
+        const poly = [{ a: 1, x: 10 }, { b: 2, x: 20 }, { c: 3, d: 4, x: 30 }];
+        const polySum = poly.map(o => o.x + 1).reduce((s, v) => s + v, 0);
+
+        // Getter side-effect must bail out cleanly
+        let getterCalls = 0;
+        const withGetter = [{ x: 1 }, { get x() { getterCalls++; return 5; } }, { x: 2 }];
+        const gSum = withGetter.map(o => o.x).reduce((s, v) => s + v, 0);
+
+        // 2-key DSU Powersort + stability verification + undefined/hole handling
+        const toSort = [];
+        for (let i = 0; i < 32; i++) {
+            toSort.push({ id: i, score: i % 5, seq: i });
+        }
+        toSort.sort(function(a, b) {
+            if (b.score !== a.score) return b.score - a.score;
+            return a.id - b.id;
+        });
+        let sortOk = true;
+        for (let i = 1; i < toSort.length; i++) {
+            const p = toSort[i - 1], c = toSort[i];
+            if (p.score < c.score || (p.score === c.score && p.id > c.id)) sortOk = false;
+        }
+        // Stability on equal primary key (1-key DSU Powersort)
+        const stab = [
+            { k: 2, tag: "a" }, { k: 1, tag: "b" }, { k: 2, tag: "c" },
+            { k: 1, tag: "d" }, { k: 2, tag: "e" }
+        ];
+        stab.sort((a, b) => a.k - b.k);
+        const stabStr = stab.map(o => o.tag).join("");
+
+        // Non-object / NaN bailout from DSU to cb_fast/generic Powersort
+        const mixed = [{ k: 3 }, { k: NaN }, { k: 1 }, { k: 2 }];
+        mixed.sort((a, b) => a.k - b.k);
+        const mixedOk = mixed.length === 4;
+
+        kept.length + "|" + mapped[0] + "|" + reduced + "|" + flat.length + "|" + polySum + "|" + gSum + "|" + getterCalls + "|" + sortOk + "|" + stabStr + "|" + mixedOk;
+        """
+    let res = try vm.eval_standalone(src)
+    let .Ok(val) = move res else { assert false; return }
+    assert val.to_display(vm.heap) == "8|20|56|16|63|8|1|true|bdace|true"
+}
+
+test "Tier-0.5 P03: ChainIc self-validation, CHAIN_MISSING, EnumCache, and bulk plain spread" {
+    let vm = Vm.new()
+    let src = """
+        // 1. ChainIc survives unrelated prototype mutations & tracks prototype swaps/getters
+        class Box {
+            constructor(v) { this.v = v; }
+            getVal() { return this.v; }
+        }
+        const b1 = new Box(10);
+        const b2 = new Box(20);
+        const unrelatedProto = { z: 1 };
+        let sum = 0;
+        for (let i = 0; i < 20; i++) {
+            sum += b1.getVal() + b2.getVal();
+            if (i === 5) unrelatedProto.extra = i; // unrelated proto write must not break correctness
+        }
+        // Swap prototype to another object with the same shape -> ChainIc reads NEW holder
+        const pA = { m: 100 };
+        const pB = { m: 200 };
+        const o = Object.create(pA);
+        o.own = 1;
+        function readM(x) { return x.m; }
+        const m1 = readM(o) + readM(o);
+        Object.setPrototypeOf(o, pB);
+        const m2 = readM(o) + readM(o);
+        // Install getter on prototype -> ChainIc must miss & invoke getter
+        Object.defineProperty(pB, "m", { get() { return this.own + 300; }, configurable: true });
+        const m3 = readM(o);
+
+        // 2. CHAIN_MISSING caches absence and invalidates when added to prototype
+        const nullProto = Object.create(null);
+        nullProto.a = 1;
+        function readMissing(x) { return x.nope; }
+        const miss1 = readMissing(nullProto) === undefined && readMissing(nullProto) === undefined;
+        nullProto.nope = 42;
+        const miss2 = readMissing(nullProto) === 42;
+
+        // 3. Bulk plain-shape {...obj}, non-empty {a:1, ...obj}, Object.keys EnumCache, Object.assign
+        const srcObj = { x: 1, y: 2, z: 3, w: 4 };
+        const copy1 = { ...srcObj };
+        const copy2 = { k0: 9, ...srcObj, z: 30 };
+        const keys1 = Object.keys(srcObj).join(",");
+        const keys2 = Object.keys(copy1).join(",");
+        // Non-plain cases: getter, symbol, array-index ordering
+        const sym = Symbol("s");
+        const weird = { 2: "two", b: "B", 0: "zero", [sym]: 77 };
+        const copyWeird = { ...weird };
+        const weirdOk = Object.keys(copyWeird).join(",") === "0,2,b" && copyWeird[sym] === 77;
+        // Object.assign must still invoke inherited setter on target
+        let setterHit = 0;
+        const tgtProto = { set x(v) { setterHit = v; } };
+        const tgt = Object.create(tgtProto);
+        Object.assign(tgt, { x: 55, y: 66 });
+        const assignOk = setterHit === 55 && tgt.y === 66 && !Object.hasOwn(tgt, "x");
+
+        sum + "|" + m1 + "|" + m2 + "|" + m3 + "|" + miss1 + "|" + miss2 + "|" + (copy1.w === 4) + "|" + (copy2.k0 === 9 && copy2.z === 30) + "|" + (keys1 === keys2) + "|" + weirdOk + "|" + assignOk;
+        """
+    let res = try vm.eval_standalone(src)
+    let .Ok(val) = move res else { assert false; return }
+    assert val.to_display(vm.heap) == "600|200|400|301|true|true|true|true|true|true|true"
+}

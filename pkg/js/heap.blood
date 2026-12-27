@@ -284,7 +284,11 @@ pub struct Shape {
     pub prop_names: Vec<str> = []
     /// Lazily cached ES2025 enumerable own string keys (non-internal `\0` keys in canonical order).
     pub enum_keys: Vec<str> = []
+    pub enum_atoms: Vec<u32> = []
+    pub enum_str_ids: Vec<StrId> = []
     pub enum_keys_built: bool = false
+    /// True iff all own keys are non-internal, non-symbol, non-array-index default data properties.
+    pub plain_shape: bool = true
     /// True iff no key is `"toJSON"`, internal (`\0...`), or a canonical array index.
     pub json_plain_ok: bool = true
     /// True iff all keys are printable ASCII without `"` or `\` (no JSON escaping needed).
@@ -1182,6 +1186,11 @@ pub fn Heap.obj_is_proto(h: Heap, idx: u64) -> bool {
     (h.objects[idx].obj_flags & OBJ_FLAG_IS_PROTO) != 0u8
 }
 
+@inline(always)
+pub fn Heap.obj_has_prop_meta(h: Heap, idx: u64) -> bool {
+    (h.objects[idx].obj_flags & OBJ_FLAG_HAS_PROP_META) != 0u8
+}
+
 pub fn Heap.mark_obj_proto(mut h: Heap, oid: ObjId) {
     let idx = oid.raw.to_u64()
     if idx < h.objects.len() {
@@ -1453,7 +1462,9 @@ pub fn Heap.transition_shape_atom(mut h: Heap, from: ShapeId, atom: AtomId) -> S
     let next_names = h.shapes[fidx].prop_names.clone()
     let next_atoms = h.shapes[fidx].prop_atoms.clone()
     let key_str = h.atom_to_str[atom.raw.to_u64()].clone()
-    let (_, k_json, k_ascii) = shape_key_flags(key_str)
+    let (k_non_int, k_json, k_ascii) = shape_key_flags(key_str)
+    let k_plain = k_non_int && (k_json || key_str == "toJSON")
+    let next_plain_shape = h.shapes[fidx].plain_shape && k_plain
     let next_json_ok = h.shapes[fidx].json_plain_ok && k_json
     let next_ascii_safe = h.shapes[fidx].json_keys_ascii_safe && k_ascii
     next_names.push(move key_str)
@@ -1472,6 +1483,7 @@ pub fn Heap.transition_shape_atom(mut h: Heap, from: ShapeId, atom: AtomId) -> S
         prop_indices: move next_indices
         prop_atoms: move next_atoms
         prop_names: move next_names
+        plain_shape: next_plain_shape
         json_plain_ok: next_json_ok
         json_keys_ascii_safe: next_ascii_safe
         transitions: Map.new()
@@ -2760,10 +2772,13 @@ pub fn Heap.set_prop_atom_with_slot_nan(mut h: Heap, obj: ObjId, atom: AtomId, v
             if h.shapes[sidx].owned_shape {
                 let slot = h.objects[idx].slot_len
                 let key_owned = key.to_owned()
-                let (_, k_json, k_ascii) = shape_key_flags(key_owned)
+                let (k_non_int, k_json, k_ascii) = shape_key_flags(key_owned)
+                if !(k_non_int && (k_json || key_owned == "toJSON")) { h.shapes[sidx].plain_shape = false }
                 if !k_json { h.shapes[sidx].json_plain_ok = false }
                 if !k_ascii { h.shapes[sidx].json_keys_ascii_safe = false }
                 h.shapes[sidx].enum_keys_built = false
+                h.shapes[sidx].enum_atoms.clear()
+                h.shapes[sidx].enum_str_ids.clear()
                 h.shapes[sidx].prop_names.push(move key_owned)
                 h.shapes[sidx].prop_atoms.push(atom.raw)
                 let new_len = h.shapes[sidx].prop_atoms.len()
@@ -3106,9 +3121,12 @@ pub fn Heap.bind_builtin_prop(mut h: Heap, obj: ObjId, key: str, val: Value, fla
         if sidx < h.shapes.len() && h.shapes[sidx].owned_shape && h.shape_slot_atom(sid, atom).is_none() {
             let slot = h.objects[idx].slot_len
             let su = slot.to_u64()
+            h.shapes[sidx].plain_shape = false
             h.shapes[sidx].json_plain_ok = false
             h.shapes[sidx].json_keys_ascii_safe = false
             h.shapes[sidx].enum_keys_built = false
+            h.shapes[sidx].enum_atoms.clear()
+            h.shapes[sidx].enum_str_ids.clear()
             h.shapes[sidx].prop_names.push(key.clone())
             h.shapes[sidx].prop_atoms.push(atom.raw)
             let new_len = h.shapes[sidx].prop_atoms.len()
@@ -3369,6 +3387,113 @@ pub fn Heap.ensure_shape_enum_keys(mut h: Heap, sid: ShapeId) {
     }
     h.shapes[sidx].enum_keys = sort_own_string_keys(raw)
     h.shapes[sidx].enum_keys_built = true
+}
+
+/// Lazily materialize `EnumCache` (`enum_keys` + `enum_atoms` + interned `enum_str_ids`)
+/// once per `Shape` so `Object.keys` and plain spread avoid per-call string hashing/cloning.
+pub fn Heap.ensure_shape_enum_cache(mut h: Heap, sid: ShapeId) {
+    let sidx = sid.raw.to_u64()
+    if sidx >= h.shapes.len() { return }
+    if !h.shapes[sidx].enum_keys_built {
+        h.ensure_shape_enum_keys(sid)
+    }
+    let n = h.shapes[sidx].enum_keys.len()
+    if h.shapes[sidx].enum_str_ids.len() == n { return }
+    let atoms: Vec<u32> = Vec.with_capacity(n)
+    let sids: Vec<StrId> = Vec.with_capacity(n)
+    for ki in 0u64..n {
+        let ks = h.shapes[sidx].enum_keys[ki].clone()
+        let atom = h.intern_atom(ks)
+        let str_id = h.alloc_str(ks)
+        atoms.push(atom.raw)
+        sids.push(str_id)
+    }
+    h.shapes[sidx].enum_atoms = move atoms
+    h.shapes[sidx].enum_str_ids = move sids
+}
+
+/// Fast bulk plain-shape object spread / assign (`{ ...src }`, `{ a: 1, ...src }`).
+/// When `dst` is empty ROOT_SHAPE and `src` is a plain-shape ordinary object,
+/// adopts `src.shape` in O(1) and bulk-copies inline + overflow slots with
+/// generational write barriers. When `dst` is non-empty and plain, copies slots
+/// via pre-interned shape atoms directly without key-string allocation or accessor lookup.
+pub fn Heap.try_bulk_spread_plain(mut h: Heap, dst_oid: ObjId, src_oid: ObjId, check_proto_set: bool) -> bool {
+    if dst_oid == src_oid { return false }
+    let didx = dst_oid.raw.to_u64()
+    let sidx = src_oid.raw.to_u64()
+    if didx >= h.objects.len() || sidx >= h.objects.len() { return false }
+    if !h.objects[didx].alive || !h.objects[sidx].alive { return false }
+    if h.objects[didx].is_exotic || h.objects[didx].has_meta || !h.objects[didx].extensible { return false }
+    if h.objects[sidx].is_exotic || h.objects[sidx].has_meta { return false }
+    let src_shp = h.objects[sidx].shape
+    if src_shp == DICT_SHAPE { return false }
+    let sh_idx = src_shp.raw.to_u64()
+    if sh_idx >= h.shapes.len() || !h.shapes[sh_idx].plain_shape || h.shapes[sh_idx].owned_shape {
+        return false
+    }
+    let slen = h.objects[sidx].slot_len.to_u64()
+    if slen != h.shapes[sh_idx].prop_atoms.len() { return false }
+
+    // For Object.assign (check_proto_set == true), reject if target has a custom prototype
+    // chain that might hold setters or non-writable inherited properties.
+    if check_proto_set {
+        if h.objects[didx].proto_proxy.is_some()
+            || h.objects[didx].proto_arr.is_some()
+            || h.objects[didx].proto_val.is_some()
+        {
+            return false
+        }
+        if h.objects[didx].proto is .Some(dp) {
+            for si in 0u64..slen {
+                let k: view str = h.shapes[sh_idx].prop_names[si]
+                if h.proto_chain_prop_blocks_set(dst_oid, k) {
+                    return false
+                }
+            }
+            let _ = dp
+        }
+    }
+
+    // Fast path 1: empty plain target -> O(1) shape adoption + bulk slot copy.
+    if h.objects[didx].shape == ROOT_SHAPE && h.objects[didx].slot_len == 0u32 {
+        let src_base = sidx << OBJ_INLINE_SHIFT
+        let dst_base = didx << OBJ_INLINE_SHIFT
+        let in_n = if slen < OBJ_INLINE_CAP { slen } else { OBJ_INLINE_CAP }
+        for j in 0u64..in_n {
+            let v = h.inline_slots[src_base + j]
+            h.write_barrier_obj_nan(didx, v)
+            h.inline_slots[dst_base + j] = v
+        }
+        for j in in_n..OBJ_INLINE_CAP {
+            h.inline_slots[dst_base + j] = NAN_UNDEF
+        }
+        if slen > OBJ_INLINE_CAP {
+            let ov_n = slen - OBJ_INLINE_CAP
+            let ov: Vec<NanVal> = Vec.with_capacity(ov_n)
+            for j in 0u64..ov_n {
+                let v = h.objects[sidx].overflow_slots[j]
+                h.write_barrier_obj_nan(didx, v)
+                ov.push(v)
+            }
+            h.objects[didx].overflow_slots = move ov
+        } else {
+            h.objects[didx].overflow_slots.clear()
+        }
+        h.objects[didx].shape = src_shp
+        h.objects[didx].slot_len = slen.to_u32()
+        if h.obj_is_proto(didx) {
+            h.proto_epoch = h.proto_epoch.wrapping_add(1u32)
+        }
+        return true
+    }
+
+    // Fast path 2: non-empty plain target -> atom-keyed direct slot copy.
+    for si in 0u64..slen {
+        let atom = AtomId { raw: h.shapes[sh_idx].prop_atoms[si] }
+        let v = h.obj_slot_nan(sidx, si)
+        let _ = h.set_prop_atom_with_slot_nan(dst_oid, atom, v)
+    }
+    true
 }
 
 pub fn Heap.object_keys(h: Heap, obj: ObjId) -> Vec<str> {

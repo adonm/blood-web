@@ -1,0 +1,1732 @@
+namespace js
+
+// ============================================================================
+// Tier-0.5 `num_loop`: Unboxed Numeric & TypedArray/Dense-Array Loop Sub-VM (P01)
+// ============================================================================
+// Pure-Blood, zero-`unsafe` loop sub-interpreter using stack `[i64; 64]` /
+// `[f64; 64]` / `[u8; 64]` register files and `std.mem.take`-borrowed
+// TypedArray (`Float64Array`/`Int32Array`/`Uint8Array`) & dense `Array` backing
+// storage with unconditional single-exit restore, adaptive `i64 -> f64`
+// widening on overflow/`-0`, and exact-PC bailout back to `exec_reg_lite`.
+
+pub const NUM_LOOP_NONE: u16 = 65535u16
+
+priv const NSLOT_I64: u8 = 1u8
+priv const NSLOT_F64: u8 = 2u8
+priv const NUM_MAX_SLOTS: u64 = 64u64
+priv const NUM_MAX_TAS: u64 = 4u64
+priv const NUM_MAX_OPS: u64 = 64u64
+
+// TypedArray kind tags stored in NumTaRuntime
+priv const NTA_F64: u8 = 1u8
+priv const NTA_I32: u8 = 2u8
+priv const NTA_U8: u8 = 3u8
+
+// Micro-op tags (literal u8 matched in inner loops)
+priv const NOP_LOAD_SMI: u8 = 1u8
+priv const NOP_LOAD_F64: u8 = 2u8
+priv const NOP_MOV: u8 = 3u8
+priv const NOP_ADD_RR: u8 = 4u8
+priv const NOP_ADD_RI: u8 = 5u8
+priv const NOP_ADD_I32_RR: u8 = 6u8
+priv const NOP_ADD_I32_RI: u8 = 7u8
+priv const NOP_MUL_ADD_I32_RI: u8 = 8u8
+priv const NOP_SUB_RR: u8 = 9u8
+priv const NOP_SUB_RI: u8 = 10u8
+priv const NOP_MUL_RR: u8 = 11u8
+priv const NOP_MUL_RI: u8 = 12u8
+priv const NOP_DIV_RR: u8 = 13u8
+priv const NOP_REM_RR: u8 = 14u8
+priv const NOP_BIT_AND_RR: u8 = 15u8
+priv const NOP_BIT_AND_RI: u8 = 16u8
+priv const NOP_BIT_OR_RR: u8 = 17u8
+priv const NOP_BIT_OR_RI: u8 = 18u8
+priv const NOP_BIT_XOR_RR: u8 = 19u8
+priv const NOP_SHL_RR: u8 = 20u8
+priv const NOP_SHR_RR: u8 = 21u8
+priv const NOP_USHR_RR: u8 = 22u8
+priv const NOP_USHR_RI: u8 = 23u8
+priv const NOP_NEG_R: u8 = 24u8
+priv const NOP_BIT_NOT_R: u8 = 25u8
+priv const NOP_INC_R: u8 = 26u8
+priv const NOP_DEC_R: u8 = 27u8
+priv const NOP_TA_GET: u8 = 28u8     // a=dst_slot, b=ta_idx (0..3), c=idx_slot
+priv const NOP_TA_SET: u8 = 29u8     // a=ta_idx (0..3), b=idx_slot, c=val_slot
+priv const NOP_ARR_GET: u8 = 30u8    // a=dst_slot, c=idx_slot
+priv const NOP_ARR_SET: u8 = 31u8    // b=idx_slot, c=val_slot
+priv const NOP_ARR_PUSH: u8 = 32u8   // a=dst_slot, c=val_slot
+priv const NOP_SET_RESULT: u8 = 33u8 // a=src_slot
+
+@derive(Copy, Eq)
+pub struct NumInstr {
+    pub tag: u8 = 0u8
+    pub a: u8 = 0u8
+    pub b: u8 = 0u8
+    pub c: u8 = 0u8
+    pub imm0: i32 = 0i32
+    pub imm1: i32 = 0i32
+    pub src_pc: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct NumEnvVar {
+    pub slot: u8 = 255u8
+    pub container_idx: u8 = 255u8 // 0..3 TA, 4 dense Array, 255 numeric
+    pub read_ic: u16 = 0u16
+    pub write_ic: u16 = 0u16
+    pub is_written: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct NumContainerReg {
+    pub reg: u16 = 0u16
+    pub container_idx: u8 = 0u8
+}
+
+pub struct NumProgram {
+    pub backedge_pc: u32 = 0u32
+    pub body_start_pc: u32 = 0u32
+    pub exit_pc: u32 = 0u32
+    pub idx_slot: u8 = 0u8
+    pub lim_kind: u8 = 0u8 // 0=imm, 1=slot, 2=arr_len
+    pub lim_slot: u8 = 0u8
+    pub lim_imm: i32 = 0i32
+    pub num_slots: u8 = 0u8
+    pub slot_regs: Vec<u16> = []
+    pub slot_is_input: Vec<bool> = []
+    pub ta_regs: Vec<u16> = []
+    pub ta_writes: Vec<bool> = []
+    pub has_arr: bool = false
+    pub arr_reg: u16 = NUM_LOOP_NONE
+    pub arr_has_push: bool = false
+    pub push_ic: u16 = 0u16
+    pub env_vars: Vec<NumEnvVar> = []
+    pub container_temps: Vec<NumContainerReg> = []
+    pub fconsts: Vec<f64> = []
+    pub ops: Vec<NumInstr> = []
+    pub body_ops_count: u64 = 1u64
+    pub hdr_ops_count: u64 = 0u64
+    pub prefer_mixed: bool = false
+    pub has_set_result: bool = false
+    pub lim_invariant: bool = false
+    pub all_flush_mask: u64 = 0u64
+}
+
+@derive(Copy)
+pub enum NumLoopYield {
+    Skipped
+    Done(u64, u64, NanVal)
+    Bail(u64, u64, NanVal)
+}
+
+@derive(Copy)
+priv struct NumTaMeta {
+    kind: u8 = 0u8
+    buf_id: u32 = 0u32
+    off: u64 = 0u64
+    len: u64 = 0u64
+    nan: NanVal = NAN_UNDEF
+}
+
+@derive(Copy)
+priv struct NumEnvResolved {
+    owner_idx: u64 = 0u64
+    slot_idx: u64 = 0u64
+    valid: bool = false
+}
+
+@derive(Copy)
+priv enum NumStepStop {
+    Finished(u64)
+    Widen(u64, u64)
+    Bail(u32, u64, u64)
+}
+
+// ============================================================================
+// Compile-Time Loop Detector & Tape Builder
+// ============================================================================
+
+priv fn num_find_or_add_slot(
+    mut reg_to_slot: Vec<u16>,
+    mut slot_regs: Vec<u16>,
+    mut slot_is_input: Vec<bool>,
+    reg: u16,
+    is_read: bool,
+) -> Option<u8> {
+    let ru = reg.to_u64()
+    if ru >= reg_to_slot.len() { return .None }
+    let existing = reg_to_slot[ru]
+    if existing != NUM_LOOP_NONE {
+        return .Some(existing.to_u8())
+    }
+    if slot_regs.len() >= NUM_MAX_SLOTS { return .None }
+    let s = slot_regs.len().to_u16()
+    reg_to_slot[ru] = s
+    slot_regs.push(reg)
+    slot_is_input.push(is_read)
+    .Some(s.to_u8())
+}
+
+priv fn num_add_env_slot(mut slot_regs: Vec<u16>, mut slot_is_input: Vec<bool>) -> Option<u8> {
+    if slot_regs.len() >= NUM_MAX_SLOTS { return .None }
+    let s = slot_regs.len().to_u8()
+    slot_regs.push(NUM_LOOP_NONE)
+    slot_is_input.push(false)
+    .Some(s)
+}
+
+priv fn num_find_or_add_ta(mut ta_regs: Vec<u16>, mut ta_writes: Vec<bool>, reg: u16, is_write: bool) -> Option<u8> {
+    for i in 0..ta_regs.len() {
+        if ta_regs[i] == reg {
+            if is_write { ta_writes[i] = true }
+            return .Some(i.to_u8())
+        }
+    }
+    if ta_regs.len() >= NUM_MAX_TAS { return .None }
+    let idx = ta_regs.len().to_u8()
+    ta_regs.push(reg)
+    ta_writes.push(is_write)
+    .Some(idx)
+}
+
+/// Detect eligible pure inner numeric/TypedArray/dense-Array loops and build
+/// their `NumProgram` tapes + `num_loop_at_pc` lookup map.
+pub fn build_num_programs(chunk: Chunk, ops: [RegOp], consts: [NanVal], max_regs: u16) -> (Vec<NumProgram>, Vec<u16>) {
+    let n = ops.len
+    let by_pc: Vec<u16> = Vec.with_capacity(n)
+    for _ in 0u64..n { by_pc.push(NUM_LOOP_NONE) }
+    let progs: Vec<NumProgram> = []
+    if n < 3u64 { return (move progs, move by_pc) }
+
+    // Count incoming jumps per PC so we only compile single-entry straight-line loops.
+    let tgt_count: Vec<u32> = Vec.with_capacity(n + 1u64)
+    for _ in 0u64..(n + 1u64) { tgt_count.push(0u32) }
+    for op in ops {
+        if reg_op_jump_target(op) is .Some(t) {
+            let tu = t.to_u64()
+            if tu <= n { tgt_count[tu] += 1u32 }
+        }
+    }
+
+    for be in 1u64..n {
+        if try_compile_num_loop_at(chunk, ops, consts, max_regs, tgt_count, be) is .Some(prog) {
+            let pid = progs.len().to_u16()
+            by_pc[be] = pid
+            progs.push(move prog)
+        }
+    }
+    (move progs, move by_pc)
+}
+
+priv fn try_compile_num_loop_at(
+    chunk: Chunk,
+    ops: [RegOp],
+    consts: [NanVal],
+    max_regs: u16,
+    tgt_count: Vec<u32>,
+    be: u64,
+) -> Option<NumProgram> {
+    let idx_r: u16 = 0u16
+    let body_start: u64 = 0u64
+    let restart_pc: u64 = 0u64
+    let exit_pc: u64 = be + 1u64
+    let lim_kind: u8 = 0u8
+    let lim_imm: i32 = 0i32
+    let lim_reg: u16 = NUM_LOOP_NONE
+    let hdr_ops_count: u64 = 0u64
+    let hdr_arr_ni: u16 = NUM_LOOP_NONE
+    let hdr_arr_ic: u16 = 0u16
+    let hdr_arr_reg: u16 = NUM_LOOP_NONE
+    let hdr_lim_ni: u16 = NUM_LOOP_NONE
+    let hdr_lim_ic: u16 = 0u16
+    let is_hoisted = false
+
+    match ops[be] {
+        .IncRLtRIJump(ir, li, tgt) => {
+            let tu = tgt.to_u64()
+            if tu >= be || be - tu > NUM_MAX_OPS { return .None }
+            idx_r = ir
+            body_start = tu
+            restart_pc = tu
+            lim_kind = 0u8
+            lim_imm = li
+            is_hoisted = true
+        }
+        .IncRLtRRJump(ir, lr, tgt) => {
+            let tu = tgt.to_u64()
+            if tu >= be || be - tu > NUM_MAX_OPS || lr == ir { return .None }
+            idx_r = ir
+            body_start = tu
+            restart_pc = tu
+            lim_kind = 1u8
+            lim_reg = lr
+            is_hoisted = true
+        }
+        .IncRJump(ir, tgt) => {
+            let hdr = tgt.to_u64()
+            if hdr >= be || be - hdr > NUM_MAX_OPS { return .None }
+            idx_r = ir
+            restart_pc = hdr
+            if ops[hdr] is .LtRIJumpFalse(cr, li, ex) && cr == ir && ex.to_u64() == exit_pc && hdr + 1u64 < be {
+                lim_kind = 0u8
+                lim_imm = li
+                body_start = hdr + 1u64
+                hdr_ops_count = 1u64
+            } else if ops[hdr] is .LtRRJumpFalse(cr, lr, ex) && cr == ir && lr != ir && ex.to_u64() == exit_pc && hdr + 1u64 < be {
+                lim_kind = 1u8
+                lim_reg = lr
+                body_start = hdr + 1u64
+                hdr_ops_count = 1u64
+            } else if hdr + 2u64 < be
+                && ops[hdr] is .GetVarR(t_lim, ni_lim, ic_lim)
+                && ops[hdr + 1u64] is .LtRRJumpFalse(cr, br, ex)
+                && cr == ir && br == t_lim && t_lim != ir && ex.to_u64() == exit_pc
+            {
+                lim_kind = 1u8
+                hdr_lim_ni = ni_lim
+                hdr_lim_ic = ic_lim
+                body_start = hdr + 2u64
+                hdr_ops_count = 2u64
+            } else if hdr + 2u64 < be
+                && ops[hdr] is .GetPropR(t_len, obj_r, ni_len, _)
+                && ops[hdr + 1u64] is .LtRRJumpFalse(cr, br, ex)
+                && cr == ir && br == t_len && obj_r != ir && ex.to_u64() == exit_pc
+                && ni_len.to_u64() < chunk.name_atoms.len()
+                && chunk.name_atoms[ni_len.to_u64()] == ATOM_LENGTH
+            {
+                lim_kind = 2u8
+                hdr_arr_reg = obj_r
+                body_start = hdr + 2u64
+                hdr_ops_count = 2u64
+            } else if hdr + 3u64 < be
+                && ops[hdr] is .GetVarR(t_arr, ni_arr, ic_arr)
+                && ops[hdr + 1u64] is .GetPropR(t_len, obj_r, ni_len, _)
+                && ops[hdr + 2u64] is .LtRRJumpFalse(cr, br, ex)
+                && obj_r == t_arr && cr == ir && br == t_len && ex.to_u64() == exit_pc
+                && ni_len.to_u64() < chunk.name_atoms.len()
+                && chunk.name_atoms[ni_len.to_u64()] == ATOM_LENGTH
+            {
+                lim_kind = 2u8
+                hdr_arr_ni = ni_arr
+                hdr_arr_ic = ic_arr
+                body_start = hdr + 3u64
+                hdr_ops_count = 3u64
+            } else {
+                return .None
+            }
+        }
+        _ => return .None
+    }
+
+    // Reject if any jump targets the middle of the loop body.
+    for k in (restart_pc + 1u64)..(be + 1u64) {
+        if tgt_count[k] != 0u32 { return .None }
+    }
+
+    // Pre-scan body to classify Env vars and container registers (TA vs dense Array).
+    let env_names: Vec<u16> = []
+    let env_vars: Vec<NumEnvVar> = []
+    let reg_container: Vec<u8> = Vec.with_capacity(max_regs.to_u64())
+    for _ in 0..max_regs.to_u64() { reg_container.push(255u8) }
+    let container_temps: Vec<NumContainerReg> = []
+    let ta_regs: Vec<u16> = []
+    let ta_writes: Vec<bool> = []
+    let has_arr = false
+    let arr_reg: u16 = NUM_LOOP_NONE
+    let arr_has_push = false
+    let push_ic: u16 = 0u16
+
+    if hdr_arr_ni != NUM_LOOP_NONE {
+        has_arr = true
+        env_names.push(hdr_arr_ni)
+        env_vars.push(NumEnvVar { slot: 255u8, container_idx: 4u8, read_ic: hdr_arr_ic, write_ic: 0u16, is_written: false })
+    } else if hdr_arr_reg != NUM_LOOP_NONE {
+        has_arr = true
+        arr_reg = hdr_arr_reg
+        reg_container[hdr_arr_reg.to_u64()] = 4u8
+    } else if hdr_lim_ni != NUM_LOOP_NONE {
+        env_names.push(hdr_lim_ni)
+        env_vars.push(NumEnvVar { slot: 255u8, container_idx: 255u8, read_ic: hdr_lim_ic, write_ic: 0u16, is_written: false })
+    }
+
+    // Pass A: identify which env-vars and persistent regs are containers (Array / TypedArray).
+    let reg_from_env: Vec<u16> = Vec.with_capacity(max_regs.to_u64())
+    let reg_move_src: Vec<u16> = Vec.with_capacity(max_regs.to_u64())
+    for _ in 0..max_regs.to_u64() {
+        reg_from_env.push(NUM_LOOP_NONE)
+        reg_move_src.push(NUM_LOOP_NONE)
+    }
+    for k in body_start..be {
+        match ops[k] {
+            .Move(dst, src) => {
+                if dst.to_u64() < reg_from_env.len() && src.to_u64() < reg_from_env.len() {
+                    reg_from_env[dst.to_u64()] = reg_from_env[src.to_u64()]
+                    reg_move_src[dst.to_u64()] = if reg_move_src[src.to_u64()] != NUM_LOOP_NONE { reg_move_src[src.to_u64()] } else { src }
+                }
+            }
+            .GetVarR(dst, ni, ic_i) => {
+                let ei_opt: Option<u64> = for e in 0..env_names.len() {
+                    if env_names[e] == ni { break .Some(e) }
+                } else { .None }
+                let ei = match ei_opt {
+                    .Some(e) => e
+                    .None => {
+                        let e = env_names.len()
+                        env_names.push(ni)
+                        env_vars.push(NumEnvVar { slot: 255u8, container_idx: 255u8, read_ic: ic_i, write_ic: 0u16, is_written: false })
+                        e
+                    }
+                }
+                if dst.to_u64() < reg_from_env.len() {
+                    reg_from_env[dst.to_u64()] = ei.to_u16()
+                    reg_move_src[dst.to_u64()] = NUM_LOOP_NONE
+                }
+            }
+            .SetVarR(ni, _, ic_i, _) => {
+                let ei_opt: Option<u64> = for e in 0..env_names.len() {
+                    if env_names[e] == ni { break .Some(e) }
+                } else { .None }
+                match ei_opt {
+                    .Some(e) => {
+                        env_vars[e].is_written = true
+                        env_vars[e].write_ic = ic_i
+                    }
+                    .None => {
+                        env_names.push(ni)
+                        env_vars.push(NumEnvVar { slot: 255u8, container_idx: 255u8, read_ic: ic_i, write_ic: ic_i, is_written: true })
+                    }
+                }
+            }
+            .CallMethodR(dst, recv_r, ni, _, argc, ic_i) => {
+                if argc != 1u8 || ni.to_u64() >= chunk.name_atoms.len() || chunk.name_atoms[ni.to_u64()] != ATOM_PUSH {
+                    return .None
+                }
+                if arr_has_push { return .None }
+                arr_has_push = true
+                push_ic = ic_i
+                has_arr = true
+                if recv_r.to_u64() < reg_from_env.len() && reg_from_env[recv_r.to_u64()] != NUM_LOOP_NONE {
+                    let ei = reg_from_env[recv_r.to_u64()].to_u64()
+                    if env_vars[ei].is_written { return .None }
+                    env_vars[ei].container_idx = 4u8
+                } else {
+                    let root_r = if recv_r.to_u64() < reg_move_src.len() && reg_move_src[recv_r.to_u64()] != NUM_LOOP_NONE {
+                        reg_move_src[recv_r.to_u64()]
+                    } else {
+                        recv_r
+                    }
+                    if (arr_reg != NUM_LOOP_NONE && arr_reg != root_r) || reg_container[root_r.to_u64()] < 4u8 {
+                        return .None
+                    }
+                    arr_reg = root_r
+                    reg_container[root_r.to_u64()] = 4u8
+                }
+                if dst.to_u64() < reg_from_env.len() {
+                    reg_from_env[dst.to_u64()] = NUM_LOOP_NONE
+                    reg_move_src[dst.to_u64()] = NUM_LOOP_NONE
+                }
+            }
+            .GetElemR(dst, obj_r, _) => {
+                if obj_r.to_u64() >= reg_from_env.len() { return .None }
+                let ei_u16 = reg_from_env[obj_r.to_u64()]
+                if ei_u16 != NUM_LOOP_NONE {
+                    let ei = ei_u16.to_u64()
+                    if env_vars[ei].is_written { return .None }
+                    if env_vars[ei].container_idx == 255u8 {
+                        let .Some(ti) = num_find_or_add_ta(mut ta_regs, mut ta_writes, NUM_LOOP_NONE, false) else { return .None }
+                        env_vars[ei].container_idx = ti
+                    }
+                } else {
+                    let root_r = if reg_move_src[obj_r.to_u64()] != NUM_LOOP_NONE { reg_move_src[obj_r.to_u64()] } else { obj_r }
+                    if has_arr && arr_reg == root_r {
+                        reg_container[root_r.to_u64()] = 4u8
+                    } else {
+                        let .Some(ti) = num_find_or_add_ta(mut ta_regs, mut ta_writes, root_r, false) else { return .None }
+                        reg_container[root_r.to_u64()] = ti
+                    }
+                }
+                if dst.to_u64() < reg_from_env.len() {
+                    reg_from_env[dst.to_u64()] = NUM_LOOP_NONE
+                    reg_move_src[dst.to_u64()] = NUM_LOOP_NONE
+                }
+            }
+            .SetElemR(obj_r, _, _) => {
+                if obj_r.to_u64() >= reg_from_env.len() { return .None }
+                let ei_u16 = reg_from_env[obj_r.to_u64()]
+                if ei_u16 != NUM_LOOP_NONE {
+                    let ei = ei_u16.to_u64()
+                    if env_vars[ei].is_written { return .None }
+                    if env_vars[ei].container_idx == 255u8 {
+                        let .Some(ti) = num_find_or_add_ta(mut ta_regs, mut ta_writes, NUM_LOOP_NONE, true) else { return .None }
+                        env_vars[ei].container_idx = ti
+                    } else if env_vars[ei].container_idx < 4u8 {
+                        ta_writes[env_vars[ei].container_idx.to_u64()] = true
+                    }
+                } else {
+                    let root_r = if reg_move_src[obj_r.to_u64()] != NUM_LOOP_NONE { reg_move_src[obj_r.to_u64()] } else { obj_r }
+                    if has_arr && arr_reg == root_r {
+                        reg_container[root_r.to_u64()] = 4u8
+                    } else {
+                        let .Some(ti) = num_find_or_add_ta(mut ta_regs, mut ta_writes, root_r, true) else { return .None }
+                        reg_container[root_r.to_u64()] = ti
+                    }
+                }
+            }
+            other => {
+                if reg_op_dst(other) is .Some(d) && d.to_u64() < reg_from_env.len() {
+                    reg_from_env[d.to_u64()] = NUM_LOOP_NONE
+                    reg_move_src[d.to_u64()] = NUM_LOOP_NONE
+                }
+            }
+        }
+    }
+
+    // Disallow pushing to an array whose length is also the loop bound (length would grow forever).
+    if lim_kind == 2u8 && arr_has_push { return .None }
+
+    // Allocate unboxed numeric slots.
+    let reg_to_slot: Vec<u16> = Vec.with_capacity(max_regs.to_u64())
+    for _ in 0..max_regs.to_u64() { reg_to_slot.push(NUM_LOOP_NONE) }
+    let slot_regs: Vec<u16> = []
+    let slot_is_input: Vec<bool> = []
+    let fconsts: Vec<f64> = []
+    let num_ops: Vec<NumInstr> = []
+    let prefer_mixed = false
+    let has_set_result = false
+
+    let .Some(idx_slot) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, idx_r, true) else { return .None }
+    let lim_slot: u8 = if lim_kind == 1u8 && hdr_lim_ni == NUM_LOOP_NONE {
+        let .Some(ls) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, lim_reg, true) else { return .None }
+        ls
+    } else {
+        0u8
+    }
+
+    // Allocate dedicated slots for numeric Env vars.
+    for e in 0..env_vars.len() {
+        if env_vars[e].container_idx == 255u8 {
+            let .Some(es) = num_add_env_slot(mut slot_regs, mut slot_is_input) else { return .None }
+            env_vars[e].slot = es
+        }
+    }
+    if hdr_lim_ni != NUM_LOOP_NONE {
+        if env_vars.is_empty() || env_vars[0].container_idx != 255u8 || env_vars[0].slot == 255u8 {
+            return .None
+        }
+        lim_slot = env_vars[0].slot
+    }
+
+    // Pass B: lower each body op 1:1 into `NumInstr` with exact `src_pc`.
+    // `cur_container` tracks transient env-loaded container handles in temp regs so
+    // stack-reused destinations (`CallMethodR(r, r, "push", ...)` or `GetElemR(r, r, i)`)
+    // work cleanly while persistent container regs stay protected.
+    let cur_container = reg_container.clone()
+    for k in body_start..be {
+        let spc = k.to_u32()
+        match ops[k] {
+            .CheckInit(_) => {}
+            .LoadUninit(_) => {}
+            .LoadSmi(d, imm) => {
+                if d == idx_r || reg_container[d.to_u64()] != 255u8 { return .None }
+                cur_container[d.to_u64()] = 255u8
+                let .Some(sd) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, d, false) else { return .None }
+                num_ops.push(NumInstr { tag: NOP_LOAD_SMI, a: sd, imm0: imm, src_pc: spc })
+            }
+            .LoadConst(d, ci) => {
+                if d == idx_r || reg_container[d.to_u64()] != 255u8 { return .None }
+                cur_container[d.to_u64()] = 255u8
+                let cidx = ci.to_u64()
+                if cidx >= consts.len { return .None }
+                let cv = consts[cidx]
+                let .Some(sd) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, d, false) else { return .None }
+                if cv.is_smi() {
+                    num_ops.push(NumInstr { tag: NOP_LOAD_SMI, a: sd, imm0: cv.as_smi(), src_pc: spc })
+                } else if cv.is_f64() {
+                    let fi = fconsts.len().to_i32()
+                    fconsts.push(cv.as_f64())
+                    prefer_mixed = true
+                    num_ops.push(NumInstr { tag: NOP_LOAD_F64, a: sd, imm0: fi, src_pc: spc })
+                } else {
+                    return .None
+                }
+            }
+            .Move(d, s) => {
+                if d == idx_r || reg_container[d.to_u64()] != 255u8 { return .None }
+                let sc = cur_container[s.to_u64()]
+                if sc != 255u8 {
+                    cur_container[d.to_u64()] = sc
+                    container_temps.push(NumContainerReg { reg: d, container_idx: sc })
+                } else {
+                    cur_container[d.to_u64()] = 255u8
+                    let .Some(ss) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, s, true) else { return .None }
+                    let .Some(sd) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, d, false) else { return .None }
+                    num_ops.push(NumInstr { tag: NOP_MOV, a: sd, b: ss, src_pc: spc })
+                }
+            }
+            .GetVarR(d, ni, _) => {
+                if d == idx_r || reg_container[d.to_u64()] != 255u8 { return .None }
+                let ei_opt: Option<u64> = for e in 0..env_names.len() {
+                    if env_names[e] == ni { break .Some(e) }
+                } else { .None }
+                let .Some(ei) = ei_opt else { return .None }
+                if env_vars[ei].container_idx != 255u8 {
+                    cur_container[d.to_u64()] = env_vars[ei].container_idx
+                    container_temps.push(NumContainerReg { reg: d, container_idx: env_vars[ei].container_idx })
+                } else {
+                    cur_container[d.to_u64()] = 255u8
+                    let .Some(sd) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, d, false) else { return .None }
+                    num_ops.push(NumInstr { tag: NOP_MOV, a: sd, b: env_vars[ei].slot, src_pc: spc })
+                }
+            }
+            .SetVarR(ni, s, _, sr) => {
+                if cur_container[s.to_u64()] != 255u8 { return .None }
+                let ei_opt: Option<u64> = for e in 0..env_names.len() {
+                    if env_names[e] == ni { break .Some(e) }
+                } else { .None }
+                let .Some(ei) = ei_opt else { return .None }
+                if env_vars[ei].container_idx != 255u8 { return .None }
+                let .Some(ss) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, s, true) else { return .None }
+                num_ops.push(NumInstr { tag: NOP_MOV, a: env_vars[ei].slot, b: ss, src_pc: spc })
+                if sr {
+                    has_set_result = true
+                    num_ops.push(NumInstr { tag: NOP_SET_RESULT, a: env_vars[ei].slot, src_pc: spc })
+                }
+            }
+            .SetResult(s) => {
+                if cur_container[s.to_u64()] != 255u8 { return .None }
+                let .Some(ss) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, s, true) else { return .None }
+                has_set_result = true
+                num_ops.push(NumInstr { tag: NOP_SET_RESULT, a: ss, src_pc: spc })
+            }
+            .AddRR(d, a, b) => {
+                if !num_emit_rr(NOP_ADD_RR, d, a, b, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .AddRI(d, a, imm) => {
+                if !num_emit_ri(NOP_ADD_RI, d, a, imm, 0i32, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .AddI32RR(d, a, b) => {
+                if !num_emit_rr(NOP_ADD_I32_RR, d, a, b, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .AddI32RI(d, a, imm) => {
+                if !num_emit_ri(NOP_ADD_I32_RI, d, a, imm, 0i32, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .MulAddI32RI(d, a, k1, k2) => {
+                if !num_emit_ri(NOP_MUL_ADD_I32_RI, d, a, k1, k2, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .SubRR(d, a, b) => {
+                if !num_emit_rr(NOP_SUB_RR, d, a, b, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .SubRI(d, a, imm) => {
+                if !num_emit_ri(NOP_SUB_RI, d, a, imm, 0i32, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .MulRR(d, a, b) => {
+                if !num_emit_rr(NOP_MUL_RR, d, a, b, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .MulRI(d, a, imm) => {
+                if !num_emit_ri(NOP_MUL_RI, d, a, imm, 0i32, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .DivRR(d, a, b) => {
+                prefer_mixed = true
+                if !num_emit_rr(NOP_DIV_RR, d, a, b, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .RemRR(d, a, b) => {
+                prefer_mixed = true
+                if !num_emit_rr(NOP_REM_RR, d, a, b, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .BitAndRR(d, a, b) => {
+                if !num_emit_rr(NOP_BIT_AND_RR, d, a, b, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .BitAndRI(d, a, imm) => {
+                if !num_emit_ri(NOP_BIT_AND_RI, d, a, imm, 0i32, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .BitOrRR(d, a, b) => {
+                if !num_emit_rr(NOP_BIT_OR_RR, d, a, b, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .BitOrRI(d, a, imm) => {
+                if !num_emit_ri(NOP_BIT_OR_RI, d, a, imm, 0i32, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .BitXorRR(d, a, b) => {
+                if !num_emit_rr(NOP_BIT_XOR_RR, d, a, b, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .ShlRR(d, a, b) => {
+                if !num_emit_rr(NOP_SHL_RR, d, a, b, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .ShrRR(d, a, b) => {
+                if !num_emit_rr(NOP_SHR_RR, d, a, b, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .UshrRR(d, a, b) => {
+                if !num_emit_rr(NOP_USHR_RR, d, a, b, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .UshrRI(d, a, sh) => {
+                if !num_emit_ri(NOP_USHR_RI, d, a, sh.to_i32(), 0i32, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .NegR(d, a) => {
+                if !num_emit_ri(NOP_NEG_R, d, a, 0i32, 0i32, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .BitNotR(d, a) => {
+                if !num_emit_ri(NOP_BIT_NOT_R, d, a, 0i32, 0i32, idx_r, reg_container, mut cur_container, mut reg_to_slot, mut slot_regs, mut slot_is_input, mut num_ops, spc) { return .None }
+            }
+            .IncR(d) => {
+                if d == idx_r || reg_container[d.to_u64()] != 255u8 || cur_container[d.to_u64()] != 255u8 { return .None }
+                let .Some(sd) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, d, true) else { return .None }
+                num_ops.push(NumInstr { tag: NOP_INC_R, a: sd, src_pc: spc })
+            }
+            .DecR(d) => {
+                if d == idx_r || reg_container[d.to_u64()] != 255u8 || cur_container[d.to_u64()] != 255u8 { return .None }
+                let .Some(sd) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, d, true) else { return .None }
+                num_ops.push(NumInstr { tag: NOP_DEC_R, a: sd, src_pc: spc })
+            }
+            .GetElemR(d, obj_r, ir) => {
+                if d == idx_r || reg_container[d.to_u64()] != 255u8 || cur_container[ir.to_u64()] != 255u8 { return .None }
+                let cidx = cur_container[obj_r.to_u64()]
+                let .Some(si) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, ir, true) else { return .None }
+                cur_container[d.to_u64()] = 255u8
+                let .Some(sd) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, d, false) else { return .None }
+                if cidx < 4u8 {
+                    num_ops.push(NumInstr { tag: NOP_TA_GET, a: sd, b: cidx, c: si, src_pc: spc })
+                } else if cidx == 4u8 {
+                    num_ops.push(NumInstr { tag: NOP_ARR_GET, a: sd, c: si, src_pc: spc })
+                } else {
+                    return .None
+                }
+            }
+            .SetElemR(obj_r, ir, vr) => {
+                if cur_container[ir.to_u64()] != 255u8 || cur_container[vr.to_u64()] != 255u8 { return .None }
+                let cidx = cur_container[obj_r.to_u64()]
+                let .Some(si) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, ir, true) else { return .None }
+                let .Some(sv) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, vr, true) else { return .None }
+                if cidx < 4u8 {
+                    num_ops.push(NumInstr { tag: NOP_TA_SET, a: cidx, b: si, c: sv, src_pc: spc })
+                } else if cidx == 4u8 {
+                    num_ops.push(NumInstr { tag: NOP_ARR_SET, b: si, c: sv, src_pc: spc })
+                } else {
+                    return .None
+                }
+            }
+            .CallMethodR(d, recv_r, _, arg_base, _, _) => {
+                if d == idx_r || reg_container[d.to_u64()] != 255u8 || cur_container[recv_r.to_u64()] != 4u8 { return .None }
+                if cur_container[arg_base.to_u64()] != 255u8 { return .None }
+                let .Some(sv) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, arg_base, true) else { return .None }
+                cur_container[d.to_u64()] = 255u8
+                let .Some(sd) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, d, false) else { return .None }
+                num_ops.push(NumInstr { tag: NOP_ARR_PUSH, a: sd, c: sv, src_pc: spc })
+            }
+            _ => return .None
+        }
+    }
+
+    if num_ops.is_empty() { return .None }
+    // Ensure idx_r wasn't also classified as a container.
+    if reg_container[idx_r.to_u64()] != 255u8 { return .None }
+    let all_flush_mask: u64 = 1u64 << (idx_slot & 63u8).to_u64()
+    let lim_written = false
+    for op in num_ops {
+        if num_op_writes_slot_a(op.tag) {
+            all_flush_mask |= 1u64 << (op.a & 63u8).to_u64()
+            if op.a == lim_slot {
+                lim_written = true
+            }
+        }
+    }
+    let lim_invariant = lim_kind == 0u8 || (lim_kind == 1u8 && !lim_written)
+    let body_ops_count = (be - restart_pc) + 1u64
+    let _ = is_hoisted
+    .Some(NumProgram {
+        backedge_pc: be.to_u32()
+        body_start_pc: body_start.to_u32()
+        exit_pc: exit_pc.to_u32()
+        idx_slot
+        lim_kind
+        lim_slot
+        lim_imm
+        num_slots: slot_regs.len().to_u8()
+        slot_regs: move slot_regs
+        slot_is_input: move slot_is_input
+        ta_regs: move ta_regs
+        ta_writes: move ta_writes
+        has_arr
+        arr_reg
+        arr_has_push
+        push_ic
+        env_vars: move env_vars
+        container_temps: move container_temps
+        fconsts: move fconsts
+        ops: move num_ops
+        body_ops_count
+        hdr_ops_count
+        prefer_mixed
+        has_set_result
+        lim_invariant
+        all_flush_mask
+    })
+}
+
+priv fn num_emit_rr(
+    tag: u8,
+    d: u16,
+    a: u16,
+    b: u16,
+    idx_r: u16,
+    reg_container: Vec<u8>,
+    mut cur_container: Vec<u8>,
+    mut reg_to_slot: Vec<u16>,
+    mut slot_regs: Vec<u16>,
+    mut slot_is_input: Vec<bool>,
+    mut num_ops: Vec<NumInstr>,
+    spc: u32,
+) -> bool {
+    if d == idx_r || reg_container[d.to_u64()] != 255u8 || cur_container[a.to_u64()] != 255u8 || cur_container[b.to_u64()] != 255u8 {
+        return false
+    }
+    let .Some(sa) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, a, true) else { return false }
+    let .Some(sb) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, b, true) else { return false }
+    cur_container[d.to_u64()] = 255u8
+    let .Some(sd) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, d, false) else { return false }
+    num_ops.push(NumInstr { tag, a: sd, b: sa, c: sb, src_pc: spc })
+    true
+}
+
+priv fn num_emit_ri(
+    tag: u8,
+    d: u16,
+    a: u16,
+    imm0: i32,
+    imm1: i32,
+    idx_r: u16,
+    reg_container: Vec<u8>,
+    mut cur_container: Vec<u8>,
+    mut reg_to_slot: Vec<u16>,
+    mut slot_regs: Vec<u16>,
+    mut slot_is_input: Vec<bool>,
+    mut num_ops: Vec<NumInstr>,
+    spc: u32,
+) -> bool {
+    if d == idx_r || reg_container[d.to_u64()] != 255u8 || cur_container[a.to_u64()] != 255u8 {
+        return false
+    }
+    let .Some(sa) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, a, true) else { return false }
+    cur_container[d.to_u64()] = 255u8
+    let .Some(sd) = num_find_or_add_slot(mut reg_to_slot, mut slot_regs, mut slot_is_input, d, false) else { return false }
+    num_ops.push(NumInstr { tag, a: sd, b: sa, imm0, imm1, src_pc: spc })
+    true
+}
+
+// ============================================================================
+// Runtime Helpers: Arithmetic, Buffer Load/Store, and Inner Loops
+// ============================================================================
+
+@inline(always)
+priv fn num_i32_ok(v: i64) -> bool {
+    v >= -2147483648i64 && v <= 2147483647i64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn num_to_i32(v: i64) -> i32 {
+    std.u32.cast_signed((v & 0xFFFF_FFFFi64).to_u32())
+}
+
+@inline(always)
+priv fn num_slot_f64(vi: [i64], vf: [f64], vk: [u8], s: u64) -> f64 {
+    if vk[s] == NSLOT_I64 { vi[s].to_f64() } else { vf[s] }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn num_slot_i32(vi: [i64], vf: [f64], vk: [u8], s: u64) -> i32 {
+    if vk[s] == NSLOT_I64 { num_to_i32(vi[s]) } else { nan_f64_to_i32(vf[s]) }
+}
+
+@inline(always)
+priv fn num_slot_to_nan(vi: [i64], vf: [f64], vk: [u8], s: u64) -> NanVal {
+    if vk[s] == NSLOT_I64 {
+        NanVal.from_smi(num_to_i32(vi[s]))
+    } else {
+        NanVal.from_f64_raw(vf[s])
+    }
+}
+
+@inline(always)
+priv fn num_canonical_f64_bits(f: f64) -> u64 {
+    if std.f64.is_nan(f) { 0x7FF8_0000_0000_0000u64 } else { std.f64.to_bits(f) }
+}
+
+@inline(always)
+priv fn num_validate_ta(heap: Heap, v: NanVal, need_write: bool) -> Option<NumTaMeta> {
+    if !v.is_uint8_array() { return .None }
+    let uidx = v.raw.to_u32().to_u64()
+    if uidx >= heap.uint8_arrays.len() { return .None }
+    let ta = heap.uint8_arrays[uidx]
+    if !ta.alive || ta.is_auto_length { return .None }
+    let ktag: u8 = match ta.kind {
+        .Float64 => NTA_F64
+        .Int32 => NTA_I32
+        .Uint8 => NTA_U8
+        _ => return .None
+    }
+    let elem_sz: u64 = if ktag == NTA_F64 { 8u64 } else if ktag == NTA_I32 { 4u64 } else { 1u64 }
+    let bidx = ta.buffer.raw.to_u64()
+    if bidx >= heap.array_buffers.len() { return .None }
+    if !heap.array_buffers[bidx].alive || heap.array_buffers[bidx].detached { return .None }
+    if need_write && heap.array_buffers[bidx].immutable { return .None }
+    if ta.byte_offset + ta.length * elem_sz > heap.array_buffers[bidx].bytes.len() { return .None }
+    .Some(NumTaMeta { kind: ktag, buf_id: ta.buffer.raw, off: ta.byte_offset, len: ta.length, nan: v })
+}
+
+@inline(always)
+priv fn num_validate_plain_arr(heap: Heap, v: NanVal, has_exotic_arrays: bool) -> Option<u64> {
+    if !v.is_arr() || heap.array_proto_has_indices || has_exotic_arrays { return .None }
+    let aidx = v.raw.to_u32().to_u64()
+    if aidx >= heap.arrays.len()
+        || !heap.arrays[aidx].alive
+        || heap.arrays[aidx].extra_props.is_some()
+        || heap.arrays[aidx].custom_proto.is_some()
+        || heap.arrays[aidx].proto_proxy.is_some()
+        || heap.arrays[aidx].proto_val.is_some()
+        || heap.arrays[aidx].proto_is_null
+        || heap.arrays[aidx].virtual_len.is_some()
+        || heap.arrays[aidx].sparse.is_some()
+    {
+        return .None
+    }
+    .Some(aidx)
+}
+
+@inline(always)
+priv fn num_ta_read_i64(
+    ta: NumTaMeta,
+    bytes: [u8],
+    idx: i64,
+    mut out_i: i64,
+    mut out_f: f64,
+    mut out_kind: u8,
+) -> bool {
+    let iu = std.i64.cast_unsigned(idx)
+    if iu >= ta.len { return false }
+    if ta.kind == NTA_F64 {
+        let bits = std.bytes.load_u64_le(bytes, ta.off + iu * 8u64)
+        out_f = std.f64.from_bits(bits)
+        out_kind = NSLOT_F64
+        true
+    } else if ta.kind == NTA_I32 {
+        let raw = std.bytes.load_u32_le(bytes, ta.off + iu * 4u64)
+        out_i = std.u32.cast_signed(raw).to_i64()
+        out_kind = NSLOT_I64
+        true
+    } else if ta.kind == NTA_U8 {
+        out_i = bytes[ta.off + iu].to_i64()
+        out_kind = NSLOT_I64
+        true
+    } else {
+        false
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn num_ta_write_slot(
+    ta: NumTaMeta,
+    mut bytes: Vec<u8>,
+    idx: i64,
+    val_i: i64,
+    val_f: f64,
+    val_k: u8,
+) -> bool {
+    let iu = std.i64.cast_unsigned(idx)
+    if iu >= ta.len { return false }
+    if ta.kind == NTA_F64 {
+        let f = if val_k == NSLOT_I64 { val_i.to_f64() } else { val_f }
+        bytes.put_u64_le(ta.off + iu * 8u64, num_canonical_f64_bits(f))
+        true
+    } else if ta.kind == NTA_I32 {
+        let i32v = if val_k == NSLOT_I64 { num_to_i32(val_i) } else { nan_f64_to_i32(val_f) }
+        bytes.put_u32_le(ta.off + iu * 4u64, std.i32.cast_unsigned(i32v))
+        true
+    } else if ta.kind == NTA_U8 {
+        let i32v = if val_k == NSLOT_I64 { num_to_i32(val_i) } else { nan_f64_to_i32(val_f) }
+        bytes[ta.off + iu] = (i32v & 255i32).to_u8()
+        true
+    } else {
+        false
+    }
+}
+
+@inline(always)
+priv fn num_dispatch_ta_read(
+    ta_idx: u8,
+    tas: [NumTaMeta],
+    b0: Vec<u8>,
+    b1: Vec<u8>,
+    b2: Vec<u8>,
+    b3: Vec<u8>,
+    idx: i64,
+    mut out_i: i64,
+    mut out_f: f64,
+    mut out_kind: u8,
+) -> bool {
+    match ta_idx {
+        0u8 => num_ta_read_i64(tas[0], b0, idx, mut out_i, mut out_f, mut out_kind)
+        1u8 => num_ta_read_i64(tas[1], b1, idx, mut out_i, mut out_f, mut out_kind)
+        2u8 => num_ta_read_i64(tas[2], b2, idx, mut out_i, mut out_f, mut out_kind)
+        _ => num_ta_read_i64(tas[3], b3, idx, mut out_i, mut out_f, mut out_kind)
+    }
+}
+
+@inline(always)
+priv fn num_dispatch_ta_write(
+    ta_idx: u8,
+    tas: [NumTaMeta],
+    mut b0: Vec<u8>,
+    mut b1: Vec<u8>,
+    mut b2: Vec<u8>,
+    mut b3: Vec<u8>,
+    idx: i64,
+    val_i: i64,
+    val_f: f64,
+    val_k: u8,
+) -> bool {
+    match ta_idx {
+        0u8 => num_ta_write_slot(tas[0], mut b0, idx, val_i, val_f, val_k)
+        1u8 => num_ta_write_slot(tas[1], mut b1, idx, val_i, val_f, val_k)
+        2u8 => num_ta_write_slot(tas[2], mut b2, idx, val_i, val_f, val_k)
+        _ => num_ta_write_slot(tas[3], mut b3, idx, val_i, val_f, val_k)
+    }
+}
+
+/// Pure-i64 hot inner loop (zero per-slot kind checks).
+/// Returns `.Widen(op_idx)` on overflow/`-0`/non-smi so caller switches seamlessly
+/// to the mixed i64/f64 loop at the exact same micro-op.
+@overflow(wrap)
+priv fn num_loop_exec_i64(
+    prog: NumProgram,
+    ops: [NumInstr],
+    mut vi: [i64; 64],
+    tas: [NumTaMeta],
+    mut b0: Vec<u8>,
+    mut b1: Vec<u8>,
+    mut b2: Vec<u8>,
+    mut b3: Vec<u8>,
+    mut arr_items: Vec<NanVal>,
+    avail_fuel: u64,
+    mut res_val: NanVal,
+    mut res_dirty: bool,
+) -> NumStepStop {
+    let idx_s = (prog.idx_slot & 63u8).to_u64()
+    let lim_s = (prog.lim_slot & 63u8).to_u64()
+    let lim_kind = prog.lim_kind
+    let lim_imm_i64 = prog.lim_imm.to_i64()
+    let ops_len = ops.len
+    let iters_done: u64 = 0u64
+    let fast_inv = prog.lim_invariant
+    let inv_rem: u64 = 0u64
+    let inv_cap: u64 = 0u64
+    if fast_inv {
+        let lim_i = if lim_kind == 0u8 { lim_imm_i64 } else { vi[lim_s] }
+        if vi[idx_s] >= lim_i {
+            return .Finished(0u64)
+        }
+        inv_rem = (lim_i - vi[idx_s]).to_u64()
+        inv_cap = if inv_rem < avail_fuel { inv_rem } else { avail_fuel }
+    }
+
+    loop {
+        if fast_inv {
+            if iters_done >= inv_cap {
+                if iters_done >= inv_rem {
+                    return .Finished(iters_done)
+                }
+                return .Bail(prog.body_start_pc, iters_done, 0u64)
+            }
+        } else {
+            let lim: i64 = if lim_kind == 0u8 {
+                lim_imm_i64
+            } else if lim_kind == 1u8 {
+                vi[lim_s]
+            } else {
+                arr_items.len().to_i64()
+            }
+            if vi[idx_s] >= lim {
+                return .Finished(iters_done)
+            }
+            if iters_done >= avail_fuel {
+                return .Bail(prog.body_start_pc, iters_done, 0u64)
+            }
+        }
+        for k in 0u64..ops_len {
+            let op = ops[k]
+            let a = (op.a & 63u8).to_u64()
+            let b = (op.b & 63u8).to_u64()
+            let c = (op.c & 63u8).to_u64()
+            match op.tag {
+                1u8 => vi[a] = op.imm0.to_i64()
+                3u8 => vi[a] = vi[b]
+                4u8 => {
+                    let s = vi[b] + vi[c]
+                    if !num_i32_ok(s) { return .Widen(k, iters_done) }
+                    vi[a] = s
+                }
+                5u8 => {
+                    let s = vi[b] + op.imm0.to_i64()
+                    if !num_i32_ok(s) { return .Widen(k, iters_done) }
+                    vi[a] = s
+                }
+                6u8 => vi[a] = num_to_i32(vi[b] + vi[c]).to_i64()
+                7u8 => vi[a] = num_to_i32(vi[b] + op.imm0.to_i64()).to_i64()
+                8u8 => vi[a] = num_to_i32(vi[b] * op.imm0.to_i64() + op.imm1.to_i64()).to_i64()
+                9u8 => {
+                    let s = vi[b] - vi[c]
+                    if !num_i32_ok(s) { return .Widen(k, iters_done) }
+                    vi[a] = s
+                }
+                10u8 => {
+                    let s = vi[b] - op.imm0.to_i64()
+                    if !num_i32_ok(s) { return .Widen(k, iters_done) }
+                    vi[a] = s
+                }
+                11u8 => {
+                    let va = vi[b]
+                    let vb = vi[c]
+                    if (va == 0i64 && vb < 0i64) || (vb == 0i64 && va < 0i64) { return .Widen(k, iters_done) }
+                    let p = va * vb
+                    if !num_i32_ok(p) { return .Widen(k, iters_done) }
+                    vi[a] = p
+                }
+                12u8 => {
+                    let va = vi[b]
+                    let vb = op.imm0.to_i64()
+                    if (va == 0i64 && vb < 0i64) || (vb == 0i64 && va < 0i64) { return .Widen(k, iters_done) }
+                    let p = va * vb
+                    if !num_i32_ok(p) { return .Widen(k, iters_done) }
+                    vi[a] = p
+                }
+                15u8 => vi[a] = (num_to_i32(vi[b]) & num_to_i32(vi[c])).to_i64()
+                16u8 => vi[a] = (num_to_i32(vi[b]) & op.imm0).to_i64()
+                17u8 => vi[a] = (num_to_i32(vi[b]) | num_to_i32(vi[c])).to_i64()
+                18u8 => vi[a] = (num_to_i32(vi[b]) | op.imm0).to_i64()
+                19u8 => vi[a] = (num_to_i32(vi[b]) ^ num_to_i32(vi[c])).to_i64()
+                20u8 => {
+                    let sh = std.i32.cast_unsigned(num_to_i32(vi[c])) & 31u32
+                    vi[a] = std.u32.cast_signed(std.i32.cast_unsigned(num_to_i32(vi[b])) << sh).to_i64()
+                }
+                21u8 => {
+                    let sh = (std.i32.cast_unsigned(num_to_i32(vi[c])) & 31u32).to_i32()
+                    vi[a] = (num_to_i32(vi[b]) >> sh).to_i64()
+                }
+                22u8 => {
+                    let sh = std.i32.cast_unsigned(num_to_i32(vi[c])) & 31u32
+                    let u = std.i32.cast_unsigned(num_to_i32(vi[b])) >> sh
+                    if u > 0x7FFF_FFFFu32 { return .Widen(k, iters_done) }
+                    vi[a] = u.to_i64()
+                }
+                23u8 => {
+                    let u = std.i32.cast_unsigned(num_to_i32(vi[b])) >> (op.imm0.to_u32() & 31u32)
+                    if u > 0x7FFF_FFFFu32 { return .Widen(k, iters_done) }
+                    vi[a] = u.to_i64()
+                }
+                24u8 => {
+                    let va = vi[b]
+                    if va == 0i64 || va == -2147483648i64 { return .Widen(k, iters_done) }
+                    vi[a] = -va
+                }
+                25u8 => vi[a] = (~num_to_i32(vi[b])).to_i64()
+                26u8 => {
+                    let s = vi[a] + 1i64
+                    if !num_i32_ok(s) { return .Widen(k, iters_done) }
+                    vi[a] = s
+                }
+                27u8 => {
+                    let s = vi[a] - 1i64
+                    if !num_i32_ok(s) { return .Widen(k, iters_done) }
+                    vi[a] = s
+                }
+                28u8 => {
+                    let oi: i64 = 0i64
+                    let of: f64 = 0.0
+                    let ok: u8 = NSLOT_I64
+                    if !num_dispatch_ta_read(op.b, tas, b0, b1, b2, b3, vi[c], mut oi, mut of, mut ok) {
+                        return .Bail(op.src_pc, iters_done, k)
+                    }
+                    if ok != NSLOT_I64 { return .Widen(k, iters_done) }
+                    vi[a] = oi
+                }
+                29u8 => {
+                    if !num_dispatch_ta_write(op.a, tas, mut b0, mut b1, mut b2, mut b3, vi[b], vi[c], 0.0, NSLOT_I64) {
+                        return .Bail(op.src_pc, iters_done, k)
+                    }
+                }
+                30u8 => {
+                    let idx = vi[c]
+                    if idx < 0i64 || idx.to_u64() >= arr_items.len() { return .Bail(op.src_pc, iters_done, k) }
+                    let nv = arr_items[idx.to_u64()]
+                    if nv.is_smi() {
+                        vi[a] = nv.as_smi().to_i64()
+                    } else if nv.is_f64() {
+                        return .Widen(k, iters_done)
+                    } else {
+                        return .Bail(op.src_pc, iters_done, k)
+                    }
+                }
+                31u8 => {
+                    let idx = vi[b]
+                    if idx < 0i64 || idx.to_u64() >= arr_items.len() { return .Bail(op.src_pc, iters_done, k) }
+                    arr_items[idx.to_u64()] = NanVal.from_smi(num_to_i32(vi[c]))
+                }
+                32u8 => {
+                    arr_items.push(NanVal.from_smi(num_to_i32(vi[c])))
+                    let nlen = arr_items.len()
+                    if nlen > 2147483647u64 { return .Widen(k, iters_done) }
+                    vi[a] = nlen.to_i64()
+                }
+                33u8 => {
+                    res_val = NanVal.from_smi(num_to_i32(vi[a]))
+                    res_dirty = true
+                }
+                _ => return .Widen(k, iters_done)
+            }
+        }
+        iters_done += 1u64
+        if fast_inv {
+            vi[idx_s] += 1i64
+        } else {
+            let next_i = vi[idx_s] + 1i64
+            if !num_i32_ok(next_i) {
+                return .Bail(prog.backedge_pc, iters_done, ops_len)
+            }
+            vi[idx_s] = next_i
+        }
+    }
+}
+
+/// Mixed `i64`/`f64` inner loop with adaptive per-slot widening and exact-PC bailout.
+@overflow(wrap)
+priv fn num_loop_exec_mixed(
+    prog: NumProgram,
+    ops: [NumInstr],
+    fconsts: [f64],
+    start_op: u64,
+    start_iters: u64,
+    mut vi: [i64; 64],
+    mut vf: [f64; 64],
+    mut vk: [u8; 64],
+    tas: [NumTaMeta],
+    mut b0: Vec<u8>,
+    mut b1: Vec<u8>,
+    mut b2: Vec<u8>,
+    mut b3: Vec<u8>,
+    mut arr_items: Vec<NanVal>,
+    avail_fuel: u64,
+    mut res_val: NanVal,
+    mut res_dirty: bool,
+) -> NumStepStop {
+    let idx_s = (prog.idx_slot & 63u8).to_u64()
+    let lim_s = (prog.lim_slot & 63u8).to_u64()
+    let lim_kind = prog.lim_kind
+    let lim_imm_f = prog.lim_imm.to_f64()
+    let ops_len = ops.len
+    let first_k = start_op
+    let iters_done = start_iters
+    let fast_inv = prog.lim_invariant
+        && first_k == 0u64
+        && vk[idx_s] == NSLOT_I64
+        && (lim_kind == 0u8 || vk[lim_s] == NSLOT_I64)
+    let inv_rem: u64 = 0u64
+    let inv_cap: u64 = 0u64
+    if fast_inv {
+        let lim_i = if lim_kind == 0u8 { prog.lim_imm.to_i64() } else { vi[lim_s] }
+        if vi[idx_s] >= lim_i {
+            return .Finished(iters_done)
+        }
+        inv_rem = iters_done + (lim_i - vi[idx_s]).to_u64()
+        inv_cap = if inv_rem < avail_fuel { inv_rem } else { avail_fuel }
+    }
+
+    loop {
+        if first_k == 0u64 {
+            if fast_inv {
+                if iters_done >= inv_cap {
+                    if iters_done >= inv_rem {
+                        return .Finished(iters_done)
+                    }
+                    return .Bail(prog.body_start_pc, iters_done, 0u64)
+                }
+            } else {
+                let idx_f = num_slot_f64(vi, vf, vk, idx_s)
+                let lim_f: f64 = if lim_kind == 0u8 {
+                    lim_imm_f
+                } else if lim_kind == 1u8 {
+                    num_slot_f64(vi, vf, vk, lim_s)
+                } else {
+                    arr_items.len().to_f64()
+                }
+                if !(idx_f < lim_f) {
+                    return .Finished(iters_done)
+                }
+                if iters_done >= avail_fuel {
+                    return .Bail(prog.body_start_pc, iters_done, 0u64)
+                }
+            }
+        }
+        let k = first_k
+        first_k = 0u64
+        while k < ops_len {
+            let op = ops[k]
+            let a = (op.a & 63u8).to_u64()
+            let b = (op.b & 63u8).to_u64()
+            let c = (op.c & 63u8).to_u64()
+            match op.tag {
+                1u8 => { vi[a] = op.imm0.to_i64(); vk[a] = NSLOT_I64 }
+                2u8 => { vf[a] = fconsts[op.imm0.to_u64()]; vk[a] = NSLOT_F64 }
+                3u8 => { vi[a] = vi[b]; vf[a] = vf[b]; vk[a] = vk[b] }
+                4u8 => {
+                    if vk[b] == NSLOT_I64 && vk[c] == NSLOT_I64 {
+                        let s = vi[b] + vi[c]
+                        if num_i32_ok(s) { vi[a] = s; vk[a] = NSLOT_I64 }
+                        else { vf[a] = s.to_f64(); vk[a] = NSLOT_F64 }
+                    } else {
+                        vf[a] = num_slot_f64(vi, vf, vk, b) + num_slot_f64(vi, vf, vk, c)
+                        vk[a] = NSLOT_F64
+                    }
+                }
+                5u8 => {
+                    if vk[b] == NSLOT_I64 {
+                        let s = vi[b] + op.imm0.to_i64()
+                        if num_i32_ok(s) { vi[a] = s; vk[a] = NSLOT_I64 }
+                        else { vf[a] = s.to_f64(); vk[a] = NSLOT_F64 }
+                    } else {
+                        vf[a] = vf[b] + op.imm0.to_f64()
+                        vk[a] = NSLOT_F64
+                    }
+                }
+                6u8 => {
+                    if vk[b] == NSLOT_I64 && vk[c] == NSLOT_I64 {
+                        vi[a] = num_to_i32(vi[b] + vi[c]).to_i64()
+                    } else {
+                        vi[a] = nan_f64_to_i32(num_slot_f64(vi, vf, vk, b) + num_slot_f64(vi, vf, vk, c)).to_i64()
+                    }
+                    vk[a] = NSLOT_I64
+                }
+                7u8 => {
+                    if vk[b] == NSLOT_I64 {
+                        vi[a] = num_to_i32(vi[b] + op.imm0.to_i64()).to_i64()
+                    } else {
+                        vi[a] = nan_f64_to_i32(vf[b] + op.imm0.to_f64()).to_i64()
+                    }
+                    vk[a] = NSLOT_I64
+                }
+                8u8 => {
+                    if vk[b] == NSLOT_I64 {
+                        vi[a] = num_to_i32(vi[b] * op.imm0.to_i64() + op.imm1.to_i64()).to_i64()
+                    } else {
+                        vi[a] = nan_f64_to_i32(vf[b] * op.imm0.to_f64() + op.imm1.to_f64()).to_i64()
+                    }
+                    vk[a] = NSLOT_I64
+                }
+                9u8 => {
+                    if vk[b] == NSLOT_I64 && vk[c] == NSLOT_I64 {
+                        let s = vi[b] - vi[c]
+                        if num_i32_ok(s) { vi[a] = s; vk[a] = NSLOT_I64 }
+                        else { vf[a] = s.to_f64(); vk[a] = NSLOT_F64 }
+                    } else {
+                        vf[a] = num_slot_f64(vi, vf, vk, b) - num_slot_f64(vi, vf, vk, c)
+                        vk[a] = NSLOT_F64
+                    }
+                }
+                10u8 => {
+                    if vk[b] == NSLOT_I64 {
+                        let s = vi[b] - op.imm0.to_i64()
+                        if num_i32_ok(s) { vi[a] = s; vk[a] = NSLOT_I64 }
+                        else { vf[a] = s.to_f64(); vk[a] = NSLOT_F64 }
+                    } else {
+                        vf[a] = vf[b] - op.imm0.to_f64()
+                        vk[a] = NSLOT_F64
+                    }
+                }
+                11u8 => {
+                    if vk[b] == NSLOT_I64 && vk[c] == NSLOT_I64 {
+                        let va = vi[b]
+                        let vb = vi[c]
+                        let p = va * vb
+                        if p == 0i64 && (va < 0i64 || vb < 0i64) {
+                            vf[a] = -0.0
+                            vk[a] = NSLOT_F64
+                        } else if num_i32_ok(p) {
+                            vi[a] = p
+                            vk[a] = NSLOT_I64
+                        } else {
+                            vf[a] = p.to_f64()
+                            vk[a] = NSLOT_F64
+                        }
+                    } else {
+                        vf[a] = num_slot_f64(vi, vf, vk, b) * num_slot_f64(vi, vf, vk, c)
+                        vk[a] = NSLOT_F64
+                    }
+                }
+                12u8 => {
+                    if vk[b] == NSLOT_I64 {
+                        let va = vi[b]
+                        let vb = op.imm0.to_i64()
+                        let p = va * vb
+                        if p == 0i64 && (va < 0i64 || vb < 0i64) {
+                            vf[a] = -0.0
+                            vk[a] = NSLOT_F64
+                        } else if num_i32_ok(p) {
+                            vi[a] = p
+                            vk[a] = NSLOT_I64
+                        } else {
+                            vf[a] = p.to_f64()
+                            vk[a] = NSLOT_F64
+                        }
+                    } else {
+                        vf[a] = vf[b] * op.imm0.to_f64()
+                        vk[a] = NSLOT_F64
+                    }
+                }
+                13u8 => {
+                    vf[a] = num_slot_f64(vi, vf, vk, b) / num_slot_f64(vi, vf, vk, c)
+                    vk[a] = NSLOT_F64
+                }
+                14u8 => {
+                    if vk[b] == NSLOT_I64 && vk[c] == NSLOT_I64 && vi[b] >= 0i64 && vi[c] > 0i64 {
+                        vi[a] = vi[b] % vi[c]
+                        vk[a] = NSLOT_I64
+                    } else {
+                        vf[a] = num_slot_f64(vi, vf, vk, b) % num_slot_f64(vi, vf, vk, c)
+                        vk[a] = NSLOT_F64
+                    }
+                }
+                15u8 => { vi[a] = (num_slot_i32(vi, vf, vk, b) & num_slot_i32(vi, vf, vk, c)).to_i64(); vk[a] = NSLOT_I64 }
+                16u8 => { vi[a] = (num_slot_i32(vi, vf, vk, b) & op.imm0).to_i64(); vk[a] = NSLOT_I64 }
+                17u8 => { vi[a] = (num_slot_i32(vi, vf, vk, b) | num_slot_i32(vi, vf, vk, c)).to_i64(); vk[a] = NSLOT_I64 }
+                18u8 => { vi[a] = (num_slot_i32(vi, vf, vk, b) | op.imm0).to_i64(); vk[a] = NSLOT_I64 }
+                19u8 => { vi[a] = (num_slot_i32(vi, vf, vk, b) ^ num_slot_i32(vi, vf, vk, c)).to_i64(); vk[a] = NSLOT_I64 }
+                20u8 => {
+                    let sh = std.i32.cast_unsigned(num_slot_i32(vi, vf, vk, c)) & 31u32
+                    vi[a] = std.u32.cast_signed(std.i32.cast_unsigned(num_slot_i32(vi, vf, vk, b)) << sh).to_i64()
+                    vk[a] = NSLOT_I64
+                }
+                21u8 => {
+                    let sh = (std.i32.cast_unsigned(num_slot_i32(vi, vf, vk, c)) & 31u32).to_i32()
+                    vi[a] = (num_slot_i32(vi, vf, vk, b) >> sh).to_i64()
+                    vk[a] = NSLOT_I64
+                }
+                22u8 => {
+                    let sh = std.i32.cast_unsigned(num_slot_i32(vi, vf, vk, c)) & 31u32
+                    let u = std.i32.cast_unsigned(num_slot_i32(vi, vf, vk, b)) >> sh
+                    if u <= 0x7FFF_FFFFu32 { vi[a] = u.to_i64(); vk[a] = NSLOT_I64 }
+                    else { vf[a] = u.to_f64(); vk[a] = NSLOT_F64 }
+                }
+                23u8 => {
+                    let u = std.i32.cast_unsigned(num_slot_i32(vi, vf, vk, b)) >> (op.imm0.to_u32() & 31u32)
+                    if u <= 0x7FFF_FFFFu32 { vi[a] = u.to_i64(); vk[a] = NSLOT_I64 }
+                    else { vf[a] = u.to_f64(); vk[a] = NSLOT_F64 }
+                }
+                24u8 => {
+                    if vk[b] == NSLOT_I64 && vi[b] != 0i64 && vi[b] != -2147483648i64 {
+                        vi[a] = -vi[b]
+                        vk[a] = NSLOT_I64
+                    } else {
+                        vf[a] = -num_slot_f64(vi, vf, vk, b)
+                        vk[a] = NSLOT_F64
+                    }
+                }
+                25u8 => { vi[a] = (~num_slot_i32(vi, vf, vk, b)).to_i64(); vk[a] = NSLOT_I64 }
+                26u8 => {
+                    if vk[a] == NSLOT_I64 && vi[a] < 2147483647i64 {
+                        vi[a] += 1i64
+                    } else {
+                        vf[a] = num_slot_f64(vi, vf, vk, a) + 1.0
+                        vk[a] = NSLOT_F64
+                    }
+                }
+                27u8 => {
+                    if vk[a] == NSLOT_I64 && vi[a] > -2147483648i64 {
+                        vi[a] -= 1i64
+                    } else {
+                        vf[a] = num_slot_f64(vi, vf, vk, a) - 1.0
+                        vk[a] = NSLOT_F64
+                    }
+                }
+                28u8 => {
+                    if vk[c] != NSLOT_I64 { return .Bail(op.src_pc, iters_done, k) }
+                    let oi: i64 = 0i64
+                    let of: f64 = 0.0
+                    let ok: u8 = NSLOT_I64
+                    if !num_dispatch_ta_read(op.b, tas, b0, b1, b2, b3, vi[c], mut oi, mut of, mut ok) {
+                        return .Bail(op.src_pc, iters_done, k)
+                    }
+                    vi[a] = oi
+                    vf[a] = of
+                    vk[a] = ok
+                }
+                29u8 => {
+                    if vk[b] != NSLOT_I64 { return .Bail(op.src_pc, iters_done, k) }
+                    if !num_dispatch_ta_write(op.a, tas, mut b0, mut b1, mut b2, mut b3, vi[b], vi[c], vf[c], vk[c]) {
+                        return .Bail(op.src_pc, iters_done, k)
+                    }
+                }
+                30u8 => {
+                    if vk[c] != NSLOT_I64 { return .Bail(op.src_pc, iters_done, k) }
+                    let idx = vi[c]
+                    if idx < 0i64 || idx.to_u64() >= arr_items.len() { return .Bail(op.src_pc, iters_done, k) }
+                    let nv = arr_items[idx.to_u64()]
+                    if nv.is_smi() {
+                        vi[a] = nv.as_smi().to_i64()
+                        vk[a] = NSLOT_I64
+                    } else if nv.is_f64() {
+                        vf[a] = nv.as_f64()
+                        vk[a] = NSLOT_F64
+                    } else {
+                        return .Bail(op.src_pc, iters_done, k)
+                    }
+                }
+                31u8 => {
+                    if vk[b] != NSLOT_I64 { return .Bail(op.src_pc, iters_done, k) }
+                    let idx = vi[b]
+                    if idx < 0i64 || idx.to_u64() >= arr_items.len() { return .Bail(op.src_pc, iters_done, k) }
+                    arr_items[idx.to_u64()] = num_slot_to_nan(vi, vf, vk, c)
+                }
+                32u8 => {
+                    arr_items.push(num_slot_to_nan(vi, vf, vk, c))
+                    let nlen = arr_items.len()
+                    if nlen <= 2147483647u64 {
+                        vi[a] = nlen.to_i64()
+                        vk[a] = NSLOT_I64
+                    } else {
+                        vf[a] = nlen.to_f64()
+                        vk[a] = NSLOT_F64
+                    }
+                }
+                33u8 => {
+                    res_val = num_slot_to_nan(vi, vf, vk, a)
+                    res_dirty = true
+                }
+                _ => return .Bail(op.src_pc, iters_done, k)
+            }
+            k += 1u64
+        }
+        iters_done += 1u64
+        if fast_inv {
+            vi[idx_s] += 1i64
+        } else if vk[idx_s] == NSLOT_I64 && vi[idx_s] < 2147483647i64 {
+            vi[idx_s] += 1i64
+        } else {
+            vf[idx_s] = num_slot_f64(vi, vf, vk, idx_s) + 1.0
+            vk[idx_s] = NSLOT_F64
+        }
+    }
+}
+
+priv fn num_op_writes_slot_a(tag: u8) -> bool {
+    tag != NOP_TA_SET && tag != NOP_ARR_SET && tag != NOP_SET_RESULT
+}
+
+/// Single-exit wrapper executing a `NumProgram` with `std.mem.take`-borrowed
+/// TypedArray & dense Array buffers and exact-PC bailout back to `exec_reg_lite`.
+@inline(never)
+pub fn run_num_loop(
+    prog: NumProgram,
+    ics: [IcEntry],
+    mut heap: Heap,
+    mut regs: [NanVal],
+    bp: u64,
+    cur_env: EnvId,
+    array_proto: ObjId,
+    has_exotic_arrays: bool,
+    ins_in: u64,
+    max_ins: u64,
+    result_slot_in: NanVal,
+) -> NumLoopYield {
+    let vi: [i64; 64] = [0i64; 64]
+    let vf: [f64; 64] = [0.0; 64]
+    let vk: [u8; 64] = [NSLOT_I64; 64]
+    let all_smi = !prog.prefer_mixed
+
+    // 1. Validate & load Env vars via warmed ICs.
+    let n_env = prog.env_vars.len()
+    let env_res: [NumEnvResolved; 16] = [NumEnvResolved {}; 16]
+    if n_env > 16u64 { return .Skipped }
+    let env_container_nans: [NanVal; 5] = [NAN_UNDEF; 5]
+    for e in 0u64..n_env {
+        let ev = prog.env_vars[e]
+        let ic_u = if ev.is_written { ev.write_ic.to_u64() } else { ev.read_ic.to_u64() }
+        if ic_u >= ics.len { return .Skipped }
+        let ic = ics[ic_u]
+        if ic.target0 != cur_env.raw || ic.epoch != heap.env_epoch { return .Skipped }
+        let oidx = ic.shape0.to_u64()
+        let sidx = ic.slot0.to_u64()
+        if oidx >= heap.envs.len() || !heap.envs[oidx].alive { return .Skipped }
+        let vals = heap.envs[oidx].bindings.values_view()
+        if sidx >= vals.len { return .Skipped }
+        let v = vals[sidx]
+        if v.is_uninit() { return .Skipped }
+        env_res[e] = NumEnvResolved { owner_idx: oidx, slot_idx: sidx, valid: true }
+        if ev.container_idx < 5u8 {
+            env_container_nans[ev.container_idx.to_u64()] = v
+        } else {
+            let su = (ev.slot & 63u8).to_u64()
+            if v.is_smi() {
+                vi[su] = v.as_smi().to_i64()
+                vk[su] = NSLOT_I64
+            } else if v.is_f64() {
+                vf[su] = v.as_f64()
+                vk[su] = NSLOT_F64
+                all_smi = false
+            } else {
+                return .Skipped
+            }
+        }
+    }
+
+    // 2. Validate & load input register slots.
+    let n_slots = prog.num_slots.to_u64()
+    for s in 0u64..n_slots {
+        let r = prog.slot_regs[s]
+        if r != NUM_LOOP_NONE && prog.slot_is_input[s] {
+            let v = regs[bp + r.to_u64()]
+            if v.is_smi() {
+                vi[s] = v.as_smi().to_i64()
+                vk[s] = NSLOT_I64
+            } else if v.is_f64() {
+                vf[s] = v.as_f64()
+                vk[s] = NSLOT_F64
+                all_smi = false
+            } else {
+                return .Skipped
+            }
+        }
+    }
+
+    // 3. Validate TypedArray bindings & reject duplicate/aliased BufferIds.
+    let n_tas = prog.ta_regs.len()
+    let tas: [NumTaMeta; 4] = [NumTaMeta {}; 4]
+    for t in 0u64..n_tas {
+        let tr = prog.ta_regs[t]
+        let tv = if tr != NUM_LOOP_NONE { regs[bp + tr.to_u64()] } else { env_container_nans[t] }
+        let .Some(meta) = num_validate_ta(heap, tv, prog.ta_writes[t]) else { return .Skipped }
+        for prev in 0u64..t {
+            if tas[prev].buf_id == meta.buf_id { return .Skipped }
+        }
+        if meta.kind == NTA_F64 { all_smi = false }
+        tas[t] = meta
+    }
+
+    // 4. Validate optional dense JS Array binding & push IC.
+    let arr_idx: u64 = 0u64
+    let arr_nan: NanVal = NAN_UNDEF
+    if prog.has_arr {
+        arr_nan = if prog.arr_reg != NUM_LOOP_NONE { regs[bp + prog.arr_reg.to_u64()] } else { env_container_nans[4] }
+        let .Some(aidx) = num_validate_plain_arr(heap, arr_nan, has_exotic_arrays) else { return .Skipped }
+        arr_idx = aidx
+        if prog.arr_has_push {
+            let pic = prog.push_ic.to_u64()
+            if pic >= ics.len { return .Skipped }
+            let ic = ics[pic]
+            if ic.kind != IC_KIND_NATIVE_CALL
+                || ic.shape0 != array_proto.raw
+                || ic.slot0 != NAT_ARRAY_PUSH
+                || ic.epoch != heap.proto_epoch
+            {
+                return .Skipped
+            }
+        }
+    }
+
+    // 5. Borrow backing storage via `std.mem.take` (NO early returns below this line!).
+    let b0: Vec<u8> = if n_tas > 0u64 { std.mem.take(mut heap.array_buffers[tas[0].buf_id.to_u64()].bytes) } else { [] }
+    let b1: Vec<u8> = if n_tas > 1u64 { std.mem.take(mut heap.array_buffers[tas[1].buf_id.to_u64()].bytes) } else { [] }
+    let b2: Vec<u8> = if n_tas > 2u64 { std.mem.take(mut heap.array_buffers[tas[2].buf_id.to_u64()].bytes) } else { [] }
+    let b3: Vec<u8> = if n_tas > 3u64 { std.mem.take(mut heap.array_buffers[tas[3].buf_id.to_u64()].bytes) } else { [] }
+    let arr_items: Vec<NanVal> = if prog.has_arr { std.mem.take(mut heap.arrays[arr_idx].items) } else { [] }
+
+    // Pre-reserve dense Array capacity once for push loops (bounded cap).
+    if prog.has_arr && prog.arr_has_push && prog.lim_kind == 0u8 {
+        let idx_s = (prog.idx_slot & 63u8).to_u64()
+        let cur_i = vi[idx_s]
+        let lim_i = prog.lim_imm.to_i64()
+        if lim_i > cur_i {
+            let rem = (lim_i - cur_i).to_u64()
+            let cap_hint = if rem < 4096u64 { rem } else { 4096u64 }
+            arr_items.reserve(cap_hint)
+        }
+    }
+
+    let avail_fuel: u64 = if max_ins >= ins_in && prog.body_ops_count > 0u64 {
+        (max_ins - ins_in) / prog.body_ops_count
+    } else {
+        0u64
+    }
+    let res_val = result_slot_in
+    let res_dirty = false
+
+    let stop: NumStepStop = if all_smi {
+        let s1 = num_loop_exec_i64(prog, prog.ops, mut vi, tas, mut b0, mut b1, mut b2, mut b3, mut arr_items, avail_fuel, mut res_val, mut res_dirty)
+        match s1 {
+            .Widen(wop, wi) => {
+                for s in 0u64..n_slots {
+                    vf[s] = vi[s].to_f64()
+                    vk[s] = NSLOT_I64
+                }
+                num_loop_exec_mixed(prog, prog.ops, prog.fconsts, wop, wi, mut vi, mut vf, mut vk, tas, mut b0, mut b1, mut b2, mut b3, mut arr_items, avail_fuel, mut res_val, mut res_dirty)
+            }
+            other => other
+        }
+    } else {
+        num_loop_exec_mixed(prog, prog.ops, prog.fconsts, 0u64, 0u64, mut vi, mut vf, mut vk, tas, mut b0, mut b1, mut b2, mut b3, mut arr_items, avail_fuel, mut res_val, mut res_dirty)
+    }
+
+    // 6. Unconditional single-exit restore of all borrowed buffers & dense array.
+    if n_tas > 0u64 { heap.array_buffers[tas[0].buf_id.to_u64()].bytes = move b0 }
+    if n_tas > 1u64 { heap.array_buffers[tas[1].buf_id.to_u64()].bytes = move b1 }
+    if n_tas > 2u64 { heap.array_buffers[tas[2].buf_id.to_u64()].bytes = move b2 }
+    if n_tas > 3u64 { heap.array_buffers[tas[3].buf_id.to_u64()].bytes = move b3 }
+    if prog.has_arr { heap.arrays[arr_idx].items = move arr_items }
+
+    // 7. Compute exact bitmask of slots written during execution, then flush only those.
+    let (iters_done, bail_k): (u64, u64) = match stop {
+        .Finished(it) => (it, 0u64)
+        .Bail(_, it, bk) => (it, bk)
+        .Widen(bk, it) => (it, bk)
+    }
+    let ins = ins_in + iters_done * prog.body_ops_count + (if stop is .Finished(_) { prog.hdr_ops_count } else { 0u64 })
+    let flush_mask: u64 = 0u64
+    if iters_done > 0u64 {
+        flush_mask = prog.all_flush_mask
+    } else if bail_k > 0u64 {
+        let lim_k = if bail_k < prog.ops.len() { bail_k } else { prog.ops.len() }
+        for k in 0u64..lim_k {
+            let op = prog.ops[k]
+            if num_op_writes_slot_a(op.tag) {
+                flush_mask |= 1u64 << (op.a & 63u8).to_u64()
+            }
+        }
+    }
+    for s in 0u64..n_slots {
+        let r = prog.slot_regs[s]
+        if r != NUM_LOOP_NONE && (flush_mask & (1u64 << s)) != 0u64 {
+            regs[bp + r.to_u64()] = num_slot_to_nan(vi, vf, vk, s)
+        }
+    }
+    if iters_done > 0u64 || bail_k > 0u64 {
+        for ct in prog.container_temps {
+            let c_nan = if ct.container_idx < 4u8 { tas[ct.container_idx.to_u64()].nan } else { arr_nan }
+            regs[bp + ct.reg.to_u64()] = c_nan
+        }
+    }
+    for e in 0u64..n_env {
+        let ev = prog.env_vars[e]
+        if ev.is_written && ev.container_idx == 255u8 && env_res[e].valid {
+            let su = (ev.slot & 63u8).to_u64()
+            if (flush_mask & (1u64 << su)) != 0u64 {
+                let vals = heap.envs[env_res[e].owner_idx].bindings.values_view_mut()
+                vals[env_res[e].slot_idx] = num_slot_to_nan(vi, vf, vk, su)
+            }
+        }
+    }
+
+    let final_res = if res_dirty { res_val } else { result_slot_in }
+    match stop {
+        .Finished(_) => .Done(prog.exit_pc.to_u64(), ins, final_res)
+        .Bail(bpc, _, _) => .Bail(bpc.to_u64(), ins, final_res)
+        .Widen(_, _) => .Bail(prog.body_start_pc.to_u64(), ins, final_res)
+    }
+}
