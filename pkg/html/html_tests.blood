@@ -2256,7 +2256,11 @@ priv fn dump_h5_node(dom: Arena, id: NodeId, depth: u64, mut out: std.bytes.Byte
         }
         .Comment(c) => {
             push_h5_indent(mut out, depth)
-            out.push_str("<!-- ${c} -->\n")
+            if node.pi_target is .Some(t) {
+                out.push_str("<?${t} ${c}?>\n")
+            } else {
+                out.push_str("<!-- ${c} -->\n")
+            }
         }
         .Text(t) => {
             push_h5_indent(mut out, depth)
@@ -2289,12 +2293,14 @@ priv fn to_h5_tree(src: str) -> str {
 }
 
 test "matches html5lib tests1.dat bogus end tags, processing instructions, rawtext EOF, and frameset modes" {
-    // 6 bogus end tag / processing instruction / markup declaration EOF cases
+    // 6 bogus end tag / processing instruction / markup declaration EOF cases (WHATWG PR #12118)
     assert to_h5_tree("</")
         == "| <html>\n|   <head>\n|   <body>\n|     \"</\"\n"
     assert to_h5_tree("</#")
         == "| <!-- # -->\n| <html>\n|   <head>\n|   <body>\n"
     assert to_h5_tree("<?")
+        == "| <html>\n|   <head>\n|   <body>\n"
+    assert to_h5_tree("<?>")
         == "| <!-- ? -->\n| <html>\n|   <head>\n|   <body>\n"
     assert to_h5_tree("<?#")
         == "| <!-- ?# -->\n| <html>\n|   <head>\n|   <body>\n"
@@ -3066,4 +3072,602 @@ pub fn bench_html_stream_chunks_100kb(mut b: std.perf.Bencher) -> u64 {
         acc = acc.wrapping_add(dom.len())
     }
     acc
+}
+
+// =========================================================================
+// Sprint 21: ParseSession, Start-Tag DSD, document.write, PI & XML Helpers
+// =========================================================================
+
+priv fn drive_session_default(mut session: ParseSession, mut dom: Arena) -> (u64, u64) {
+    let ce_yields: u64 = 0
+    let script_yields: u64 = 0
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        let step = session.step(mut dom)
+        let _ = session.take_effects()
+        match step {
+            .NeedElement(_) => {
+                ce_yields += 1
+                session.resolve_element(.Uncustomized)
+            }
+            .RunScript(_) => {
+                script_yields += 1
+            }
+            .StepBudgetReached => {}
+            .NeedMoreInput | .Done | .Aborted => break
+        }
+    }
+    (ce_yields, script_yields)
+}
+
+test "ParseSession driven to completion matches html.parse node-for-node on complex documents" {
+    let doc = """
+        <!doctype html>
+        <html lang="en" is="x-html">
+          <head>
+            <meta charset="utf-8">
+            <title>Complex &amp; Session</title>
+            <?my-pi key="val"  ?>
+            <script>const a = 1 < 2;</script>
+            <template id="inert"><p>inert <b>content</b></p><script>inert()</script></template>
+          </head>
+          <body>
+            <my-card id="card" data-k="1">
+              <template shadowrootmode="open" shadowrootdelegatesfocus shadowrootclonable shadowrootserializable shadowrootslotassignment="manual" shadowrootreferencetarget="inner-btn">
+                <style>:host { display: block; }</style>
+                <button id="inner-btn">Go</button>
+                <div id="nested-host"><template shadowrootmode="closed"><span>deep</span></template></div>
+                <script>shadowScript()</script>
+              </template>
+              <div is="x-div" class="light">Light <b>bold <i>italic</b> tail</i></div>
+            </my-card>
+            <table>foster text<tr><td>c1<td>c2</table>
+            <svg viewBox="0 0 10 10"><script>svgScript()</script><script/><rect width="5"/></svg>
+            <math><mi>x</mi></math>
+            <form id="f"><input name="q"></form>
+          </body>
+        </html>
+        """
+
+    let expected = parse(doc)
+    assert verify_dom_invariants(expected)
+
+    // Full feed
+    let dom = Arena.new()
+    let session = ParseSession.new_document(ROOT_NODE, ParseOptions {})
+    session.feed(doc)
+    session.finish_input()
+    let (ce_count, script_count) = drive_session_default(mut session, mut dom)
+    assert session.is_finished()
+    assert ce_count == 3
+    assert script_count == 5
+    assert verify_dom_invariants(dom)
+    assert arenas_bit_exact(dom, expected)
+    assert dom.serialize_html_with_shadows(ROOT_NODE, false) == expected.serialize_html_with_shadows(ROOT_NODE, false)
+    assert dom.serialize_html_with_shadows(ROOT_NODE, false).contains("shadowrootreferencetarget=\"inner-btn\"")
+
+    // 3-byte chunked feed parity via feed_bytes (including mid-UTF-8 and mid-tag splits)
+    let dom_chunked = Arena.new()
+    let sc = ParseSession.new_document(ROOT_NODE, ParseOptions {})
+    let raw: [u8] = doc
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let end = std.num.min(pos + 3, raw.len())
+        sc.feed_bytes(raw[pos..end])
+        let _ = drive_session_default(mut sc, mut dom_chunked)
+        pos = end
+    }
+    sc.finish_input()
+    let _ = drive_session_default(mut sc, mut dom_chunked)
+    assert sc.is_finished()
+    assert verify_dom_invariants(dom_chunked)
+    assert arenas_bit_exact(dom_chunked, expected)
+
+    // Fragment ParseSession parity
+    let frag_src = "<?pi a=\"1\"?><div id=\"h\"><template shadowrootmode=\"open\"><p>sr</p></template><span>ok</span></div>"
+    let exp_frag = parse_html_fragment_with_context(frag_src, "body", HTML_NS)
+    let frag_dom = Arena.new()
+    let fctx = FragmentContext { tag: "body", ns: .Html }
+    let fs = ParseSession.new_fragment(ROOT_NODE, fctx, ParseOptions {})
+    fs.feed(frag_src)
+    fs.finish_input()
+    let _ = drive_session_default(mut fs, mut frag_dom)
+    assert fs.is_finished()
+    assert verify_dom_invariants(frag_dom)
+    assert frag_dom.to_html() == exp_frag.to_html()
+    assert frag_dom.serialize_html_with_shadows(ROOT_NODE, false)
+        == exp_frag.serialize_html_with_shadows(ROOT_NODE, false)
+
+    // Non-root target document inside an existing Arena (iframe sub-document)
+    let host_dom = parse("<!doctype html><html><body><iframe id=\"fr\"></iframe></body></html>")
+    let sub_doc = host_dom.alloc(.Document)
+    let sub_s = ParseSession.new_document(sub_doc, ParseOptions {})
+    sub_s.feed("<!doctype html><html><body><p id=\"sub-p\">sub</p></body></html>")
+    sub_s.finish_input()
+    let _ = drive_session_default(mut sub_s, mut host_dom)
+    assert verify_dom_invariants(host_dom)
+    assert host_dom.get_element_by_id("fr").is_some()
+    let .Some(sub_p) = host_dom.get_element_by_id_in(sub_doc, "sub-p") else {
+        assert false
+        return
+    }
+    assert host_dom.text_content(sub_p) == "sub"
+}
+
+test "ParseSession parser-time Custom Element construction, fallback, reparenting, and form_pointer" {
+    let markup = """
+        <!doctype html>
+        <html is="x-html"><body>
+          <div id="vault"></div>
+          <form id="f1">
+            <my-el id="ce1" data-a="1"><span>inside-ce1</span></my-el>
+            <my-bad id="bad1" data-b="2"><i>inside-bad</i></my-bad>
+            <my-move id="mv1"><em>moved-child</em></my-move>
+            <my-null id="nl1" customelementregistry><p id="nl-child">c</p></my-null>
+            <my-drop id="dr1"></my-drop>
+            <div is="x-div" id="bi1">built-in</div>
+          </form>
+        </body></html>
+        """
+
+    let dom = Arena.new()
+    let session = ParseSession.new_document(ROOT_NODE, ParseOptions {})
+    session.feed(markup)
+    session.finish_input()
+
+    let seen_names: Vec<str> = []
+    let saw_form_ptr_for_ce1 = false
+    let saw_keep_null_for_nl1 = false
+
+    let guard: u64 = 0
+    while guard < 10000 {
+        guard += 1
+        match session.step(mut dom) {
+            .NeedElement(req) => {
+                seen_names.push(req.local_name.clone())
+                if req.local_name == "my-el" {
+                    assert dom.get_element_by_id("ce1").is_none()
+                    assert req.form_pointer.is_some()
+                    saw_form_ptr_for_ce1 = true
+                    let nid = dom.create_element("my-el")
+                    if dom.nodes[nid.index()].kind is .Element(el) {
+                        let upd = el.clone()
+                        upd.attrs.push(Attr { name: "data-ctor", value: "yes" })
+                        for a in req.attrs {
+                            upd.attrs.push(a.clone())
+                        }
+                        dom.nodes[nid.index()].kind = .Element(move upd)
+                    }
+                    session.resolve_element(.Handled { node: nid, will_execute_script: true, ce_state: 1 })
+                } else if req.local_name == "my-bad" {
+                    let fb = dom.create_element("my-bad")
+                    if dom.nodes[fb.index()].kind is .Element(el) {
+                        let upd = el.clone()
+                        upd.ce_state = 2
+                        for a in req.attrs {
+                            upd.attrs.push(a.clone())
+                        }
+                        dom.nodes[fb.index()].kind = .Element(move upd)
+                    }
+                    session.resolve_element(.Handled { node: fb, will_execute_script: true, ce_state: 2 })
+                } else if req.local_name == "my-move" {
+                    let nid = dom.create_element("my-move")
+                    if dom.nodes[nid.index()].kind is .Element(el) {
+                        let upd = el.clone()
+                        for a in req.attrs { upd.attrs.push(a.clone()) }
+                        dom.nodes[nid.index()].kind = .Element(move upd)
+                    }
+                    let .Some(vault) = dom.get_element_by_id("vault") else {
+                        assert false
+                        return
+                    }
+                    dom.append_child(vault, nid)
+                    session.resolve_element(.Handled { node: nid, will_execute_script: true, ce_state: 1 })
+                } else if req.local_name == "my-null" {
+                    saw_keep_null_for_nl1 = req.keep_registry_null
+                    session.resolve_element(.Uncustomized)
+                } else if req.local_name == "my-drop" {
+                    session.resolve_element(.Dropped)
+                } else {
+                    session.resolve_element(.Uncustomized)
+                }
+            }
+            .RunScript(_) => {}
+            .Done => break
+            .NeedMoreInput | .Aborted | .StepBudgetReached => break
+        }
+    }
+
+    assert session.is_finished()
+    assert verify_dom_invariants(dom)
+    assert saw_form_ptr_for_ce1
+    assert saw_keep_null_for_nl1
+    assert seen_names == ["html", "my-el", "my-bad", "my-move", "my-null", "my-drop", "div"]
+
+    let .Some(ce1) = dom.get_element_by_id("ce1") else { assert false; return }
+    assert dom.get_element_attr(ce1, "data-ctor") == .Some("yes")
+    assert dom.get_element_attr(ce1, "data-a") == .Some("1")
+    assert dom.text_content(ce1) == "inside-ce1"
+    if dom.nodes[ce1.index()].kind is .Element(el) {
+        assert el.ce_state == 1
+        assert el.attrs.len() == 3
+    } else {
+        assert false
+    }
+
+    let .Some(bad1) = dom.get_element_by_id("bad1") else { assert false; return }
+    assert dom.text_content(bad1) == "inside-bad"
+    if dom.nodes[bad1.index()].kind is .Element(el) {
+        assert el.ce_state == 2
+    } else {
+        assert false
+    }
+
+    let .Some(vault) = dom.get_element_by_id("vault") else { assert false; return }
+    let .Some(mv1) = dom.get_element_by_id("mv1") else { assert false; return }
+    assert dom.nodes[mv1.index()].parent == .Some(vault)
+    assert dom.text_content(mv1) == "moved-child"
+
+    let .Some(nl_child) = dom.get_element_by_id("nl-child") else { assert false; return }
+    assert dom.nodes[nl_child.index()].parsed_ce_registry_null
+
+    assert dom.get_element_by_id("dr1").is_none()
+}
+
+test "ParseSession start-tag Declarative Shadow DOM attaches live before </template> and respects imperative shadow roots" {
+    let markup = """
+        <!doctype html><html><body>
+          <div id="host"><template shadowrootmode="open" shadowrootreferencetarget="btn">
+              <button id="btn">Before</button>
+              <script>mid()</script>
+              <span id="after">After</span>
+            </template></div>
+          <div id="imp-host"><script>attachImp()</script><template shadowrootmode="open"><p id="fallback-p">inert</p></template></div>
+          <div id="dis-host"><script>disableShadow()</script><template shadowrootmode="open"><p id="dis-p">inert2</p></template></div>
+        </body></html>
+        """
+
+    let dom = Arena.new()
+    let session = ParseSession.new_document(ROOT_NODE, ParseOptions {})
+    session.feed(markup)
+    session.finish_input()
+
+    let saw_live_sr_mid_template = false
+    let saw_dsd_effect_before_script = false
+    let script_idx: u64 = 0
+
+    let guard: u64 = 0
+    while guard < 10000 {
+        guard += 1
+        let step = session.step(mut dom)
+        let effects = session.take_effects()
+        for eff in effects {
+            if eff is .DeclarativeShadowAttached { open: true, reference_target: .Some("btn"), .. } {
+                saw_dsd_effect_before_script = true
+            }
+        }
+        match step {
+            .RunScript(req) => {
+                script_idx += 1
+                if script_idx == 1 {
+                    assert saw_dsd_effect_before_script
+                    assert req.in_template_contents
+                    let .Some(host) = dom.get_element_by_id("host") else { assert false; return }
+                    assert dom.children_ids(host).is_empty()
+                    let .Some(sr) = dom.shadow_root(host) else { assert false; return }
+                    assert dom.get_element_by_id_in(sr, "btn").is_some()
+                    assert dom.get_element_by_id_in(sr, "after").is_none()
+                    let injected = dom.create_element("em")
+                    dom.append_child(sr, injected)
+                    saw_live_sr_mid_template = true
+                } else if script_idx == 2 {
+                    let .Some(ih) = dom.get_element_by_id("imp-host") else { assert false; return }
+                    let imp_sr = dom.attach_shadow(ih, false)
+                    assert imp_sr.is_some()
+                } else if script_idx == 3 {
+                    let .Some(dh) = dom.get_element_by_id("dis-host") else { assert false; return }
+                    dom.nodes[dh.index()].shadow_disabled = true
+                }
+            }
+            .NeedElement(_) => session.resolve_element(.Uncustomized)
+            .Done => break
+            .NeedMoreInput | .Aborted | .StepBudgetReached => break
+        }
+    }
+
+    assert saw_live_sr_mid_template
+    assert script_idx == 3
+    assert verify_dom_invariants(dom)
+
+    let .Some(host) = dom.get_element_by_id("host") else { assert false; return }
+    let .Some(sr) = dom.shadow_root(host) else { assert false; return }
+    assert dom.get_element_by_id_in(sr, "btn").is_some()
+    assert dom.get_element_by_id_in(sr, "after").is_some()
+    let .Some(meta) = dom.shadow_root_meta(host) else { assert false; return }
+    assert meta.declarative
+    assert meta.reference_target == .Some("btn")
+
+    let .Some(ih) = dom.get_element_by_id("imp-host") else { assert false; return }
+    assert dom.shadow_root(ih).is_none()
+    let .Some(imp_meta) = dom.shadow_root_meta(ih) else { assert false; return }
+    assert !imp_meta.declarative
+    let ih_kids = dom.children_ids(ih)
+    let found_inert_tpl = false
+    for kid in ih_kids {
+        if dom.tag_of(kid) == .Some("template") {
+            let .Some(tc) = dom.template_content_id(kid) else { assert false; return }
+            assert dom.get_element_by_id_in(tc, "fallback-p").is_some()
+            found_inert_tpl = true
+        }
+    }
+    assert found_inert_tpl
+
+    let .Some(dh) = dom.get_element_by_id("dis-host") else { assert false; return }
+    assert dom.shadow_root_any(dh).is_none()
+    let dh_kids = dom.children_ids(dh)
+    let found_dis_tpl = false
+    for kid in dh_kids {
+        if dom.tag_of(kid) == .Some("template") {
+            let .Some(tc) = dom.template_content_id(kid) else { assert false; return }
+            assert dom.get_element_by_id_in(tc, "dis-p").is_some()
+            found_dis_tpl = true
+        }
+    }
+    assert found_dis_tpl
+}
+
+test "ParseSession supports re-entrant document.write insertion, nesting barriers, split tags, and currentScript" {
+    let markup = "<!doctype html><html><body><script id=\"s1\">outer</script>id=\"bridge\">bridged</div><div id=\"after\">end</div></body></html>"
+    let dom = Arena.new()
+    let session = ParseSession.new_document(ROOT_NODE, ParseOptions {})
+    session.feed(markup)
+    session.finish_input()
+
+    let s1_step = session.step(mut dom)
+    let .RunScript(req1) = s1_step else {
+        assert false
+        return
+    }
+    assert !req1.from_document_write
+    assert session.current_script().is_none()
+    assert session.script_nesting_level() == 0
+
+    session.enter_script(req1.script_node)
+    assert session.current_script() == .Some(req1.script_node)
+    assert session.script_nesting_level() == 1
+    assert session.has_insertion_point()
+
+    session.feed_at_insertion_point("<p id=\"w1\">one</p>")
+    assert session.step_inserted(mut dom) == .NeedMoreInput
+    assert dom.get_element_by_id("w1").is_some()
+    assert dom.get_element_by_id("after").is_none()
+
+    session.feed_at_insertion_point("<span id=")
+    assert session.step_inserted(mut dom) == .NeedMoreInput
+    assert dom.get_element_by_id("w2").is_none()
+    session.feed_at_insertion_point("\"w2\">two</span>")
+    assert session.step_inserted(mut dom) == .NeedMoreInput
+    let .Some(w2) = dom.get_element_by_id("w2") else { assert false; return }
+    assert dom.text_content(w2) == "two"
+
+    session.feed_at_insertion_point("<script id=\"s2\">inner</script><em id=\"after-inner\">ai</em>")
+    let s2_step = session.step_inserted(mut dom)
+    let .RunScript(req2) = s2_step else {
+        assert false
+        return
+    }
+    assert req2.from_document_write
+    assert dom.get_element_by_id("after-inner").is_none()
+
+    session.enter_script(req2.script_node)
+    assert session.current_script() == .Some(req2.script_node)
+    assert session.script_nesting_level() == 2
+
+    session.feed_at_insertion_point("<b id=\"deep\">deep</b>")
+    assert session.step_inserted(mut dom) == .NeedMoreInput
+    assert dom.get_element_by_id("deep").is_some()
+    assert dom.get_element_by_id("after-inner").is_none()
+
+    assert session.exit_script() == .Some(req2.script_node)
+    assert session.current_script() == .Some(req1.script_node)
+    assert session.script_nesting_level() == 1
+
+    assert session.step_inserted(mut dom) == .NeedMoreInput
+    assert dom.get_element_by_id("after-inner").is_some()
+    assert dom.get_element_by_id("after").is_none()
+
+    session.feed_at_insertion_point("<div ")
+    assert session.step_inserted(mut dom) == .NeedMoreInput
+
+    assert session.exit_script() == .Some(req1.script_node)
+    assert session.current_script().is_none()
+    assert session.script_nesting_level() == 0
+
+    assert session.step(mut dom) == .Done
+    assert verify_dom_invariants(dom)
+
+    let .Some(bridge) = dom.get_element_by_id("bridge") else { assert false; return }
+    assert dom.text_content(bridge) == "bridged"
+    let .Some(after) = dom.get_element_by_id("after") else { assert false; return }
+    assert dom.text_content(after) == "end"
+}
+
+test "ParseSession records structured ParseEffect tape including adoption agency and attr merge" {
+    let dom = Arena.new()
+    let session = ParseSession.new_document(ROOT_NODE, ParseOptions {})
+    session.feed("<!doctype html><html><body data-a=\"1\"><body data-b=\"2\"><b><i>hello</b>world</i><script>1</script></body></html>")
+    session.finish_input()
+    let all_effects: Vec<ParseEffect> = []
+    let guard: u64 = 0
+    while guard < 10000 {
+        guard += 1
+        let step = session.step(mut dom)
+        for eff in session.take_effects() {
+            all_effects.push(eff.clone())
+        }
+        match step {
+            .NeedElement(_) => session.resolve_element(.Uncustomized)
+            .RunScript(_) => {}
+            .Done | .NeedMoreInput | .Aborted => break
+            .StepBudgetReached => {}
+        }
+    }
+    let saw_quirks = false
+    let saw_created = false
+    let saw_text = false
+    let saw_attr_append = false
+    let saw_script_state = false
+    for eff in all_effects {
+        match eff {
+            .QuirksMode { quirks: false } => { saw_quirks = true }
+            .NodeCreated { .. } => { saw_created = true }
+            .TextInserted { .. } => { saw_text = true }
+            .AttrAppended { name: "data-b", value: "2", .. } => { saw_attr_append = true }
+            .ScriptState { already_started: false, force_async: false, .. } => { saw_script_state = true }
+            _ => {}
+        }
+    }
+    assert saw_quirks
+    assert saw_created
+    assert saw_text
+    assert saw_attr_append
+    assert saw_script_state
+}
+
+test "HTML tokenizer Processing Instructions (<?...?>) across states, modes, NUL replacement, and streaming" {
+    let f1 = parse_html_fragment("<?Target a=\"B\"   x=\"yy\"  ?>")
+    let kids1 = f1.children_ids(ROOT_NODE)
+    assert kids1.len() == 1
+    let pi1 = kids1[0]
+    assert f1.is_processing_instruction(pi1)
+    assert !f1.is_comment(pi1)
+    assert f1.pi_target(pi1) == .Some("target")
+    assert f1.nodes[pi1.index()].kind == .Comment("a=\"B\"   x=\"yy\"  ")
+    assert f1.to_html() == "<?target a=\"B\"   x=\"yy\"  ?>"
+
+    let f2 = parse_html_fragment("<?_a-1 a=\"1?2\"?><?t ??><?t a=\"1\"><?t?><?t><?t   ?><?t a=\"x\0y\"?>")
+    let kids2 = f2.children_ids(ROOT_NODE)
+    assert kids2.len() == 7
+    assert f2.pi_target(kids2[0]) == .Some("_a-1")
+    assert f2.nodes[kids2[0].index()].kind == .Comment("a=\"1?2\"")
+    assert f2.pi_target(kids2[1]) == .Some("t")
+    assert f2.nodes[kids2[1].index()].kind == .Comment("?")
+    assert f2.pi_target(kids2[2]) == .Some("t")
+    assert f2.nodes[kids2[2].index()].kind == .Comment("a=\"1\"")
+    assert f2.pi_target(kids2[3]) == .Some("t")
+    assert f2.nodes[kids2[3].index()].kind == .Comment("")
+    assert f2.pi_target(kids2[4]) == .Some("t")
+    assert f2.nodes[kids2[4].index()].kind == .Comment("")
+    assert f2.pi_target(kids2[5]) == .Some("t")
+    assert f2.nodes[kids2[5].index()].kind == .Comment("")
+    assert f2.pi_target(kids2[6]) == .Some("t")
+    assert f2.nodes[kids2[6].index()].kind == .Comment("a=\"x\u{FFFD}y\"")
+
+    let f3 = parse_html_fragment("<?xml version=\"1.0\"?><?XML a=\"1\"?><?xml-stylesheet href=\"a\"?><?XML-StyleSheet b=\"2\"?><?> <?#bad><?123><?a=b?>")
+    let kids3 = f3.children_ids(ROOT_NODE)
+    for cid in kids3 {
+        assert !f3.is_processing_instruction(cid)
+    }
+    assert f3.is_comment(kids3[0])
+    assert f3.nodes[kids3[0].index()].kind == .Comment("?xml version=\"1.0\"?")
+    assert f3.is_comment(kids3[1])
+    assert f3.is_comment(kids3[2])
+    assert f3.nodes[kids3[2].index()].kind == .Comment("?xml-stylesheet href=\"a\"?")
+    assert f3.is_comment(kids3[3])
+    assert f3.is_comment(kids3[4])
+    assert f3.nodes[kids3[4].index()].kind == .Comment("?")
+
+    let eof_cases: Vec<str> = ["<?", "<?foo", "<?foo   ", "<?foo a=\"1\"", "<?foo a=\"1\"?"]
+    for src in eof_cases {
+        let fd = parse_html_fragment(src)
+        assert fd.children_ids(ROOT_NODE).is_empty()
+        let sp = StreamingParser.new_fragment("body", HTML_NS)
+        let rb: [u8] = src
+        for i in 0..rb.len() {
+            sp.push_bytes(rb[i..(i + 1)])
+        }
+        assert arenas_bit_exact(sp.finish(), fd)
+    }
+
+    let full_pi = "<?p0 d0?><!doctype html><?p1 d1?><html><head><?p2 d2?></head><body><?p3 d3?><table><?p4 d4?><tr><td><?p5 d5?></td></tr></table><select><?p6 d6?></select><template><?p7 d7?></template><svg><?p8 d8?></svg></body><?p9 d9?></html><?p10 d10?>"
+    let dom = parse(full_pi)
+    assert verify_dom_invariants(dom)
+    let pi_count: u64 = 0
+    for i in 0..dom.nodes.len() {
+        if dom.nodes[i].pi_target.is_some() {
+            pi_count += 1
+        }
+    }
+    assert pi_count == 11
+    assert arenas_bit_exact(stream_parse_by_bytes(full_pi, 1), dom)
+}
+
+test "XML 1.0 Char, Name, and Custom Element name validation helpers" {
+    assert is_xml_char(0x09)
+    assert is_xml_char(0x0A)
+    assert is_xml_char(0x0D)
+    assert is_xml_char(0x20)
+    assert is_xml_char(0xD7FF)
+    assert is_xml_char(0xE000)
+    assert is_xml_char(0xFFFD)
+    assert is_xml_char(0x10000)
+    assert is_xml_char(0x10FFFF)
+
+    assert !is_xml_char(0x00)
+    assert !is_xml_char(0x01)
+    assert !is_xml_char(0x08)
+    assert !is_xml_char(0x0B)
+    assert !is_xml_char(0x0C)
+    assert !is_xml_char(0x0E)
+    assert !is_xml_char(0x1F)
+    assert !is_xml_char(0xD800)
+    assert !is_xml_char(0xDFFF)
+    assert !is_xml_char(0xFFFE)
+    assert !is_xml_char(0xFFFF)
+    assert !is_xml_char(0x110000)
+
+    assert is_xml_chars("")
+    assert is_xml_chars("hello\t\n\r world 日本語 🦀 \u{FFFD}")
+    assert !is_xml_chars("a\0b")
+    assert !is_xml_chars("a\x08b")
+    assert !is_xml_chars("a\x0Bb")
+    assert !is_xml_chars("a\x0Cb")
+    assert !is_xml_chars("a\x1Fb")
+    assert !is_xml_chars("a\u{FFFE}b")
+    assert !is_xml_chars("a\u{FFFF}b")
+
+    assert is_xml_name("a")
+    assert is_xml_name("_foo")
+    assert is_xml_name(":a")
+    assert is_xml_name("a:b:c")
+    assert is_xml_name("foo-bar.123")
+    assert is_xml_name("café")
+    assert is_xml_name("日本語")
+    assert is_xml_name("a\u{00B7}b")
+    assert is_xml_name("a\u{0300}")
+
+    assert !is_xml_name("")
+    assert !is_xml_name("1a")
+    assert !is_xml_name("-a")
+    assert !is_xml_name(".a")
+    assert !is_xml_name("\u{00B7}a")
+    assert !is_xml_name("a$$b")
+    assert !is_xml_name("a b")
+    assert !is_xml_name("a<b")
+    assert !is_xml_name("a\u{FFFE}")
+
+    assert is_valid_custom_element_name("a-")
+    assert is_valid_custom_element_name("my-widget")
+    assert is_valid_custom_element_name("x-el_1.2")
+    assert is_valid_custom_element_name("x-café")
+    assert !is_valid_custom_element_name("")
+    assert !is_valid_custom_element_name("div")
+    assert !is_valid_custom_element_name("A-b")
+    assert !is_valid_custom_element_name("a-B")
+    assert !is_valid_custom_element_name("a-b:c")
+    assert !is_valid_custom_element_name("1-a")
+    assert !is_valid_custom_element_name("font-face")
+    assert !is_valid_custom_element_name("annotation-xml")
+    assert !is_valid_custom_element_name("missing-glyph")
 }
