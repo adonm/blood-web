@@ -3968,9 +3968,36 @@ priv struct FrontierNode {
     containers: Vec<ContainerAncestor>
 }
 
-priv struct ChunkStyleOut {
+/// Style output entry produced by a single parallel frontier chunk.
+pub struct ChunkStyleOut {
     nidx: u64
     style: ComputedStyle
+}
+
+/// Pure `caps: []` prepared parallel style-resolution frontier plan.
+/// Callers holding `std.tasks.Tasks` fan out `plan.resolve_chunk(dom, chunk_idx)`
+/// across `0..plan.chunk_count()` and merge the outputs with `plan.finish(move chunks)`.
+pub struct ParallelStylePlan {
+    sheets: Vec<Stylesheet>
+    scope_index: RuleIndex
+    outer_unlayered_rank: u32
+    frontier: Vec<FrontierNode>
+    chunk_ranges: Vec<(u64, u64)>
+    styles: Vec<ComputedStyle>
+    node_meta: Vec<NodeColorMeta>
+    var_pool: Vec<Map<str, VarVal>>
+    var_pool_has_revert: Vec<bool>
+    root_font: f32
+    root_lh: f32
+    palette: Palette
+    media: MediaContext
+}
+
+/// Result of preparing a parallel style plan: either already resolved serially
+/// (small DOM, single-worker width, or shadow DOM present) or split into independent chunks.
+pub enum ParallelStylePrepare {
+    Ready(Tree)
+    Planned(ParallelStylePlan)
 }
 
 priv struct ChunkSibEntry {
@@ -4270,34 +4297,38 @@ priv fn resolve_frontier_chunk_ro(
     chunk_out
 }
 
-priv fn resolve_styles_parallel_inner(
+priv fn build_parallel_chunk_ranges(total: u64, width: u64) -> Vec<(u64, u64)> {
+    if total == 0 { return [] }
+    let num_chunks = std.num.min(total, width * 2)
+    let chunk_ranges: Vec<(u64, u64)> = Vec.with_capacity(num_chunks)
+    let base_sz = total / num_chunks
+    let rem = total % num_chunks
+    let pos: u64 = 0
+    for ci in 0..num_chunks {
+        let len = base_sz + (if ci < rem { 1u64 } else { 0u64 })
+        chunk_ranges.push((pos, pos + len))
+        pos += len
+    }
+    chunk_ranges
+}
+
+/// Prepare a pure `caps: []` parallel frontier plan from pre-parsed external stylesheets.
+/// Falls back directly to serial resolution when `dom.nodes.len() < 256`, `width <= 1`,
+/// or shadow DOM is present, guaranteeing 100% bit-exact parity with `resolve_styles_with_context`.
+pub fn prepare_parallel_style_plan(
     dom: web_html.Arena,
-    external_sheets: Vec<str>,
+    move parsed_external_sheets: Vec<Stylesheet>,
     palette: Palette,
     media: MediaContext,
-    width_override: u64,
-) -> Tree needs { std.tasks.Tasks } {
-    let width = if width_override > 0 { width_override } else { std.tasks.Tasks.width() }
-    if dom.nodes.len() < 256 || width <= 1 {
-        return resolve_styles_with_context(dom, external_sheets, palette, media)
-    }
-
+    width: u64,
+) -> ParallelStylePrepare {
     let (inline_sheets, has_shadow) = collect_subtree_stylesheets_and_shadow(dom, web_html.ROOT_NODE)
-    if has_shadow {
-        return resolve_styles_with_context(dom, external_sheets, palette, media)
-    }
-
-    let sheets: Vec<Stylesheet> = if external_sheets.len() >= 2 {
-        std.tasks.par_map(external_sheets, { raw => parse_stylesheet_with_context(raw, media) })
-    } else {
-        let s: Vec<Stylesheet> = []
-        for raw in external_sheets {
-            s.push(parse_stylesheet_with_context(raw, media))
-        }
-        move s
-    }
+    let sheets = move parsed_external_sheets
     for raw in inline_sheets {
         sheets.push(parse_stylesheet_with_context(raw, media))
+    }
+    if dom.nodes.len() < 256 || width <= 1 || has_shadow {
+        return .Ready(resolve_styles_with_parsed_sheets(dom, mut sheets, palette, media))
     }
 
     let layer_table = build_layer_rank_table(sheets)
@@ -4344,7 +4375,6 @@ priv fn resolve_styles_parallel_inner(
         parent_var_id: 0
         containers: []
     }]
-    let resolved_count: u64 = 0
     let min_frontier = std.num.max(8u64, width)
 
     while !cur_level.is_empty() && cur_level.len() < min_frontier {
@@ -4352,7 +4382,6 @@ priv fn resolve_styles_parallel_inner(
         for fn_node in cur_level {
             let id = fn_node.item.id
             let nidx = id.index()
-            resolved_count += 1
             let next_bloom = fn_node.item.ancestor_bloom
             let el_self_bloom = AncestorBloomMask.empty()
             let el_var_id = fn_node.parent_var_id
@@ -4399,7 +4428,6 @@ priv fn resolve_styles_parallel_inner(
                     dom, nidx, next_bloom, containers.len().to_u32(),
                     scope_index.has_ancestor_pseudo_or_sibling, mut child_items,
                 )
-                // Reverse to preserve natural document order on the frontier.
                 child_items.reverse()
                 for ci in child_items {
                     next_level.push(FrontierNode {
@@ -4414,48 +4442,72 @@ priv fn resolve_styles_parallel_inner(
         cur_level = move next_level
     }
 
-    if !cur_level.is_empty() {
-        let total = cur_level.len()
-        let num_chunks = std.num.min(total, width * 2)
-        let chunk_ranges: Vec<(u64, u64)> = Vec.with_capacity(num_chunks)
-        let base_sz = total / num_chunks
-        let rem = total % num_chunks
-        let pos: u64 = 0
-        for ci in 0..num_chunks {
-            let len = base_sz + (if ci < rem { 1u64 } else { 0u64 })
-            chunk_ranges.push((pos, pos + len))
-            pos += len
-        }
-
-        let results = std.tasks.par_map(chunk_ranges, { range =>
-            resolve_frontier_chunk_ro(
-                dom, sheets, scope_index, layer_table.unlayered_rank,
-                cur_level, range.0, range.1,
-                styles, node_meta, var_pool, var_pool_has_revert,
-                root_font, root_lh, palette, media,
-            )
-        })
-        for chunk in move results {
-            for entry in move chunk {
-                styles[entry.nidx] = move entry.style
-            }
-        }
+    if cur_level.is_empty() {
+        return .Ready(Tree { styles })
     }
 
-    Tree { styles }
+    let chunk_ranges = build_parallel_chunk_ranges(cur_level.len(), width)
+    .Planned(ParallelStylePlan {
+        sheets
+        scope_index
+        outer_unlayered_rank: layer_table.unlayered_rank
+        frontier: cur_level
+        chunk_ranges
+        styles
+        node_meta
+        var_pool
+        var_pool_has_revert
+        root_font
+        root_lh
+        palette: palette.clone()
+        media
+    })
 }
 
-/// Safe parallel style resolution using Blood's `std.tasks.Tasks` work-stealing pool.
-/// Automatically falls back to serial `resolve_styles_with_context` when `dom.nodes.len() < 256`,
-/// `std.tasks.Tasks.width() <= 1`, or shadow trees are present. Produces 100% bit-exact styles
-/// identical to `resolve_styles_with_context` while keeping `pkg/css` capability-free (`caps: []`).
-pub fn resolve_styles_parallel(
+/// Number of independent frontier chunks ready for parallel evaluation.
+pub fn ParallelStylePlan.chunk_count(plan: ParallelStylePlan) -> u64 {
+    plan.chunk_ranges.len()
+}
+
+/// Resolve a single independent frontier chunk (read-only over `plan` and `dom`, safe under `std.tasks.par_map`).
+pub fn ParallelStylePlan.resolve_chunk(
+    plan: ParallelStylePlan,
     dom: web_html.Arena,
-    external_sheets: Vec<str>,
-    palette: Palette,
-    media: MediaContext,
-) -> Tree needs { std.tasks.Tasks } {
-    resolve_styles_parallel_inner(dom, external_sheets, palette, media, 0)
+    chunk_idx: u64,
+) -> Vec<ChunkStyleOut> {
+    if chunk_idx >= plan.chunk_ranges.len() { return [] }
+    let range = plan.chunk_ranges[chunk_idx]
+    resolve_frontier_chunk_ro(
+        dom,
+        plan.sheets,
+        plan.scope_index,
+        plan.outer_unlayered_rank,
+        plan.frontier,
+        range.0,
+        range.1,
+        plan.styles,
+        plan.node_meta,
+        plan.var_pool,
+        plan.var_pool_has_revert,
+        plan.root_font,
+        plan.root_lh,
+        plan.palette,
+        plan.media,
+    )
+}
+
+/// Merge all resolved chunk outputs into the final `css.Tree`.
+pub fn ParallelStylePlan.finish(
+    move plan: ParallelStylePlan,
+    move results: Vec<Vec<ChunkStyleOut>>,
+) -> Tree {
+    let styles = move plan.styles
+    for chunk in move results {
+        for entry in move chunk {
+            styles[entry.nidx] = move entry.style
+        }
+    }
+    Tree { styles }
 }
 
 priv fn apply_ua_defaults(el: web_html.ElementData, mut st: ComputedStyle, palette: Palette) {
