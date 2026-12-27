@@ -572,6 +572,15 @@ pub struct AsciiFastRe {
     pub post_prefix_step: u32 = 0u32
 }
 
+pub struct CachedRegExpPlan {
+    pub canon_flags: str = ""
+    pub options: RegExpFlags = RegExpFlags {}
+    pub matcher_idx: Option<u32> = .None
+    pub ascii_fast: Option<AsciiFastRe> = .None
+    pub use_bt: bool = false
+    pub fast_kind: u8 = 0u8
+}
+
 pub struct RegExp {
     pub alive: bool = true
     pub pattern: str = ""
@@ -580,7 +589,7 @@ pub struct RegExp {
     pub last_index: u64 = 0
     pub last_index_val: Value = .Number(0.0)
     pub last_index_is_custom: bool = false
-    pub matcher: Option<regex.Matcher> = .None
+    pub matcher_idx: Option<u32> = .None
     pub ascii_fast: Option<AsciiFastRe> = .None
     pub has_named_groups: bool = false
     pub use_bt: bool = false
@@ -697,8 +706,7 @@ pub struct HeadersData {
 
 pub struct BigIntData {
     pub alive: bool = true
-    pub neg: bool = false
-    pub limbs: Vec<u32> = []
+    pub val: std.bigint.BigInt = std.bigint.BigInt.zero()
 }
 
 @derive(Copy)
@@ -724,6 +732,10 @@ pub struct Heap {
     pub functions: Vec<Function> = []
     pub promises: Vec<Promise> = []
     pub regexps: Vec<RegExp> = []
+    pub re_matchers: Vec<Option<regex.Matcher>> = []
+    priv re_matcher_in_cache: Vec<bool> = []
+    priv free_re_matchers: Vec<u32> = []
+    priv re_cache: Option<cache.Lru<str, CachedRegExpPlan>> = .None
     pub maps: Vec<ValueMap> = []
     pub sets: Vec<ValueSet> = []
     pub url_params: Vec<UrlParams> = []
@@ -4036,86 +4048,73 @@ pub fn Heap.alloc_promise(mut h: Heap) -> PromiseId {
     id
 }
 
-pub fn Heap.alloc_regexp(
-    mut h: Heap,
-    pattern: str,
-    flags: str,
-    options: RegExpFlags,
-    move matcher: regex.Matcher,
-) -> RegExpId {
-    let has_named_groups = pattern.contains("(?<")
-    if h.free_regexps.try_pop() is .Some(raw) {
-        h.regexps[raw.to_u64()] = RegExp {
-            pattern: pattern.clone()
-            flags: flags.clone()
-            options
-            last_index: 0
-            matcher: .Some(move matcher)
-            has_named_groups
-        }
-        return RegExpId { raw }
+pub fn Heap.alloc_re_matcher(mut h: Heap, move matcher: regex.Matcher) -> u32 {
+    if h.free_re_matchers.try_pop() is .Some(raw) {
+        let idx = raw.to_u64()
+        h.re_matchers[idx] = .Some(move matcher)
+        h.re_matcher_in_cache[idx] = false
+        return raw
     }
-    let id = RegExpId { raw: h.regexps.len().to_u32() }
-    h.regexps.push(RegExp {
-        pattern: pattern.clone()
-        flags: flags.clone()
-        options
-        last_index: 0
-        matcher: .Some(move matcher)
-        has_named_groups
-    })
-    id
+    let idx = h.re_matchers.len().to_u32()
+    h.re_matchers.push(.Some(move matcher))
+    h.re_matcher_in_cache.push(false)
+    idx
 }
 
-pub fn Heap.alloc_regexp_with_ascii(
+pub fn Heap.re_cache_get(mut h: Heap, key: str) -> Option<CachedRegExpPlan> {
+    if std.mem.replace(mut h.re_cache, .None) is .Some(lru) {
+        let hit = lru.get_str(key)
+        h.re_cache = .Some(move lru)
+        return hit
+    }
+    .None
+}
+
+pub fn Heap.re_cache_put(mut h: Heap, move key: str, move plan: CachedRegExpPlan) {
+    let lru = match std.mem.replace(mut h.re_cache, .None) {
+        .Some(c) => move c
+        .None => match try cache.Lru.new<str, CachedRegExpPlan>(256u64) {
+            .Ok(c) => move c
+            .Err(_) => return
+        }
+    }
+    if plan.matcher_idx is .Some(midx) {
+        let mi = midx.to_u64()
+        if mi < h.re_matcher_in_cache.len() {
+            h.re_matcher_in_cache[mi] = true
+        }
+    }
+    if lru.push(move key, move plan) is .Some((_, evicted)) {
+        if evicted.matcher_idx is .Some(emidx) {
+            let emi = emidx.to_u64()
+            if emi < h.re_matcher_in_cache.len() {
+                h.re_matcher_in_cache[emi] = false
+            }
+        }
+    }
+    h.re_cache = .Some(move lru)
+}
+
+pub fn Heap.alloc_regexp_pooled(
     mut h: Heap,
     pattern: str,
     flags: str,
     options: RegExpFlags,
-    move matcher: regex.Matcher,
+    matcher_idx: Option<u32>,
     move ascii_fast: Option<AsciiFastRe>,
-) -> RegExpId {
-    let has_named_groups = pattern.contains("(?<")
-    if h.free_regexps.try_pop() is .Some(raw) {
-        h.regexps[raw.to_u64()] = RegExp {
-            pattern: pattern.clone()
-            flags: flags.clone()
-            options
-            last_index: 0
-            matcher: .Some(move matcher)
-            ascii_fast: move ascii_fast
-            has_named_groups
-        }
-        return RegExpId { raw }
-    }
-    let id = RegExpId { raw: h.regexps.len().to_u32() }
-    h.regexps.push(RegExp {
-        pattern: pattern.clone()
-        flags: flags.clone()
-        options
-        last_index: 0
-        matcher: .Some(move matcher)
-        ascii_fast: move ascii_fast
-        has_named_groups
-    })
-    id
-}
-
-pub fn Heap.alloc_regexp_bt(
-    mut h: Heap,
-    pattern: str,
-    flags: str,
-    options: RegExpFlags,
     use_bt: bool,
     fast_kind: u8,
 ) -> RegExpId {
+    let has_named_groups = pattern.contains("(?<")
     if h.free_regexps.try_pop() is .Some(raw) {
         h.regexps[raw.to_u64()] = RegExp {
             pattern: pattern.clone()
             flags: flags.clone()
             options
             last_index: 0
-            matcher: .None
+            matcher_idx
+            ascii_fast: move ascii_fast
+            has_named_groups
             use_bt
             fast_kind
         }
@@ -4127,11 +4126,47 @@ pub fn Heap.alloc_regexp_bt(
         flags: flags.clone()
         options
         last_index: 0
-        matcher: .None
+        matcher_idx
+        ascii_fast: move ascii_fast
+        has_named_groups
         use_bt
         fast_kind
     })
     id
+}
+
+pub fn Heap.alloc_regexp(
+    mut h: Heap,
+    pattern: str,
+    flags: str,
+    options: RegExpFlags,
+    move matcher: regex.Matcher,
+) -> RegExpId {
+    let midx = h.alloc_re_matcher(move matcher)
+    h.alloc_regexp_pooled(pattern, flags, options, .Some(midx), .None, false, 0u8)
+}
+
+pub fn Heap.alloc_regexp_with_ascii(
+    mut h: Heap,
+    pattern: str,
+    flags: str,
+    options: RegExpFlags,
+    move matcher: regex.Matcher,
+    move ascii_fast: Option<AsciiFastRe>,
+) -> RegExpId {
+    let midx = h.alloc_re_matcher(move matcher)
+    h.alloc_regexp_pooled(pattern, flags, options, .Some(midx), move ascii_fast, false, 0u8)
+}
+
+pub fn Heap.alloc_regexp_bt(
+    mut h: Heap,
+    pattern: str,
+    flags: str,
+    options: RegExpFlags,
+    use_bt: bool,
+    fast_kind: u8,
+) -> RegExpId {
+    h.alloc_regexp_pooled(pattern, flags, options, .None, .None, use_bt, fast_kind)
 }
 
 pub fn Heap.alloc_map(mut h: Heap) -> MapId {
@@ -4205,12 +4240,10 @@ pub fn Heap.value_svz_hash(h: Heap, v: Value) -> u64 {
         }
         .BigInt(bid) => {
             let idx = bid.raw.to_u64()
-            let acc: u64 = 14695981039346656037u64 ^ 0x0600000000000000u64
-            if idx < h.bigints.len() && h.bigints[idx].alive {
-                if h.bigints[idx].neg { acc = (acc ^ 1u64) * 1099511628211u64 }
-                for limb in h.bigints[idx].limbs {
-                    acc = (acc ^ limb.to_u64()) * 1099511628211u64
-                }
+            let acc: u64 = if idx < h.bigints.len() && h.bigints[idx].alive {
+                std.Hash.hash(h.bigints[idx].val) ^ 0x0600000000000000u64
+            } else {
+                0x0600000000000000u64
             }
             h.hash_key.hash13_le(acc, 8u64)
         }
@@ -4729,46 +4762,32 @@ pub fn Heap.alloc_headers(mut h: Heap, move entries: Vec<HeaderEntry>) -> Header
     id
 }
 
-pub fn Heap.alloc_bigint(mut h: Heap, neg: bool, move limbs: Vec<u32>) -> BigIntId {
-    let trimmed = move limbs
-    while !trimmed.is_empty() && trimmed[trimmed.len() - 1] == 0u32 {
-        let _ = trimmed.try_pop()
-    }
-    let eff_neg = if trimmed.is_empty() { false } else { neg }
+pub fn Heap.alloc_bigint_val(mut h: Heap, move val: std.bigint.BigInt) -> BigIntId {
     if h.free_bigints.try_pop() is .Some(raw) {
         let i = raw.to_u64()
         h.bigints[i].alive = true
-        h.bigints[i].neg = eff_neg
-        h.bigints[i].limbs = move trimmed
+        h.bigints[i].val = move val
         return BigIntId { raw }
     }
     let id = BigIntId { raw: h.bigints.len().to_u32() }
-    h.bigints.push(BigIntData { neg: eff_neg, limbs: move trimmed })
+    h.bigints.push(BigIntData { val: move val })
     id
 }
 
 pub fn Heap.alloc_bigint_i64(mut h: Heap, v: i64) -> BigIntId {
-    if v == 0 {
-        return h.alloc_bigint(false, [])
-    }
-    let neg = v < 0
-    let mag: u64 = if v == std.i64.MIN {
-        9223372036854775808u64
-    } else if v < 0 {
-        (0 - v).to_u64()
-    } else {
-        v.to_u64()
-    }
-    let lo = (mag & 4294967295u64).to_u32()
-    let hi = (mag >> 32).to_u32()
-    let limbs: Vec<u32> = if hi != 0u32 { [lo, hi] } else { [lo] }
-    h.alloc_bigint(neg, move limbs)
+    h.alloc_bigint_val(std.bigint.BigInt.from_i64(v))
+}
+
+pub fn Heap.bigint_val(h: Heap, id: BigIntId) -> std.bigint.BigInt {
+    let idx = id.raw.to_u64()
+    if idx >= h.bigints.len() || !h.bigints[idx].alive { return std.bigint.BigInt.zero() }
+    h.bigints[idx].val.clone()
 }
 
 pub fn Heap.bigint_is_zero(h: Heap, id: BigIntId) -> bool {
     let idx = id.raw.to_u64()
     if idx >= h.bigints.len() || !h.bigints[idx].alive { return true }
-    h.bigints[idx].limbs.is_empty()
+    h.bigints[idx].val.is_zero()
 }
 
 pub fn Heap.bigint_eq(h: Heap, a: BigIntId, b: BigIntId) -> bool {
@@ -4777,91 +4796,20 @@ pub fn Heap.bigint_eq(h: Heap, a: BigIntId, b: BigIntId) -> bool {
     let ib = b.raw.to_u64()
     if ia >= h.bigints.len() || ib >= h.bigints.len() { return false }
     if !h.bigints[ia].alive || !h.bigints[ib].alive { return false }
-    if h.bigints[ia].neg != h.bigints[ib].neg { return false }
-    let la = h.bigints[ia].limbs.len()
-    let lb = h.bigints[ib].limbs.len()
-    if la != lb { return false }
-    for i in 0..la {
-        if h.bigints[ia].limbs[i] != h.bigints[ib].limbs[i] { return false }
-    }
-    true
-}
-
-priv fn limbs_to_decimal_str(limbs: Vec<u32>) -> str {
-    if limbs.is_empty() { return "0" }
-    let cur = limbs.clone()
-    let chunks: Vec<u32> = []
-    while !cur.is_empty() {
-        let rem: u64 = 0
-        loop (i: u64 = cur.len()) {
-            if i == 0 { break }
-            let k = i - 1
-            let v = (rem << 32) | cur[k].to_u64()
-            cur[k] = (v / 1_000_000_000u64).to_u32()
-            rem = v % 1_000_000_000u64
-            continue(k)
-        }
-        chunks.push(rem.to_u32())
-        while !cur.is_empty() && cur[cur.len() - 1] == 0u32 {
-            let _ = cur.try_pop()
-        }
-    }
-    let out = ""
-    loop (i: u64 = chunks.len()) {
-        if i == 0 { break }
-        let k = i - 1
-        let d = "${chunks[k]}"
-        if k + 1 < chunks.len() && d.len() < 9 {
-            out.push(std.text.repeat("0", 9 - d.len()))
-        }
-        out.push(d)
-        continue(k)
-    }
-    out
+    h.bigints[ia].val == h.bigints[ib].val
 }
 
 pub fn Heap.bigint_to_str(h: Heap, id: BigIntId) -> str {
     let idx = id.raw.to_u64()
     if idx >= h.bigints.len() || !h.bigints[idx].alive { return "0" }
-    if h.bigints[idx].limbs.is_empty() { return "0" }
-    let mag = limbs_to_decimal_str(h.bigints[idx].limbs)
-    if h.bigints[idx].neg { "-$mag" } else { mag }
+    h.bigints[idx].val.to_str()
 }
 
 pub fn Heap.bigint_to_radix_str(h: Heap, id: BigIntId, radix: u32) -> str {
-    if radix == 10 { return h.bigint_to_str(id) }
+    if radix < 2u32 || radix > 36u32 { return "0" }
     let idx = id.raw.to_u64()
     if idx >= h.bigints.len() || !h.bigints[idx].alive { return "0" }
-    if h.bigints[idx].limbs.is_empty() { return "0" }
-    let digits_table = "0123456789abcdefghijklmnopqrstuvwxyz"
-    let work = h.bigints[idx].limbs.clone()
-    let rev: Vec<u8> = []
-    let r = radix.to_u64()
-    while !work.is_empty() {
-        let rem: u64 = 0
-        loop (i: u64 = work.len()) {
-            if i == 0 { break }
-            let k = i - 1
-            let cur = (rem << 32) | work[k].to_u64()
-            work[k] = (cur / r).to_u32()
-            rem = cur % r
-            continue(k)
-        }
-        while !work.is_empty() && work[work.len() - 1] == 0u32 {
-            let _ = work.try_pop()
-        }
-        let d = if rem < 36 { digits_table.byte(rem) } else { '0' }
-        rev.push(d)
-    }
-    let out = std.bytes.Bytes.with_capacity(rev.len() + 1)
-    if h.bigints[idx].neg { out.push_byte('-') }
-    loop (i: u64 = rev.len()) {
-        if i == 0 { break }
-        let k = i - 1
-        out.push_byte(rev[k])
-        continue(k)
-    }
-    out.to_str() ?? "0"
+    h.bigints[idx].val.to_str_radix(radix)
 }
 
 pub fn Heap.alloc_proxy(mut h: Heap, target: Value, handler: Value) -> ProxyId {
@@ -5385,16 +5333,24 @@ pub fn Heap.collect_garbage_with_envs(
 
     let live_regexps: u64 = 0
     let reclaimed_regexps: u64 = 0
+    let marked_re_matchers: Vec<bool> = Vec.filled<bool>(h.re_matchers.len(), false)
     h.free_regexps.clear()
     for i in 0..h.regexps.len() {
         if h.regexps[i].alive {
             if marked_regexps[i] {
                 live_regexps += 1
+                if h.regexps[i].matcher_idx is .Some(midx) {
+                    let mi = midx.to_u64()
+                    if mi < marked_re_matchers.len() {
+                        marked_re_matchers[mi] = true
+                    }
+                }
             } else {
                 h.regexps[i].alive = false
                 h.regexps[i].pattern = ""
                 h.regexps[i].flags = ""
-                h.regexps[i].matcher = .None
+                h.regexps[i].matcher_idx = .None
+                h.regexps[i].ascii_fast = .None
                 h.regexps[i].use_bt = false
                 h.regexps[i].fast_kind = 0
                 h.free_regexps.push(i.to_u32())
@@ -5402,6 +5358,17 @@ pub fn Heap.collect_garbage_with_envs(
             }
         } else {
             h.free_regexps.push(i.to_u32())
+        }
+    }
+    h.free_re_matchers.clear()
+    for i in 0..h.re_matchers.len() {
+        if h.re_matchers[i].is_some() {
+            if !marked_re_matchers[i] && !h.re_matcher_in_cache[i] {
+                h.re_matchers[i] = .None
+                h.free_re_matchers.push(i.to_u32())
+            }
+        } else {
+            h.free_re_matchers.push(i.to_u32())
         }
     }
 
@@ -5616,7 +5583,7 @@ pub fn Heap.collect_garbage_with_envs(
         if h.bigints[i].alive {
             if !marked_bigints[i] {
                 h.bigints[i].alive = false
-                h.bigints[i].limbs = []
+                h.bigints[i].val = std.bigint.BigInt.zero()
                 h.free_bigints.push(i.to_u32())
             }
         } else {
