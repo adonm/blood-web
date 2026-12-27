@@ -2183,3 +2183,270 @@ pub fn bench_browser_incremental_rule_splice_1000(mut b: std.perf.Bencher) -> u6
     }
     acc
 }
+
+// ---------------------------------------------------------------------------
+// Wave 2-3: Custom FontMetricsSpec Incremental Layout, Live Rich Paint,
+// Live Incremental Dispatch/Tick, and Parallel Live Tab Commit Tests
+// ---------------------------------------------------------------------------
+
+test "IncrementalLayoutState and browser tabs keep incremental path with custom calibrated FontMetricsSpec" {
+    let pair = make_s19_large_page(80)
+    let page_html = pair.0
+    let ext_css = pair.1
+    let url = web_cap.Url.parse("https://example.org/custom-metrics-inc")?
+    let custom = layout.FontMetricsSpec {
+        char_width_ratio: 0.52
+        mono_width_ratio: 0.60
+        ascent_ratio: 1.40
+        descent_ratio: 0.50
+        leading_ratio: 0.60
+    }
+    let custom2 = layout.FontMetricsSpec {
+        char_width_ratio: 0.58
+        mono_width_ratio: 0.66
+        ascent_ratio: 1.00
+        descent_ratio: 0.30
+        leading_ratio: 0.25
+    }
+
+    // 1. Direct IncrementalLayoutState API with custom metrics: full initial layout then
+    //    O(dirty_path) incremental relayout, and cache invalidation ONLY when metrics change.
+    let dom = web_html.parse_html(page_html)
+    let styles = css.resolve_styles(dom, css.Palette.dark())
+    let st = layout.IncrementalLayoutState.with_url_and_font_metrics(url.to_std_url(), custom)
+    assert st.font_metrics == custom
+    let p1 = st.layout(dom, styles, layout.Viewport { width: 860.0, height: 0.0 })
+    assert p1.full_rebuilds == 1u64
+    let doc1 = st.to_display_doc()
+    assert doc1.font_metrics == custom
+    let h_custom = doc1.content_height
+    let .Some(target0) = dom.get_element_by_id("target-card") else { assert false; return }
+    let p2 = st.relayout_dirty_subtrees(dom, styles, layout.Viewport { width: 860.0, height: 0.0 }, [target0])
+    assert p2.full_rebuilds == 0u64
+    assert p2.reused_subtrees >= 50
+    assert !st.set_font_metrics(custom)
+    let p_same = st.relayout_dirty_subtrees(dom, styles, layout.Viewport { width: 860.0, height: 0.0 }, [target0])
+    assert p_same.full_rebuilds == 0u64
+    assert st.set_font_metrics(custom2)
+    let p3 = st.relayout_dirty_subtrees(dom, styles, layout.Viewport { width: 860.0, height: 0.0 }, [])
+    assert p3.full_rebuilds == 1u64
+    let doc2 = st.to_display_doc()
+    assert doc2.font_metrics == custom2
+    assert doc2.content_height != h_custom
+
+    // 2. Browser tab commit with custom calibrated metrics stays on incremental fast path.
+    let tab = State.new(860.0, true)
+    tab.font_metrics = custom
+    tab.commit_page_with_sheets(url, page_html.clone(), [ext_css.clone()], true, 0)
+    assert tab.tabs[0].doc.font_metrics == custom
+    assert tab.tabs[0].layout_state.font_metrics == custom
+    let .Some(target) = tab.tabs[0].dom.get_element_by_id("target-card") else { assert false; return }
+    tab.tabs[0].dom.set_element_attr(target, "class", "card active")
+    let s1 = tab.restyle_and_relayout_mutation(.Class { node: target, class_name: "active" })
+    assert s1.incremental_style
+    assert s1.incremental_layout
+    assert s1.full_rebuilds == 0u64
+    assert s1.reused_subtrees >= 50
+    assert tab.tabs[0].doc.font_metrics == custom
+
+    // 3. Changing metrics invalidates and relayouts with the new metrics, then resumes incremental.
+    tab.font_metrics = custom2
+    let .Some(target_b) = tab.tabs[0].dom.get_element_by_id("target-card") else { assert false; return }
+    let s2 = tab.restyle_and_relayout_mutation(.DirtyNode { node: target_b })
+    assert tab.tabs[0].doc.font_metrics == custom2
+    assert tab.tabs[0].layout_state.font_metrics == custom2
+    let .Some(target_c) = tab.tabs[0].dom.get_element_by_id("target-card") else { assert false; return }
+    tab.tabs[0].dom.set_element_attr(target_c, "class", "card active")
+    let s3 = tab.restyle_and_relayout_mutation(.Class { node: target_c, class_name: "active" })
+    assert s3.incremental_style
+    assert s3.incremental_layout
+    assert s3.full_rebuilds == 0u64
+    assert s3.reused_subtrees >= 50
+    let _ = s2
+}
+
+test "live page commit and incremental repaint emit rich CSS decorations (gradients, shadows, outlines, radii)" {
+    let html = """
+        <!doctype html><html><head><title>Live Rich</title><style>
+            body { margin: 0; background: #0f172a; color: #f8fafc; }
+            .card {
+                background: linear-gradient(90deg, #1d4ed8, #7c3aed);
+                box-shadow: 0 4px 12px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.2);
+                border: 2px dashed #475569;
+                border-radius: 12px;
+                outline: 2px solid #f59e0b;
+                padding: 12px;
+                margin: 10px;
+            }
+            .glow { background: radial-gradient(circle at 30% 40%, #22c55e, #0f172a); width: 120px; height: 80px; }
+        </style></head><body>
+            <div id="card" class="card"><h2>Rich title</h2><p>Some <a href="/x">link</a> text.</p></div>
+            <div id="glow" class="glow"></div>
+        </body></html>
+    """
+    let state = State.new(860.0, true)
+    state.commit_page(web_cap.Url.parse("https://example.org/live-rich")?, move html, true, 0)
+    let dl0 = state.tabs[0].display_list
+    assert dl0.is_balanced()
+    let lin0 = count_dl_op_kind(dl0, 1u64)
+    let rad0 = count_dl_op_kind(dl0, 2u64)
+    let sh0 = count_dl_op_kind(dl0, 3u64)
+    let out0 = count_dl_op_kind(dl0, 4u64)
+    let rad_border0 = count_dl_op_kind(dl0, 5u64)
+    assert lin0 >= 1u64
+    assert rad0 >= 1u64
+    assert sh0 >= 2u64
+    assert out0 >= 1u64
+    assert rad_border0 >= 1u64
+
+    // Live incremental repaint must keep all decorations present (no fallback to empty Map.new()).
+    let .Some(card) = state.tabs[0].dom.get_element_by_id("card") else { assert false; return }
+    let stats = state.apply_inline_style_mutation(card, "padding", "20px")
+    assert stats.incremental_style
+    assert stats.incremental_layout
+    assert stats.full_rebuilds == 0u64
+    let dl1 = state.tabs[0].display_list
+    assert dl1.is_balanced()
+    assert count_dl_op_kind(dl1, 1u64) >= 1u64
+    assert count_dl_op_kind(dl1, 2u64) >= 1u64
+    assert count_dl_op_kind(dl1, 3u64) >= 2u64
+    assert count_dl_op_kind(dl1, 4u64) >= 1u64
+    assert count_dl_op_kind(dl1, 5u64) >= 1u64
+
+    // Binary live DisplayList roundtrip matches ops bit-for-bit.
+    let bin = dl1.to_binary()
+    let dec = try paint.DisplayList.from_binary(bin.view_of())
+    assert dec.is_ok()
+    let rt = dec.ok() ?? dl1
+    assert rt.ops == dl1.ops
+}
+
+priv fn count_dl_op_kind(dl: paint.DisplayList, kind: u64) -> u64 {
+    let n: u64 = 0
+    for op in dl.ops {
+        match op {
+            .LinearGradientRect { .. } => if kind == 1u64 { n += 1 }
+            .RadialGradientRect { .. } => if kind == 2u64 { n += 1 }
+            .BoxShadow { .. } => if kind == 3u64 { n += 1 }
+            .OutlineRect { .. } => if kind == 4u64 { n += 1 }
+            .StyledBorderRect { radii, .. } => {
+                if kind == 5u64 && radii.max_radius() > 0.0 { n += 1 }
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+test "dispatch_dom_event_incremental_live and tick_incremental_live fetch incrementally with custom metrics" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let custom = layout.FontMetricsSpec {
+            char_width_ratio: 0.55
+            mono_width_ratio: 0.63
+            ascent_ratio: 1.10
+            descent_ratio: 0.35
+            leading_ratio: 0.40
+        }
+        let html = """
+            <html><head><title>Live Incremental Fetch</title><style>
+                .card { padding: 8px; background: #1e293b; border-radius: 8px; }
+                .card.hot { padding: 24px; background: linear-gradient(90deg, #1d4ed8, #7c3aed); box-shadow: 0 4px 10px rgba(0,0,0,0.4); }
+                .glow { background: radial-gradient(circle at 50% 50%, #22c55e, #0f172a); }
+            </style></head><body>
+                <button id="go">Fetch</button>
+                <div id="card" class="card glow"><p id="out">idle</p></div>
+                <p id="timed">waiting</p>
+                <script>
+                    document.getElementById("go").addEventListener("click", () => {
+                        fetch("/api/info")
+                            .then(r => r.json())
+                            .then(d => {
+                                document.getElementById("out").firstChild.nodeValue = "click:" + d.msg;
+                                document.getElementById("card").className = "card hot";
+                            });
+                    });
+                    const iv = setInterval(() => {
+                        clearInterval(iv);
+                        fetch("/api/info")
+                            .then(r => r.json())
+                            .then(d => {
+                                document.getElementById("timed").firstChild.nodeValue = "timer:" + d.msg;
+                                document.getElementById("card").setAttribute("style", "padding: 30px;");
+                            });
+                    }, 50);
+                </script>
+            </body></html>
+        """
+        let state = State.new(860.0, true)
+        state.font_metrics = custom
+        state.commit_page(web_cap.Url.parse("https://example.org/live-inc-fetch")?, move html, true, 0)
+        assert state.tabs[0].doc.font_metrics == custom
+        assert state.tabs[0].layout_state.font_metrics == custom
+        assert state.active_tab_has_pending_work()
+
+        let .Some(go_id) = state.tabs[0].dom.get_element_by_id("go") else { assert false; return }
+        assert state.dispatch_dom_event_incremental_live(go_id.raw, "click", "", "")
+        assert state.tabs[0].metrics.js_errors.is_empty()
+        assert state.tabs[0].doc.dump_text().contains("click:hello-from-live-fetch")
+        let ev_stats = state.tabs[0].last_render_stats
+        assert ev_stats.incremental_style
+        assert ev_stats.incremental_layout
+        assert ev_stats.full_rebuilds == 0u64
+        assert ev_stats.reused_subtrees > 0u64
+        assert state.tabs[0].doc.font_metrics == custom
+        assert count_dl_op_kind(state.tabs[0].display_list, 1u64) >= 1u64
+        assert count_dl_op_kind(state.tabs[0].display_list, 3u64) >= 1u64
+
+        assert state.tick_incremental_live(50)
+        assert state.tabs[0].metrics.js_errors.is_empty()
+        assert state.tabs[0].doc.dump_text().contains("timer:hello-from-live-fetch")
+        let tick_stats = state.tabs[0].last_render_stats
+        assert tick_stats.incremental_style
+        assert tick_stats.incremental_layout
+        assert tick_stats.full_rebuilds == 0u64
+        assert tick_stats.reused_subtrees > 0u64
+        assert state.tabs[0].doc.font_metrics == custom
+        assert !state.active_tab_has_pending_work()
+    }
+}
+
+test "commit_fetched_page_for_tab_live_parallel leverages Tasks CSS cascade and stays incremental" {
+    provide { NetStub, std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let fixture = make_s19_parallel_fixture()
+        let markup = fixture.0
+        let sheet = fixture.1
+        let url = web_cap.Url.parse("https://example.org/live-parallel-tab")?
+
+        let serial = State.new(900.0, true)
+        let page_s = FetchedPage {
+            final_url: url.clone()
+            html: markup.clone()
+            external_sheets: [sheet.clone()]
+            external_scripts: Map.new()
+            load_ms: 0
+        }
+        serial.commit_fetched_page_live(move page_s, true)
+
+        let parallel = State.new(900.0, true)
+        let page_p = FetchedPage {
+            final_url: url
+            html: markup
+            external_sheets: [sheet]
+            external_scripts: Map.new()
+            load_ms: 0
+        }
+        assert parallel.commit_fetched_page_for_tab_live_parallel(parallel.tabs[0].id, move page_p, true)
+
+        assert parallel.tabs[0].dom.nodes.len() >= 256
+        assert parallel.tabs[0].rule_index.is_some()
+        assert_tabs_render_equal(parallel.tabs[0], serial.tabs[0])
+
+        let .Some(pt) = parallel.tabs[0].dom.get_element_by_id("par-target") else { assert false; return }
+        parallel.tabs[0].dom.set_element_attr(pt, "class", "card active")
+        let pstats = parallel.restyle_and_relayout_mutation(.Class { node: pt, class_name: "active" })
+        assert pstats.incremental_style
+        assert pstats.incremental_layout
+        assert pstats.full_rebuilds == 0u64
+        assert parallel.tabs[0].styles.get(pt).padding.top == 20.0
+    }
+}
