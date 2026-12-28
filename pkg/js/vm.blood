@@ -665,6 +665,7 @@ pub fn Vm.new() -> Vm {
     heap.set_prop_meta(global_obj, "undefined", PropMeta { writable: false, enumerable: false, configurable: false })
 
     let _ = bind_native_global_meta(mut heap, global_env, "eval", NAT_EVAL, 1, false)
+    let _ = bind_native_global_meta(mut heap, global_env, "__vixen_eval_script", NAT_EVAL_SCRIPT, 1, false)
     let parse_int_fn = bind_native_global_meta(mut heap, global_env, "parseInt", NAT_PARSE_INT, 2, false)
     let parse_float_fn = bind_native_global_meta(mut heap, global_env, "parseFloat", NAT_PARSE_FLOAT, 1, false)
     let _ = bind_native_global_meta(mut heap, global_env, "isNaN", NAT_IS_NAN, 1, false)
@@ -1291,6 +1292,7 @@ pub fn Vm.new() -> Vm {
 /// Evaluate standalone Pure ES JS (no host/DOM attached, zero `Shared`/`Mutex`).
 pub fn Vm.eval_standalone(mut vm: Vm, source: str) -> Value fails { Error } {
     provide { HostBridge.None } {
+        let _ = vm.heap.delete_prop(vm.global_obj, "length")
         let chunk_id = compile_source(source, mut vm.ast, mut vm.chunks, mut vm.heap)?
         let gle = vm.global_lex_env
         let ge = vm.global_env
@@ -2059,6 +2061,75 @@ priv fn set_prop_init_define_slow(
     key: str,
     val: Value,
 ) -> () needs { HostBridge } fails { ExecError } {
+    if key == "__proto__" {
+        match obj {
+            .Object(oid) => {
+                let oidx = oid.raw.to_u64()
+                if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive {
+                    if val is .Object(poid) {
+                        vm.heap.set_proto(oid, .Some(poid))
+                    } else if val is .Null {
+                        vm.heap.set_proto(oid, .None)
+                    } else if val is .Proxy(ppid) {
+                        vm.heap.write_barrier_root(.Proxy(ppid))
+                        vm.heap.objects[oidx].proto_proxy = .Some(ppid)
+                    }
+                }
+            }
+            _ => {}
+        }
+        return
+    }
+    if key.starts_with("\0priv:") || key.starts_with("\0priv_brand:") {
+        let dup_err = false
+        match obj {
+            .Object(oid) => {
+                let oidx = oid.raw.to_u64()
+                if vm.heap.has_prop(oid, key) {
+                    dup_err = true
+                } else if oidx < vm.heap.objects.len() && !vm.heap.objects[oidx].extensible {
+                    fail ExecError.JsThrow(new_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot add private member to non-extensible object"))
+                } else {
+                    vm.heap.set_prop(oid, key, val)
+                }
+            }
+            .Proxy(pid) => {
+                let pidx = pid.raw.to_u64()
+                if pidx < vm.heap.proxies.len() && vm.heap.proxies[pidx].alive {
+                    let poid = match vm.heap.proxies[pidx].priv_obj {
+                        .Some(existing) => existing
+                        .None => {
+                            let fresh = vm.heap.alloc_object_with_proto(.None)
+                            vm.heap.write_barrier_root(.Object(fresh))
+                            vm.heap.proxies[pidx].priv_obj = .Some(fresh)
+                            fresh
+                        }
+                    }
+                    if vm.heap.has_prop(poid, key) {
+                        dup_err = true
+                    } else {
+                        vm.heap.set_prop(poid, key, val)
+                    }
+                }
+            }
+            .Function(fid) => {
+                let poid = vm.heap.ensure_fn_props(fid)
+                let foidx = poid.raw.to_u64()
+                if vm.heap.has_prop(poid, key) {
+                    dup_err = true
+                } else if foidx < vm.heap.objects.len() && !vm.heap.objects[foidx].extensible {
+                    fail ExecError.JsThrow(new_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot add private member to non-extensible object"))
+                } else {
+                    vm.heap.set_prop(poid, key, val)
+                }
+            }
+            _ => { dup_err = true }
+        }
+        if dup_err {
+            fail ExecError.JsThrow(new_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot initialize private member twice"))
+        }
+        return
+    }
     match obj {
         .Proxy(pid) => {
             let desc_oid = vm.heap.alloc_object()
@@ -8470,7 +8541,7 @@ priv fn run_chunk_from(
                 let fidx = fn_env.raw.to_u64()
                 if fidx < vm.heap.envs.len() && vm.heap.envs[fidx].alive {
                     if !vm.heap.envs[fidx].bindings.contains(name) {
-                        if fn_env == vm.global_env && vm.heap.has_prop(vm.global_obj, name) {
+                        if fn_env == vm.global_env && global_obj_has_own(vm, name) {
                             // Existing own global property: CreateGlobalVarBinding preserves its value & descriptor
                         } else {
                             let init_val: Value = if vm.heap.envs[fidx].parent is .Some(peid) {
@@ -8578,7 +8649,11 @@ priv fn run_chunk_from(
                 let val = if slen > 0 { stack[slen - 1] } else { Value.Undefined }
                 if slen > 0 { stack.truncate(slen - 1) }
                 let obj = if slen >= 2 { stack[slen - 2] } else { Value.Undefined }
-                if obj is .Object(oid) && !(val is .Function(_)) {
+                let raw_key_fast = vm.chunks[cid].names[ni.to_u64()]
+                let is_special_init_key = raw_key_fast == "__proto__"
+                    || raw_key_fast.starts_with("\0priv:")
+                    || raw_key_fast.starts_with("\0priv_brand:")
+                if !is_special_init_key && obj is .Object(oid) && !(val is .Function(_)) {
                     let oidx = oid.raw.to_u64()
                     if oidx < vm.heap.objects.len() && vm.heap.objects[oidx].alive && vm.heap.objects[oidx].extensible && !vm.heap.objects[oidx].has_meta {
                         let obj_shape = vm.heap.objects[oidx].shape.raw
@@ -8608,8 +8683,13 @@ priv fn run_chunk_from(
                     let dup_err = false
                     match obj {
                         .Object(oid) => {
+                            let oidx = oid.raw.to_u64()
                             if vm.heap.has_prop(oid, key) {
                                 dup_err = true
+                            } else if oidx < vm.heap.objects.len() && !vm.heap.objects[oidx].extensible {
+                                let thrown = new_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot add private member to non-extensible object")
+                                handle_js_throw(mut vm, thrown, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
+                                continue
                             } else {
                                 vm.heap.set_prop(oid, key, val)
                             }
@@ -8635,8 +8715,13 @@ priv fn run_chunk_from(
                         }
                         .Function(fid) => {
                             let poid = vm.heap.ensure_fn_props(fid)
+                            let foidx = poid.raw.to_u64()
                             if vm.heap.has_prop(poid, key) {
                                 dup_err = true
+                            } else if foidx < vm.heap.objects.len() && !vm.heap.objects[foidx].extensible {
+                                let thrown = new_realm_js_error(mut vm, vm.current_realm_global, "TypeError", "Cannot add private member to non-extensible object")
+                                handle_js_throw(mut vm, thrown, mut handlers, mut frames, mut stack, mut cid, mut bp, mut cur_env, mut fn_env, mut result_slot, mut pc)?
+                                continue
                             } else {
                                 vm.heap.set_prop(poid, key, val)
                             }
@@ -8659,6 +8744,7 @@ priv fn run_chunk_from(
                             } else if val is .Null {
                                 vm.heap.set_proto(oid, .None)
                             } else if val is .Proxy(ppid) {
+                                vm.heap.write_barrier_root(.Proxy(ppid))
                                 vm.heap.objects[oidx].proto_proxy = .Some(ppid)
                             }
                             continue
