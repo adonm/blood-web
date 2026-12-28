@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **Moved into the Vixen monorepo.** As of **v0.14.0** (`tag v0.14.0`), the 11 coupled engine packages (`web_cap`, `web_html`, `css`, `layout`, `paint`, `webidl`, `browser_ipc`, `web_storage`, `web_runtime`, `browser`, `automation`) and tooling (`tools/dev`, `wpt-runner`, `js-bench`, `blood-headless`) now live in [`adonm/vixen`](https://github.com/adonm/vixen). The `js`, `js-blood-aot`, and `wasm` packages remain pinned at `v0.14.0` here until extracted into the standalone `adonm/blood-js` repository. This repository is archived read-only; all tags and history remain available for package fetches and provenance.
+
 # blood-web
 
 Pure-Blood (**zero `unsafe`, zero FFI**) modular web-platform engine workspace — 10 coupled Apache-2.0 packages covering HTML5, CSS3/4/5, Layout, Paint, ES2025 JavaScript + DOM/CSSOM/Shadow DOM/Observers/Custom Elements/Web Animations/WebCrypto/Streams/Fetch, WebIDL, capability-gated URL/network policy, persistent origin storage, multi-process IPC, and an embeddable headless browser engine.
