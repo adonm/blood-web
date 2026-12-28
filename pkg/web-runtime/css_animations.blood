@@ -367,10 +367,6 @@ priv fn css_eval_palette_mix(raw: str, ctx: CssMathCtx) -> str {
     "palette-mix($hdr, $s1, $s2)"
 }
 
-priv fn css_tr_legacy_discrete(prop: str) -> bool {
-    prop == "display" || prop == "position"
-}
-
 priv fn css_interp_len_pct_token(a: str, b: str, p: f64, ctx: CssMathCtx) -> Option<str> {
     let alw = std.text.ascii_lower_str(a.trim())
     let blw = std.text.ascii_lower_str(b.trim())
@@ -1551,9 +1547,39 @@ priv fn css_eval_active_transition(
         _ => .None
     }
     let retargeted_trs: Vec<(f64, str, js.ObjId, Option<js.ObjId>)> = []
-    if tr_map_opt.is_none() { return .None }
+    let is_el_target = match pseudo_opt {
+        .Some(pe) => pe.is_empty()
+        .None => true
+    }
+    if is_el_target && vm.heap.get_own_prop(vm.global_obj, "\0s16_anim_obj_exposed") == .Some(.Bool(true)) {
+        if vm.heap.get_own_prop(vm.global_obj, "\0s13_active_anims") is .Some(.Array(aaid)) {
+            let an = vm.heap.array_len(aaid)
+            for ai in 0..an {
+                if vm.heap.array_get(aaid, ai) is .Object(ta) {
+                    if (vm.heap.get_own_prop(ta, "\0anim_kind") ?? .Undefined).to_display(vm.heap) != "transition" { continue }
+                    let tps = (vm.heap.get_own_prop(ta, "\0anim_playstate") ?? .Undefined).to_display(vm.heap)
+                    if tps == "idle" { continue }
+                    let owner_raw = (vm.heap.get_own_prop(ta, "\0anim_nid") ?? .Number(-1.0)).to_number(vm.heap).to_u32()
+                    if owner_raw == nid.raw { continue }
+                    if vm.heap.get_own_prop(ta, "\0anim_effect") is .Some(.Object(eo))
+                        && vm.heap.get_own_prop(eo, "target") is .Some(.DomNode(tnid))
+                        && tnid.raw == nid.raw
+                    {
+                        if vm.heap.get_own_prop(ta, "\0tr_rec") is .Some(.Object(rec))
+                            && vm.heap.get_own_prop(rec, "done") != .Some(.Bool(true))
+                        {
+                            let gen = (vm.heap.get_own_prop(rec, "\0tr_gen") ?? .Number(0.0)).to_number(vm.heap)
+                            let tp = (vm.heap.get_own_prop(ta, "transitionProperty") ?? .Undefined).to_display(vm.heap)
+                            retargeted_trs.push((gen, tp, rec, .Some(ta)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if tr_map_opt.is_none() && retargeted_trs.is_empty() { return .None }
     let has_custom = vm.heap.get_own_prop(vm.global_obj, "\0s16_any_custom_tr_kfs") == .Some(.Bool(true))
-    if !has_custom {
+    if !has_custom && retargeted_trs.is_empty() {
         let .Some(tr_map) = tr_map_opt else { return .None }
         let .Some(.Object(rec)) = vm.heap.get_own_prop(tr_map, prop) else { return .None }
         if vm.heap.get_own_prop(rec, "done") is .Some(.Bool(true)) { return .None }
@@ -1980,38 +2006,6 @@ priv fn css_resolve_custom_props(
     css_resolve_custom_props_full(vm, web, dom, nid, pseudo_opt, rules, reg_props, keyframes, true).values
 }
 
-priv fn css_record_fast_prop_snapshot(
-    mut vm: js.Vm,
-    web: WebState,
-    dom: web_html.Arena,
-    nid: web_html.NodeId,
-    prop_raw: str,
-    resolved: str,
-) {
-    if web.css_rules_has_transition_decl || web.css_rules_has_starting_style { return }
-    if resolved.is_empty() || nid.index() >= dom.nodes.len() || !dom.is_connected(nid) { return }
-    if !(dom.nodes[nid.index()].kind is .Element(_)) { return }
-    if dom.get_element_attr(nid, "style") is .Some(st) && st.contains("transition") { return }
-    if vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}").is_some() { return }
-    let prop = dom_style_alias_key(css_prop_name(prop_raw))
-    if prop.is_empty() || prop.starts_with("transition") || prop.starts_with("animation") || prop == "overlay" || prop == "all" {
-        return
-    }
-    let snap_oid = match vm.heap.get_own_prop(vm.global_obj, "\0tr_snap_${nid.raw}") {
-        .Some(.Object(o)) => o
-        _ => {
-            let o = vm.heap.alloc_object_with_proto(.None)
-            vm.heap.set_prop(vm.global_obj, "\0tr_snap_${nid.raw}", .Object(o))
-            o
-        }
-    }
-    vm.heap.set_prop(snap_oid, "\0snapped", .Bool(true))
-    let entry = vm.heap.alloc_object_with_proto(.None)
-    vm.heap.set_prop(entry, "v", .Str(vm.heap.alloc_str(resolved)))
-    vm.heap.set_prop(entry, "t", .Bool(false))
-    vm.heap.set_prop(snap_oid, prop, .Object(entry))
-}
-
 priv fn css_snapshot_prop_for_transition(mut vm: js.Vm, mut web: WebState, dom: web_html.Arena, nid: web_html.NodeId, prop_raw: str) {
     if nid.index() >= dom.nodes.len() || !dom.is_connected(nid) { return }
     if !(dom.nodes[nid.index()].kind is .Element(_)) { return }
@@ -2023,16 +2017,17 @@ priv fn css_snapshot_prop_for_transition(mut vm: js.Vm, mut web: WebState, dom: 
     }
     let any_state = vm.heap.get_own_prop(vm.global_obj, "\0has_any_tr_state") == .Some(.Bool(true))
         || vm.heap.get_own_prop(vm.global_obj, "\0tr_active_${nid.raw}").is_some()
-    if !web.css_rules_has_transition_decl && !web.css_rules_has_starting_style && !quick_inline_tr && !any_state {
-        return
-    }
+    let doc_may_tr = web.css_rules_has_transition_decl
+        || web.css_rules_has_starting_style
+        || quick_inline_tr
+        || any_state
     if web.tr_snap_el_epoch != web.style_epoch || web.tr_snap_el_dom_epoch != web.dom_mutation_epoch {
         web.tr_snap_el_done.clear()
         web.tr_snap_el_epoch = web.style_epoch
         web.tr_snap_el_dom_epoch = web.dom_mutation_epoch
     }
     let already_snapped = web.tr_snap_el_done.contains(nid.raw)
-    if !already_snapped && !web.css_rules_has_sibling_sel && !web.css_rules_has_state_pseudo {
+    if !already_snapped && !web.css_rules_has_sibling_sel && !web.css_rules_has_state_pseudo && !web.css_rules_has_container {
         if web.tr_snap_fp != web.css_rules_cache_fp {
             web.tr_snap_sigs.clear()
             web.tr_snap_fp = web.css_rules_cache_fp.clone()
@@ -2043,7 +2038,13 @@ priv fn css_snapshot_prop_for_transition(mut vm: js.Vm, mut web: WebState, dom: 
             .None => false
         }
         if same_sig && vm.heap.get_own_prop(vm.global_obj, "\0tr_snap_${nid.raw}") is .Some(.Object(so)) {
-            if vm.heap.get_own_prop(so, prop) is .Some(.Object(_)) {
+            if !doc_may_tr
+                || prop.starts_with("transition")
+                || prop.starts_with("animation")
+                || prop == "overlay"
+                || prop == "all"
+                || vm.heap.get_own_prop(so, prop) is .Some(.Object(_))
+            {
                 let _ = web.tr_snap_el_done.insert(nid.raw)
                 return
             }
@@ -2055,11 +2056,6 @@ priv fn css_snapshot_prop_for_transition(mut vm: js.Vm, mut web: WebState, dom: 
         if prop.starts_with("transition") || prop.starts_with("animation") || prop == "overlay" || prop == "all" {
             return
         }
-        let inline_s = dom.get_element_attr(nid, "style") ?? ""
-        let doc_may_tr = web.css_rules_has_transition_decl
-            || web.css_rules_has_starting_style
-            || inline_s.contains("transition")
-            || any_state
         if !doc_may_tr {
             return
         }
@@ -2085,7 +2081,7 @@ priv fn css_snapshot_prop_for_transition(mut vm: js.Vm, mut web: WebState, dom: 
         return
     }
     let _ = web.tr_snap_el_done.insert(nid.raw)
-    if !web.css_rules_has_sibling_sel && !web.css_rules_has_state_pseudo {
+    if !web.css_rules_has_sibling_sel && !web.css_rules_has_state_pseudo && !web.css_rules_has_container {
         if web.tr_snap_fp != web.css_rules_cache_fp {
             web.tr_snap_sigs.clear()
             web.tr_snap_fp = web.css_rules_cache_fp.clone()
@@ -2147,7 +2143,11 @@ priv fn css_snapshot_prop_for_transition(mut vm: js.Vm, mut web: WebState, dom: 
         }
     }
     if has_tr {
-        if web.tr_last_sync_epoch != .Some(web.dom_mutation_epoch) {
+        if web.tr_last_sync_epoch != .Some(web.dom_mutation_epoch)
+            || web.tr_last_sync_style_epoch != .Some(web.style_epoch)
+            || web.css_rules_has_container
+            || root.raw != web_html.ROOT_NODE.raw
+        {
             css_sync_transitions_for_el(mut vm, mut web, dom, nid)
         }
         // Ensure the queried property itself (e.g. implicit initial value like `padding-left: 0px`)
@@ -2207,15 +2207,17 @@ priv fn css_snapshot_prop_for_transition(mut vm: js.Vm, mut web: WebState, dom: 
         vh: vh_tr
         doc_seed: root.raw
     }
-    let (val, vt) = s14_transition_prop_canonical_val(vm, web, dom, nid, prop, cmap, rules, after_res, after_res, reg_props, tr_ctx)
-    let entry = vm.heap.alloc_object_with_proto(.None)
-    vm.heap.set_prop(entry, "v", .Str(vm.heap.alloc_str(val)))
-    vm.heap.set_prop(entry, "t", .Bool(vt))
-    vm.heap.set_prop(snap_oid, prop, .Object(entry))
+    let updated_snap: Set<str> = Set.new()
+    if !prop.starts_with("transition") && !prop.starts_with("animation") && prop != "overlay" && prop != "all" {
+        let (val, vt) = s14_transition_prop_canonical_val(vm, web, dom, nid, prop, cmap, rules, after_res, after_res, reg_props, tr_ctx)
+        let entry = vm.heap.alloc_object_with_proto(.None)
+        vm.heap.set_prop(entry, "v", .Str(vm.heap.alloc_str(val)))
+        vm.heap.set_prop(entry, "t", .Bool(vt))
+        vm.heap.set_prop(snap_oid, prop, .Object(entry))
+        let _ = updated_snap.insert(prop.clone())
+    }
     // Also snapshot cascaded properties on the element (expanding shorthands) so flushing style
     // via any property (e.g. `getComputedStyle(el).paddingLeft` or `.transitionProperty`) captures before-change values!
-    let updated_snap: Set<str> = Set.new()
-    let _ = updated_snap.insert(prop.clone())
     for ck in cmap.keys_view() {
         if ck.starts_with("transition") || ck.starts_with("animation") || ck == "overlay" || ck == "all" { continue }
         for sp in s13_expand_shorthand_for_transition(ck) {
@@ -2608,7 +2610,7 @@ priv fn css_sync_transitions_for_el_cached(
                 let combined_dur = ts.dur_ms + ts.delay_ms
                 let wa_covered = s16_has_active_wa_anim_on_prop(vm, web, nid, prop)
                 let can_tr = !wa_covered && combined_dur > 0.0
-                    && (ts.allow_discrete || css_tr_legacy_discrete(prop) || css_interpolate_values(prop, syn_opt, old_v, new_v, 0.5, tr_ctx, false).is_some())
+                    && (ts.allow_discrete || css_interpolate_values(prop, syn_opt, old_v, new_v, 0.5, tr_ctx, false).is_some())
                 if can_tr {
                     // Preserve taint & compute reversing shortening factor if retargeting mid-transition!
                     let from_v = old_v.clone()
@@ -2674,7 +2676,7 @@ priv fn css_sync_transitions_for_el_cached(
                     vm.heap.set_prop(rec, "delay", .Number(eff_delay))
                     vm.heap.set_prop(rec, "start", .Number(vm.now_ms.to_f64()))
                     vm.heap.set_prop(rec, "easing", .Str(vm.heap.alloc_str(ts.easing)))
-                    vm.heap.set_prop(rec, "discrete", .Bool(ts.allow_discrete || css_tr_legacy_discrete(prop)))
+                    vm.heap.set_prop(rec, "discrete", .Bool(ts.allow_discrete))
                     vm.heap.set_prop(rec, "done", .Bool(false))
                     vm.heap.set_prop(rec, "\0tr_gen", .Number(gen_val))
                     vm.heap.set_prop(rec, "\0tr_orig_from", .Str(vm.heap.alloc_str(orig_from_v)))
@@ -2729,10 +2731,13 @@ priv fn css_sync_transitions_for_el_cached(
 
 priv fn css_sync_transitions_all(mut vm: js.Vm, mut web: WebState, dom: web_html.Arena) {
     // Epoch fast-path: skip full tree scan when DOM/styles have not changed since last sync!
-    if web.tr_last_sync_epoch == .Some(web.dom_mutation_epoch) {
+    if web.tr_last_sync_epoch == .Some(web.dom_mutation_epoch)
+        && web.tr_last_sync_style_epoch == .Some(web.style_epoch)
+    {
         return
     }
     web.tr_last_sync_epoch = .Some(web.dom_mutation_epoch)
+    web.tr_last_sync_style_epoch = .Some(web.style_epoch)
     s13_ensure_rules_cache(mut vm, mut web, dom, web_html.ROOT_NODE)
     let any_sheet_or_adopted_tr = web.css_rules_has_transition_decl || web.css_rules_has_starting_style
     let any_tr = any_sheet_or_adopted_tr
@@ -2870,7 +2875,7 @@ priv fn css_sync_transitions_all(mut vm: js.Vm, mut web: WebState, dom: web_html
             }
         } else { false }
         if may_match_el_tr {
-            let can_skip = !web.css_rules_has_sibling_sel && !web.css_rules_has_state_pseudo
+            let can_skip = !web.css_rules_has_sibling_sel && !web.css_rules_has_state_pseudo && !web.css_rules_has_container
             let el_sig = if can_skip { css_el_cascade_sig(dom, nid, "", true) } else { "" }
             let unchanged = can_skip && match web.tr_sync_sigs.lookup(nid.raw) {
                 .Some(prev) => prev == el_sig
@@ -9428,7 +9433,7 @@ priv fn s14_sync_pseudo_transitions_for_el_cached(
                     } else { .None }
                     let combined_dur = ts.dur_ms + ts.delay_ms
                     let can_tr = combined_dur > 0.0
-                        && (ts.allow_discrete || css_tr_legacy_discrete(prop) || css_interpolate_values(prop, syn_opt, old_v, new_v, 0.5, tr_ctx, false).is_some())
+                        && (ts.allow_discrete || css_interpolate_values(prop, syn_opt, old_v, new_v, 0.5, tr_ctx, false).is_some())
                     if can_tr {
                         let from_v = old_v.clone()
                         let from_t = old_t
@@ -9460,7 +9465,7 @@ priv fn s14_sync_pseudo_transitions_for_el_cached(
                         vm.heap.set_prop(rec, "delay", .Number(ts.delay_ms))
                         vm.heap.set_prop(rec, "start", .Number(vm.now_ms.to_f64()))
                         vm.heap.set_prop(rec, "easing", .Str(vm.heap.alloc_str(ts.easing)))
-                        vm.heap.set_prop(rec, "discrete", .Bool(ts.allow_discrete || css_tr_legacy_discrete(prop)))
+                        vm.heap.set_prop(rec, "discrete", .Bool(ts.allow_discrete))
                         vm.heap.set_prop(rec, "done", .Bool(false))
                         vm.heap.set_prop(rec, "\0tr_gen", .Number(gen_val))
                         vm.heap.set_prop(tr_active, prop, .Object(rec))
