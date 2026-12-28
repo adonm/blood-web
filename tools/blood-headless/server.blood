@@ -20,6 +20,7 @@ pub struct DriverState {
     pub pool: automation.SessionPool
     pub host: str = "127.0.0.1"
     pub port: u16 = 4444u16
+    pub browser_id: str = "blood-1"
 }
 
 /// Create a fresh `DriverState` bound to `host` and `port`.
@@ -28,7 +29,30 @@ pub fn DriverState.new(host: str, port: u16) -> DriverState {
         pool: automation.SessionPool.new()
         host: host.clone()
         port
+        browser_id: "blood-1"
     }
+}
+
+/// Create `user_data_dir` if needed and write `<user_data_dir>/DevToolsActivePort`
+/// containing `<port>\n/devtools/browser/<browser_id>`.
+pub fn write_devtools_active_port(
+    user_data_dir: str,
+    port: u16,
+    browser_id: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let dir = user_data_dir.trim()
+    if dir.is_empty() {
+        return .Err("empty user-data-dir")
+    }
+    if (try std.sys.Fs.make_dir_all(dir)).ok().is_none() {
+        return .Err("failed to create user-data-dir '$dir'")
+    }
+    let path = std.path.join(dir, "DevToolsActivePort")
+    let content = "$port\n/devtools/browser/$browser_id"
+    if (try std.sys.write_text(path, content)).ok().is_none() {
+        return .Err("failed to write '$path'")
+    }
+    .Ok(move path)
 }
 
 // ---------------------------------------------------------------------------
@@ -304,12 +328,12 @@ pub fn route_http_request(mut state: DriverState, req: HttpRequest) -> RouteActi
 
     // Chrome DevTools Protocol Discovery: GET /json/version
     if req.method == "GET" && req.path == "/json/version" {
-        let ws_url = "ws://$authority/devtools/browser"
+        let ws_url = "ws://$authority/devtools/browser/${state.browser_id}"
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_str("Browser", "blood-headless/0.1.0")
         w.field_str("Protocol-Version", "1.3")
-        w.field_str("User-Agent", "blood-headless/0.1.0")
+        w.field_str("User-Agent", "BloodHeadless/0.1.0")
         w.field_str("V8-Version", "blood-js/0.1.0")
         w.field_str("webSocketDebuggerUrl", ws_url)
         w.end_object()
@@ -391,8 +415,13 @@ pub fn route_http_request(mut state: DriverState, req: HttpRequest) -> RouteActi
     ))
 }
 
-/// Dispatch a decoded UTF-8 WebSocket text message according to `proto`.
-pub fn dispatch_ws_text(mut state: DriverState, proto: WsProtocol, text: str) -> str {
+/// Dispatch a decoded UTF-8 WebSocket text message according to `proto`,
+/// returning `(primary_response, emitted_events)`.
+pub fn dispatch_ws_text_with_events(
+    mut state: DriverState,
+    proto: WsProtocol,
+    text: str,
+) -> (str, Vec<str>) {
     match proto {
         .Bidi(opt_sid) => {
             if opt_sid is .Some(sid) {
@@ -400,7 +429,7 @@ pub fn dispatch_ws_text(mut state: DriverState, proto: WsProtocol, text: str) ->
                     state.pool.active_session_id = .Some(sid.clone())
                 }
             }
-            automation.handle_bidi_json(mut state.pool, text)
+            (automation.handle_bidi_json(mut state.pool, text), [])
         }
         .Cdp(opt_sid) => {
             if opt_sid is .Some(sid) {
@@ -408,9 +437,9 @@ pub fn dispatch_ws_text(mut state: DriverState, proto: WsProtocol, text: str) ->
                     state.pool.active_session_id = .Some(sid.clone())
                 }
             }
-            automation.handle_cdp_json(mut state.pool, text)
+            automation.handle_cdp_json_with_events(mut state.pool, text)
         }
-        .Mcp => automation.handle_mcp_json(mut state.pool, text)
+        .Mcp => (automation.handle_mcp_json(mut state.pool, text), [])
     }
 }
 
@@ -456,6 +485,25 @@ priv fn consume_prefix(mut buf: std.bytes.Bytes, n: u64) {
 priv fn enqueue_tx(mut conn: ClientConn, bytes: [u8]) {
     if bytes.len == 0u64 { return }
     conn.tx.push_bytes(bytes)
+}
+
+priv fn enqueue_ws_dispatch(
+    mut state: DriverState,
+    mut conn: ClientConn,
+    proto: WsProtocol,
+    text: str,
+) {
+    let pair = dispatch_ws_text_with_events(mut state, proto, text)
+    if !pair.0.is_empty() {
+        let out = encode_ws_text(pair.0)
+        enqueue_tx(mut conn, out.view_of())
+    }
+    for ev in pair.1 {
+        if !ev.is_empty() {
+            let ev_out = encode_ws_text(ev)
+            enqueue_tx(mut conn, ev_out.view_of())
+        }
+    }
 }
 
 priv fn process_ws_buffer(mut state: DriverState, mut conn: ClientConn, proto: WsProtocol) {
@@ -531,11 +579,7 @@ priv fn process_ws_buffer(mut state: DriverState, mut conn: ClientConn, proto: W
                             conn.close_after_flush = true
                             return
                         }
-                        let resp = dispatch_ws_text(mut state, proto, text)
-                        if !resp.is_empty() {
-                            let out = encode_ws_text(resp)
-                            enqueue_tx(mut conn, out.view_of())
-                        }
+                        enqueue_ws_dispatch(mut state, mut conn, proto, text)
                     }
                 } else {
                     let close_bytes = encode_ws_close(1002u16, "Unsupported opcode")
@@ -689,12 +733,73 @@ priv fn update_conn_interest(
     true
 }
 
+priv fn announce_driver_ready(
+    state: DriverState,
+    user_data_dir: Option<str>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
+    if user_data_dir is .Some(dir) {
+        if write_devtools_active_port(dir, state.port, state.browser_id) is .Err(msg) {
+            return .Err(move msg)
+        }
+    }
+    let auth = format_authority(state.host, state.port)
+    let ws_url = "ws://$auth/devtools/browser/${state.browser_id}"
+    std.sys.Stdio.eprintln("DevTools listening on $ws_url")
+    let _ = (try std.sys.Stdio.write_out("blood-headless driver listening on http://$auth\n")).ok()
+    .Ok(())
+}
+
+priv fn accept_pending_conns(
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+    mut next_token: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(cfd) => {
+                let tok = next_token
+                next_token += 1u64
+                if (try std.sys.Poll.register_fd(
+                    mut poller,
+                    cfd.borrow(),
+                    std.sys.Token { raw: tok },
+                    std.sys.Interest.of(.Readable),
+                )).ok().is_some() {
+                    conns.push(ClientConn {
+                        token: tok
+                        fd: move cfd
+                        mode: .Http
+                        rx: std.bytes.Bytes.with_capacity(4096u64)
+                        tx: std.bytes.Bytes.new()
+                        tx_offset: 0u64
+                        close_after_flush: false
+                        frag_active: false
+                        frag_opcode: 0u8
+                        frag_payload: std.bytes.Bytes.new()
+                        want_write: false
+                    })
+                } else {
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+            .Err(err) => {
+                if err.kind == .WouldBlock {
+                    break
+                }
+                break
+            }
+        }
+    }
+}
+
 /// Start the loopback-only HTTP/1.1 + WebSocket WebDriver BiDi / CDP / MCP server.
 /// Multiplexes concurrent HTTP and WebSocket connections via `std.sys.Poll`.
 pub fn run_driver_server(
     host: str,
     port: u16,
-) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    user_data_dir: Option<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     let addr = match resolve_loopback_bind_addr(host, port) {
         .Ok(a) => a
         .Err(msg) => {
@@ -736,8 +841,13 @@ pub fn run_driver_server(
 
     let actual_port = (try std.sys.Net.local_port(listener)).ok() ?? port
     let state = DriverState.new(host, actual_port)
-    let auth = format_authority(host, actual_port)
-    let _ = (try std.sys.Stdio.write_out("blood-headless driver listening on http://$auth\n")).ok()
+    if announce_driver_ready(state, user_data_dir) is .Err(msg) {
+        let _ = (try std.sys.Poll.deregister_fd(mut poller, listener.borrow())).ok()
+        let _ = (try std.sys.Poll.close(mut poller)).ok()
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.eprintln("blood-headless driver: $msg")
+        return 1u8
+    }
 
     let conns: Vec<ClientConn> = []
     let next_token: u64 = 1u64
@@ -751,42 +861,7 @@ pub fn run_driver_server(
         let _ = ready
         for ev in events {
             if ev.token.raw == LISTENER_TOKEN {
-                while true {
-                    match try std.sys.Net.accept_nonblocking(listener) {
-                        .Ok(cfd) => {
-                            let tok = next_token
-                            next_token += 1u64
-                            if (try std.sys.Poll.register_fd(
-                                mut poller,
-                                cfd.borrow(),
-                                std.sys.Token { raw: tok },
-                                std.sys.Interest.of(.Readable),
-                            )).ok().is_some() {
-                                conns.push(ClientConn {
-                                    token: tok
-                                    fd: move cfd
-                                    mode: .Http
-                                    rx: std.bytes.Bytes.with_capacity(4096u64)
-                                    tx: std.bytes.Bytes.new()
-                                    tx_offset: 0u64
-                                    close_after_flush: false
-                                    frag_active: false
-                                    frag_opcode: 0u8
-                                    frag_payload: std.bytes.Bytes.new()
-                                    want_write: false
-                                })
-                            } else {
-                                std.sys.Net.close_quiet(move cfd)
-                            }
-                        }
-                        .Err(err) => {
-                            if err.kind == .WouldBlock {
-                                break
-                            }
-                            break
-                        }
-                    }
-                }
+                accept_pending_conns(listener, mut poller, mut conns, mut next_token)
             } else if find_conn_index(conns, ev.token.raw) is .Some(idx) {
                 let alive = true
                 if ev.error {
