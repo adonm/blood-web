@@ -110,6 +110,10 @@ Synthesized from 20 practical + academic research dossiers (`/tmp/opencode/ds-re
   - **General CFG-SSA Tier-2 AOT (`pkg/js-blood-aot`, `P04`):** Immutable Tier-0 IC feedback snapshot → CFG-SSA `T2IR` with `deopt_id` frame states → `AV` widening/narrowing range analysis → Partial Escape Analysis (PEA) scalar replacement → loop/SLP `std.simd.{f64x4, i32x4, u8x32}` vectorization → off-thread compilation & canonical-header OSR.
 - [ ] **21D — Kernel-Sealed Per-Document Process Sandboxing & Sealed `memfd` IPC (`P09`, `pkg/browser` + `pkg/browser-ipc`):**
   - Pure `browser-ipc` contracts (`sandbox.blood` `SandboxPlan` + seccomp-BPF builder, `shm_ring.blood` authenticated binary SPSC ring with monotonic seq/nonce/epoch BLAKE3 `OriginCapToken`); fail-closed `PR_SET_NO_NEW_PRIVS` → Landlock empty FS/TCP + ABI-6 IPC → cgroup v2 → ~40-syscall `seccomp-bpf` allowlist → `close_range`; sealed `memfd` SPSC rings over `std.SharedRwPin` + `eventfd` + `F_SEAL_WRITE` display-list/RGBA blobs; move SOP/CORS/CSP3/cookies/storage authority exclusively into broker.
+  - **Hemoglobin-Informed Architecture Principles:** Keep the entire page engine strictly `caps: []` (bytes in, typed protocol messages out); browser process trusts no page message and validates every origin/CORS/cookie/storage boundary; enforce strict *never-trap-on-input* bounds across HTML/CSS/JS/Wasm/font/image/PDF parsers; use `std.mem.replace` zero-copy lending across engine↔Wasm↔paint↔storage boundaries; version every on-disk binary format with backward-compatibility fixture tests (`kept_tests`).
+- [ ] **21E — `adonm/blood-js` Engine Cutover (Waves 1–3 Shipped, Wave 4 In Progress):**
+  - `adonm/blood-js` (`pkg/web_js`, `pkg/wasm`, `pkg/wasm_js`, `pkg/js_blood_aot`) is extracted and has shipped **40,839/40,839 (100%)** ES2025-core, **4,628/4,628 (100%)** TC39 Temporal, **1,296/1,296 (100%)** non-Temporal ECMA-402 Intl, **64/64 (100%)** ShadowRealm, **511/511 (100%)** Atomics/SAB, **1,757/1,760** ES Modules + TLA + import attributes, Wasm tail calls / extended-const / multi-memory, and live `wasm_js` re-entrancy.
+  - Wave 4 in `blood-js` adds Intl↔Temporal integration, real `.stack` + `Error.prepareStackTrace`, zero-copy Wasm memory lending, `HostBridge` GC/zero-park overhaul, and Annex B closure — preparing `blood-web`'s `pkg/web-runtime` for a clean zero-park cutover onto `adonm/blood-js`.
 
 ---
 
@@ -126,6 +130,7 @@ Synthesized from 20 practical + academic research dossiers (`/tmp/opencode/ds-re
 
 ---
 
-## Sprint 23 — Optional Desktop Shell & Pure-Blood Typography/Media (Future)
+## Sprint 23 — Optional Desktop Shell, Accessibility & Pure-Blood Typography/Media (Future)
 
-- [ ] Native Linux Wayland/X11 window host (`blood-wayland-shm`), engine-rendered browser chrome, pure-Blood OpenType font shaper/rasterizer (`blood-woff`, `blood-font-raster`), and PDF viewer/exporter.
+- [ ] Isolated window-host process model (Linux Wayland/X11 via `blood-wayland-shm` with engine-rendered chrome, D-Bus screen-reader accessibility bridge, and zero-trust window protocol).
+- [ ] Pure-Blood OpenType font shaper/rasterizer (`blood-woff`, `blood-font-raster`), PDF viewer/exporter, and optional WebRTC media/data-channel stack.
