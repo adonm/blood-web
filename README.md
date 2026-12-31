@@ -1,120 +1,47 @@
-> [!IMPORTANT]
-> **Moved into the Vixen monorepo.** As of **v0.14.0** (`tag v0.14.0`), the 11 coupled engine packages (`web_cap`, `web_html`, `css`, `layout`, `paint`, `webidl`, `browser_ipc`, `web_storage`, `web_runtime`, `browser`, `automation`) and tooling (`tools/dev`, `wpt-runner`, `js-bench`, `blood-headless`) now live in [`adonm/vixen`](https://github.com/adonm/vixen). The `js`, `js-blood-aot`, and `wasm` packages remain pinned at `v0.14.0` here until extracted into the standalone `adonm/blood-js` repository. This repository is archived read-only; all tags and history remain available for package fetches and provenance.
-
 # blood-web
 
-Pure-Blood (**zero `unsafe`, zero FFI**) modular web-platform engine workspace — 10 coupled Apache-2.0 packages covering HTML5, CSS3/4/5, Layout, Paint, ES2025 JavaScript + DOM/CSSOM/Shadow DOM/Observers/Custom Elements/Web Animations/WebCrypto/Streams/Fetch, WebIDL, capability-gated URL/network policy, persistent origin storage, multi-process IPC, and an embeddable headless browser engine.
+Pure-Blood (**zero `unsafe`, zero FFI**) modular web-platform engine workspace for Blood `0.0.28` — 12 coupled Apache-2.0 packages covering HTML5, CSS3/4/5, Layout, Paint, DOM/CSSOM/Shadow DOM/Observers/Custom Elements/Web Animations/Streams/Fetch/Canvas2D/IndexedDB/Workers, capability-gated URL/network policy, persistent origin storage, multi-process browser IPC, embeddable headless browser engine, and CDP / WebDriver BiDi / MCP automation.
 
-## Design Principles
+Powers the [`adonm/vixen`](https://github.com/adonm/vixen) native GPU desktop browser and standalone `blood-headless` CLI.
 
-1. **Zero `unsafe`, zero FFI:** Every package in this workspace compiles with Blood's pure safe subset — no raw pointers, no C shims, no platform windowing coupling.
-2. **Explicit capabilities (`caps: []` by default):** 8 of 10 packages declare empty capabilities (`caps: []`); only `web-storage` and `browser` request `[.Clock, .Fs, .Stdio]`. Network and filesystem access flow through explicit Blood `service` / `layer` / `needs` / `fails` effects.
-3. **Flat arenas, `Copy` `u32` handles:** `html.Arena` (`NodeId`), `css.Tree`, `layout.DisplayDoc` (`BlockId`), `paint.DisplayList`, and `js.Heap` (`ObjId`/`StrId`/`FnId`) live in contiguous `Vec`s with zero reference-counting cycles.
-4. **Deterministic offline testing:** Every stage is verified with `Net.Offline`, `MemFs`, and `Clock.Fixed` via `provide {}` (`490/490` workspace tests, `0` lint findings).
-
----
-
-## Architecture
-
-<p align="center">
-  <img src="docs/diagrams/engine-pipeline.svg" alt="blood-web Flat-Arena Rendering and Script Pipeline" />
-</p>
-
-<p align="center">
-  <img src="docs/diagrams/ecosystem-tiers.svg" alt="3-Tier Zero-Unsafe Blood Browser Stack" />
-</p>
-
-See [`ARCHITECTURE.md`](ARCHITECTURE.md) for package dependencies, capability boundaries, and arena layouts, and [`ROADMAP.md`](ROADMAP.md) for the multi-sprint conformance, pure-safe JS VM performance, SIMD/parallel engine, and opt-in JIT roadmap.
+> **Note:** Historical tag [`v0.14.0`](https://github.com/adonm/blood-web/tree/v0.14.0) remains intact for legacy pinned references; standalone engines now live in dedicated Blood `0.0.28` repositories: [`blood-js`](https://github.com/adonm/blood-js), [`blood-webidl`](https://github.com/adonm/blood-webidl), [`blood-sandbox-ipc`](https://github.com/adonm/blood-sandbox-ipc), [`blood-http-cache`](https://github.com/adonm/blood-http-cache) (`http_cache`, `http_cache_disk`, `web_charset`, `web_encoding`), and [`blood-crypto`](https://github.com/adonm/blood-crypto) (`web_crypto`).
 
 ## Workspace Packages
 
 | Directory | Package | Capabilities | Scope |
 |---|---|---|---|
-| `pkg/web-cap` | `web_cap` | `[]` | WHATWG `Url` (`100%` WPT), charset decode, decompression, `Net`/`AssetNet`/`PermissionPolicy` |
-| `pkg/html` | `html` | `[]` | HTML5 tokenizer & 21-mode tree builder (`100%` `html5lib` at `125.6 MB/s`), flat `Arena` |
+| `pkg/web_cap` | `web_cap` | `[]` | WHATWG `Url`, decompression, `Net`/`AssetNet`/`PermissionPolicy` |
+| `pkg/browser_ipc` | `browser_ipc` | `[]` | Browser IPC protocol, framing, site isolation (`site_key_for_url`) |
+| `pkg/web_html` | `web_html` | `[]` | HTML5 tokenizer & 21-mode tree builder, flat `Arena` |
 | `pkg/css` | `css` | `[]` | Selectors L4, Color 4/5, `@layer`/`@scope`/`@container`/`@function`/Nesting, Bloom `RuleIndex` |
 | `pkg/layout` | `layout` | `[]` | BFC, IFC, Flexbox, 2D Grid, Tables, Floats, Positioned (`sticky`/`fixed`/abspos), CSSOM metrics |
-| `pkg/paint` | `paint` | `[]` | Flat GPU `DisplayList`, gradients, SDF shadows, borders, hit-testing, SVG & Canvas2D recorder |
-| `pkg/js` | `js` | `[]` | ES2025 bytecode VM (`99.934%` Test262-full), handle GC, DOM/CSSOM/Shadow/Observers/CE/Streams/Fetch/WebCrypto |
-| `pkg/webidl` | `webidl` | `[]` | WHATWG WebIDL parser, embedded browser spec registry, Blood binding codegen |
-| `pkg/browser-ipc` | `browser_ipc` | `[]` | Length-prefixed JSON IPC framing, Base64 codec, strict origin `site_key_for_url` policy |
-| `pkg/web-storage` | `web_storage` | `[.Clock, .Fs, .Stdio]` | RFC 6265bis `CookieJar`, `bsqlite` `BrowserDb`, HTML `<form>` encoding, TOML settings |
-| `pkg/browser` | `browser` | `[.Clock, .Fs, .Stdio]` | Embeddable headless multi-tab engine (history, subresources, `@import`, `view-source:`, PDF) |
+| `pkg/paint` | `paint` | `[]` | Flat GPU `DisplayList`, gradients, SDF shadows, borders, hit-testing, SVG, tile cache, viewport compositor |
+| `pkg/web_runtime` | `web_runtime` | `[]` | DOM, CSSOM, Shadow DOM, Observers, Custom Elements, Web Animations, Streams, Fetch, Canvas2D, IndexedDB, Workers, WebCrypto/Encoding JS bindings |
+| `pkg/tab_plan` | `tab_plan` | `[]` | DOM preorder, `<base href>`, script planning, responsive images, Canvas2D command conversion |
+| `pkg/web_storage` | `web_storage` | `[.Clock, .Fs, .Random, .Stdio]` | RFC 6265bis `CookieJar`, `bsqlite` `BrowserDb`, HTML `<form>` encoding, settings |
+| `pkg/browser` | `browser` | `[.Clock, .Fs, .Random, .Stdio, .Scheduler]` | Embeddable headless multi-tab engine (history, subresources, `@import`, `view-source:`, PDF) |
+| `pkg/automation` | `automation` | `[.Clock, .Fs, .Random, .Stdio, .Scheduler]` | Multi-page `SessionPool`, Markdown/A11y/JSON extraction, audit, CDP, W3C WebDriver BiDi, MCP |
+| `pkg/vixen_driver` | `vixen_driver` | `[.Clock, .Fs, .Net, .Random, .Scheduler, .Stdio]` | Loopback HTTP/1.1 + RFC 6455 WebSocket driver for CDP/BiDi/MCP |
 
----
+## Tools
 
-## Conformance (`v0.12.0`, Blood `0.0.22`)
+| Directory | Package | Scope |
+|---|---|---|
+| `tools/blood-headless` | `blood_headless` | Standalone headless browser CLI & CDP/BiDi/MCP server |
+| `tools/wpt-runner` | `wpt_runner` | Minimal headless WPT, JS, and Paint conformance runner |
+| `tools/js-bench` | `js_bench` | JS & DOM microbenchmarks and PGO training workload |
+| `tools/dev` | `dev` | Workspace verification, WPT orchestration, safety audit, and benchmark CLI |
 
-<p align="center">
-  <img src="docs/diagrams/conformance-overview.svg" alt="blood-web v0.12.0 Official Spec Conformance Scoreboard" />
-</p>
+## Quickstart
 
-- **HTML5 (`html5lib-tests`, 57 `.dat`):** `1,792 / 1,792` (**100.0%**) at `125.6 MB/s`
-- **WHATWG URL (`urltestdata.json`):** `987 / 987` (**100.0%**)
-- **WPT `css/` + `dom/`:** `227/227` (**100.0%**) · `165/169` (**97.6%**, `99.96%` subtests)
-- **WPT Expanded (`1,145` files):** `1,118 / 1,145` (**97.6%**) files · `88,029 / 88,062` (**99.96%**) subtests (`0` timeouts)
-- **WPT Round 2 (`2,280` files across 27 suites):** `1,914 / 2,280` (**83.9%**) files · `55,896 / 58,319` (**95.8%**) subtests (Modern CSS `86.4%`/`94.1%`, DOM/WebComp `77.4%`/`91.8%`, Web APIs `94.9%`/`99.3%` incl. pure-Blood modern + PQC WebCrypto `99.6%`)
-- **All 3,821 official WPT files combined:** `3,424 / 3,821` (**89.6%**) files · `155,772 / 158,232` (**98.4%**) subtests
-- **TC39 Test262:** `2,415/2,415` (**100%**) 2k · `40,812/40,839` (**99.934%**) full non-Intl/non-AnnexB ES2025
-- **Workspace Gate:** `490/490` tests passing · `0` lint findings · `0` `unsafe`
-
----
-
-## Usage
-
-Import any package directly via `--path`:
-
-```sh
-blood pkg add github:adonm/blood-web@v0.12.0 --path pkg/html
-blood pkg add github:adonm/blood-web@v0.12.0 --path pkg/css
-blood pkg add github:adonm/blood-web@v0.12.0 --path pkg/layout
-blood pkg add github:adonm/blood-web@v0.12.0 --path pkg/paint
-blood pkg add github:adonm/blood-web@v0.12.0 --path pkg/js
-blood pkg add github:adonm/blood-web@v0.12.0 --path pkg/browser --caps Clock,Fs,Stdio
-```
-
-## Development
-
-Toolchain management uses **[Thorn](https://github.com/anomalyco/thorn)** (`project.js`, `thorn/blood.js`, `thorn.lock` pinning Blood `0.0.25`) plus Clang 16+. All workspace tooling is 100% pure Blood under `tools/dev/`, `tools/wpt-runner/`, and `tools/js-bench/` (zero Bash/Python scripts):
-
-```sh
-thorn install                                         # install locked Blood 0.0.25
-thorn run -- blood build --release dev.main -o .tmp/blood-web-dev
-thorn run -- .tmp/blood-web-dev check                 # incremental check via BLOOD_DAEMON=1
-thorn run -- .tmp/blood-web-dev lint                  # 0 lint findings across pkg/ and tools/
-thorn run -- .tmp/blood-web-dev lint-changed main     # lint only packages touched since main
-thorn run -- .tmp/blood-web-dev test-fast             # VM lane across all 8 pure packages
-thorn run -- .tmp/blood-web-dev test-io               # native lane for web-storage and browser
-thorn run -- .tmp/blood-web-dev verify                # full CI gate
-```
-
-### Pure-Blood WPT Harness, JS Benchmarks & Swarm Worktrees
-
-`tools/wpt-runner/`, `tools/js-bench/`, and `tools/dev/` are first-class pure-Blood workspace binaries linking `pkg/*` directly:
-
-```sh
-# Build wpt-runner (--dev fastest inner loop, --fast --opt 1, --release, --pgo)
-thorn run -- .tmp/blood-web-dev wpt-build --dev
-thorn run -- .tmp/blood-web-dev wpt-build --release
-
-# Curated 42-file cross-track canary suite (tools/dev/wpt_canary.json)
-thorn run -- .tmp/blood-web-dev wpt --dev --smoke
-
-# Re-run ONLY failing files from a previous JSON run and print exact delta
-thorn run -- .tmp/blood-web-dev wpt --dev --failing-from /tmp/prev_wpt.json --suite css-nesting,fetch/request
-
-# Run target suites and diff against a baseline JSON (non-zero exit on regression)
-thorn run -- .tmp/blood-web-dev wpt --dev --suite css-cascade --diff /tmp/baseline.json --fail-on-regression
-
-# Pure-Blood JS + DOM comparative benchmark suite (--release & --pgo vs node/bun/deno/qjs)
-thorn run -- .tmp/blood-web-dev bench-build --pgo
-thorn run -- .tmp/blood-web-dev bench --compare --out /tmp/bench.json
-
-# Bootstrap & clean isolated swarm worktrees with btrfs-reflink warm Blood K2 caches
-thorn run -- .tmp/blood-web-dev worktree my-track main
-thorn run -- .tmp/blood-web-dev worktree-clean my-track
+```bash
+blood pkg fetch
+blood --frozen check --all-errors
+blood --frozen lint pkg tools
+bandage --fail-on warn --baseline bandage-baseline.json
+blood run dev.main -- verify
 ```
 
 ## License
 
-Apache-2.0 — see [`LICENSE`](LICENSE).
+Apache-2.0.

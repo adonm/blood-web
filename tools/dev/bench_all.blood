@@ -14,6 +14,8 @@ pub struct BenchAllConfig {
     pub json_out: str
     pub md_out: str
     pub diff_baseline: str
+    pub fail_on_regression: bool = false
+    pub max_regression_pct: f64 = 10.0
     pub help: bool
 }
 
@@ -78,27 +80,32 @@ priv fn bench_all_usage_text() -> str {
     r#"Usage: dev bench-all [options]
 
 Unified full-engine benchmark runner executing curated Blood benchmarks across
-engine subsystems (web-cap, html, css, layout, paint, webidl, automation).
+engine subsystems (web_cap, web_html, browser_ipc, css, layout, paint, webidl, web_runtime, browser, automation).
 
 Options:
-  --samples N            Samples per benchmark (default: 3)
-  --only PKG1,PKG2       Comma-separated subsystem filter (e.g. web-cap,paint)
-                         Also accepts pkg/<name> or extra packages (wasm, js, browser)
-  -k, --filter SUBSTR    Optional benchmark name substring filter passed to blood bench
-  --out PATH             Write structured JSON scorecard to PATH (alias: --json)
-  --md PATH              Write unified Markdown scorecard to PATH
-  --diff BASELINE.JSON   Compare against baseline JSON (delta % & geomean speedup)
-  -h, --help             Show this help text"#
+  --samples N                Samples per benchmark (default: 3)
+  --only PKG1,PKG2           Comma-separated subsystem filter (e.g. web_cap,paint)
+                             Also accepts pkg/<name> (e.g. pkg/web_cap or pkg/browser)
+  -k, --filter SUBSTR        Optional benchmark name substring filter passed to blood bench
+  --out PATH                 Write structured JSON scorecard to PATH (alias: --json)
+  --md PATH                  Write unified Markdown scorecard to PATH
+  --diff BASELINE.JSON       Compare against baseline JSON (delta % & geomean speedup)
+  --fail-on-regression       Exit non-zero if --diff detects a regression above threshold
+  --max-regression-pct PCT   Regression threshold percent for --fail-on-regression (default: 10.0)
+  -h, --help                 Show this help text"#
 }
 
 pub fn default_bench_subsystems() -> Vec<str> {
     [
-        "web-cap",
-        "html",
+        "web_cap",
+        "web_html",
+        "browser_ipc",
         "css",
         "layout",
         "paint",
         "webidl",
+        "web_runtime",
+        "browser",
         "automation",
     ]
 }
@@ -121,122 +128,107 @@ priv fn push_only_list(raw: str, mut out: Vec<str>) {
     }
 }
 
-pub fn parse_bench_all_args(args: Vec<str>) -> Result<BenchAllConfig, str> {
-    let samples: u64 = 3u64
-    let only: Vec<str> = []
-    let filter = ""
-    let json_out = ""
-    let md_out = ""
-    let diff_baseline = ""
-    let help = false
+priv fn consume_opt_value(args: Vec<str>, mut i: u64, flag: str) -> Result<str, str> {
+    let a = args[i]
+    let eq_prefix = "$flag="
+    if a == flag {
+        if i + 1u64 >= args.len() { return .Err("bench-all: missing value for $flag") }
+        let v = args[i + 1u64].clone()
+        i += 2u64
+        return .Ok(v)
+    }
+    i += 1u64
+    .Ok(str_slice(a, eq_prefix.len(), a.len()))
+}
 
+priv fn match_opt(a: str, flag: str) -> bool {
+    a == flag || a.starts_with("$flag=")
+}
+
+priv fn consume_nonempty_opt(args: Vec<str>, mut i: u64, flag: str, empty_err: str) -> Result<str, str> {
+    let val = match consume_opt_value(args, mut i, flag) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if val.is_empty() { return .Err(empty_err.clone()) }
+    .Ok(val)
+}
+
+priv fn parse_bench_all_step(args: Vec<str>, mut i: u64, mut cfg: BenchAllConfig) -> Result<(), str> {
+    let a = args[i]
+    if a == "-h" || a == "--help" { cfg.help = true; i += 1; return .Ok(()) }
+    if match_opt(a, "--samples") {
+        let val = match consume_opt_value(args, mut i, "--samples") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let parsed = (try std.num.parse_u64(val)).ok() ?? return .Err("bench-all: invalid --samples: $val")
+        if parsed == 0u64 { return .Err("bench-all: --samples must be >= 1") }
+        cfg.samples = parsed
+        return .Ok(())
+    }
+    if match_opt(a, "--only") {
+        let val = match consume_opt_value(args, mut i, "--only") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        push_only_list(val, mut cfg.only)
+        if cfg.only.is_empty() { return .Err("bench-all: --only cannot be empty") }
+        return .Ok(())
+    }
+    if a == "-k" || match_opt(a, "--filter") {
+        let flag = if a == "-k" { "-k" } else { "--filter" }
+        cfg.filter = match consume_opt_value(args, mut i, flag) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(())
+    }
+    if match_opt(a, "--out") || match_opt(a, "--json") {
+        let flag = if match_opt(a, "--out") { "--out" } else { "--json" }
+        cfg.json_out = match consume_nonempty_opt(args, mut i, flag, "bench-all: output JSON path cannot be empty") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(())
+    }
+    if match_opt(a, "--md") {
+        cfg.md_out = match consume_nonempty_opt(args, mut i, "--md", "bench-all: --md path cannot be empty") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(())
+    }
+    if match_opt(a, "--diff") {
+        cfg.diff_baseline = match consume_nonempty_opt(args, mut i, "--diff", "bench-all: --diff path cannot be empty") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(())
+    }
+    parse_bench_all_regression_opt(args, mut i, mut cfg)
+}
+
+priv fn parse_bench_all_regression_opt(args: Vec<str>, mut i: u64, mut cfg: BenchAllConfig) -> Result<(), str> {
+    let a = args[i]
+    if a == "--fail-on-regression" {
+        cfg.fail_on_regression = true
+        i += 1
+        return .Ok(())
+    }
+    if match_opt(a, "--max-regression-pct") {
+        let val = match consume_opt_value(args, mut i, "--max-regression-pct") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let parsed = (try std.num.parse_f64(val)).ok() ?? return .Err("bench-all: invalid --max-regression-pct: $val")
+        if parsed < 0.0 { return .Err("bench-all: --max-regression-pct must be >= 0") }
+        cfg.max_regression_pct = parsed
+        return .Ok(())
+    }
+    .Err("bench-all: unknown option: $a")
+}
+
+pub fn parse_bench_all_args(args: Vec<str>) -> Result<BenchAllConfig, str> {
+    let cfg = BenchAllConfig {
+        samples: 3u64, only: [], filter: "", json_out: "", md_out: "", diff_baseline: "",
+        fail_on_regression: false, max_regression_pct: 10.0, help: false,
+    }
     let i: u64 = 0
     while i < args.len() {
-        let a = args[i]
-        if a == "-h" || a == "--help" {
-            help = true
-            i += 1
-        } else if a == "--samples" || a.starts_with("--samples=") {
-            let val = if a == "--samples" {
-                if i + 1u64 >= args.len() {
-                    return .Err("bench-all: missing value for --samples")
-                }
-                i += 2
-                args[i - 1u64].clone()
-            } else {
-                i += 1
-                str_slice(a, 10u64, a.len())
-            }
-            let parsed = (try std.num.parse_u64(val)).ok() ?? return .Err("bench-all: invalid --samples: $val")
-            if parsed == 0u64 {
-                return .Err("bench-all: --samples must be >= 1")
-            }
-            samples = parsed
-        } else if a == "--only" || a.starts_with("--only=") {
-            let val = if a == "--only" {
-                if i + 1u64 >= args.len() {
-                    return .Err("bench-all: missing value for --only")
-                }
-                i += 2
-                args[i - 1u64].clone()
-            } else {
-                i += 1
-                str_slice(a, 7u64, a.len())
-            }
-            push_only_list(val, mut only)
-            if only.is_empty() {
-                return .Err("bench-all: --only cannot be empty")
-            }
-        } else if a == "-k" || a == "--filter" || a.starts_with("--filter=") {
-            if a.starts_with("--filter=") {
-                filter = str_slice(a, 9u64, a.len())
-                i += 1
-            } else {
-                if i + 1u64 >= args.len() {
-                    return .Err("bench-all: missing value for $a")
-                }
-                filter = args[i + 1u64].clone()
-                i += 2
-            }
-        } else if a == "--out" || a == "--json" || a.starts_with("--out=") || a.starts_with("--json=") {
-            if a == "--out" || a == "--json" {
-                if i + 1u64 >= args.len() {
-                    return .Err("bench-all: missing value for $a")
-                }
-                json_out = args[i + 1u64].clone()
-                i += 2
-            } else if a.starts_with("--out=") {
-                json_out = str_slice(a, 6u64, a.len())
-                i += 1
-            } else {
-                json_out = str_slice(a, 7u64, a.len())
-                i += 1
-            }
-            if json_out.is_empty() {
-                return .Err("bench-all: output JSON path cannot be empty")
-            }
-        } else if a == "--md" || a.starts_with("--md=") {
-            if a == "--md" {
-                if i + 1u64 >= args.len() {
-                    return .Err("bench-all: missing value for --md")
-                }
-                md_out = args[i + 1u64].clone()
-                i += 2
-            } else {
-                md_out = str_slice(a, 5u64, a.len())
-                i += 1
-            }
-            if md_out.is_empty() {
-                return .Err("bench-all: --md path cannot be empty")
-            }
-        } else if a == "--diff" || a.starts_with("--diff=") {
-            if a == "--diff" {
-                if i + 1u64 >= args.len() {
-                    return .Err("bench-all: missing value for --diff")
-                }
-                diff_baseline = args[i + 1u64].clone()
-                i += 2
-            } else {
-                diff_baseline = str_slice(a, 7u64, a.len())
-                i += 1
-            }
-            if diff_baseline.is_empty() {
-                return .Err("bench-all: --diff path cannot be empty")
-            }
-        } else {
-            return .Err("bench-all: unknown option: $a")
+        if parse_bench_all_step(args, mut i, mut cfg) is .Err(e) { return .Err(e) }
+    }
+    .Ok(move cfg)
+}
+
+pub fn is_no_matching_bench_output(stdout_text: str, stderr_text: str) -> bool {
+    stdout_text.contains("no matching benchmark functions")
+        || stderr_text.contains("no matching benchmark functions")
+}
+
+pub fn has_bench_regression(diff: BenchDiffSummary, max_regression_pct: f64) -> bool {
+    for r in diff.rows {
+        if r.delta_pct > max_regression_pct {
+            return true
         }
     }
-
-    .Ok(BenchAllConfig {
-        samples
-        only
-        filter
-        json_out
-        md_out
-        diff_baseline
-        help
-    })
+    false
 }
 
 priv fn is_size_unit(tok: str) -> bool {
@@ -393,6 +385,22 @@ priv fn format_signed_pct_1(pct: f64) -> str {
     }
 }
 
+priv fn build_subsystem_diffs(
+    sub_order: Vec<str>,
+    sub_ln_sum: Map<str, f64>,
+    sub_count: Map<str, u64>,
+) -> Vec<BenchSubsystemDiff> {
+    let out: Vec<BenchSubsystemDiff> = []
+    for sub in sub_order {
+        let cnt = sub_count.lookup(sub) ?? 0u64
+        let ln_s = sub_ln_sum.lookup(sub) ?? 0.0
+        let sp = if cnt > 0u64 { std.f64.exp(ln_s / cnt.to_f64()) } else { 1.0 }
+        let dp = if sp > 0.0 { ((1.0 / sp) - 1.0) * 100.0 } else { 0.0 }
+        out.push(BenchSubsystemDiff { subsystem: sub.clone(), compared: cnt, geomean_speedup: sp, geomean_delta_pct: dp })
+    }
+    out
+}
+
 /// Compute per-benchmark delta %, per-subsystem geomean, and overall geomean speedup
 /// between `baseline` and `current` benchmark entries.
 pub fn compute_bench_diff(
@@ -400,16 +408,13 @@ pub fn compute_bench_diff(
     current: Vec<BenchEntry>,
 ) -> BenchDiffSummary {
     let base_map: Map<str, BenchEntry> = Map.new()
-    for b in baseline {
-        base_map.insert(b.name.clone(), b.clone())
-    }
+    for b in baseline { base_map.insert(b.name.clone(), b.clone()) }
 
     let seen_cur: Set<str> = Set.new()
     let rows: Vec<BenchDiffRow> = []
     let sub_order: Vec<str> = []
     let sub_ln_sum: Map<str, f64> = Map.new()
     let sub_count: Map<str, u64> = Map.new()
-
     let compared: u64 = 0
     let improved: u64 = 0
     let regressed: u64 = 0
@@ -420,93 +425,36 @@ pub fn compute_bench_diff(
 
     for c in current {
         seen_cur.insert(c.name.clone())
-        if base_map.get_view(c.name) is .Some(b) {
-            compared += 1u64
-            let delta_pct = if b.median_ns > 0.0 {
-                ((c.median_ns - b.median_ns) / b.median_ns) * 100.0
-            } else {
-                0.0
-            }
-            let speedup = if b.median_ns > 0.0 && c.median_ns > 0.0 {
-                b.median_ns / c.median_ns
-            } else {
-                1.0
-            }
-            if delta_pct <= -1.0 {
-                improved += 1u64
-            } else if delta_pct >= 1.0 {
-                regressed += 1u64
-            } else {
-                unchanged += 1u64
-            }
-            if speedup > 0.0 {
-                let ln_sp = std.f64.ln(speedup)
-                total_ln_sum += ln_sp
-                geomean_n += 1u64
-                if !sub_order.contains(c.subsystem) {
-                    sub_order.push(c.subsystem.clone())
-                }
-                let prev_ln = sub_ln_sum.lookup(c.subsystem) ?? 0.0
-                let prev_n = sub_count.lookup(c.subsystem) ?? 0u64
-                sub_ln_sum.insert(c.subsystem.clone(), prev_ln + ln_sp)
-                sub_count.insert(c.subsystem.clone(), prev_n + 1u64)
-            }
-            rows.push(BenchDiffRow {
-                subsystem: c.subsystem.clone()
-                name: c.name.clone()
-                base_median_ns: b.median_ns
-                cur_median_ns: c.median_ns
-                delta_pct
-                speedup
-            })
-        } else {
-            new_benches += 1u64
+        let .Some(b) = base_map.get_view(c.name) else { new_benches += 1u64; continue }
+        compared += 1u64
+        let delta_pct = if b.median_ns > 0.0 { ((c.median_ns - b.median_ns) / b.median_ns) * 100.0 } else { 0.0 }
+        let speedup = if b.median_ns > 0.0 && c.median_ns > 0.0 { b.median_ns / c.median_ns } else { 1.0 }
+        if delta_pct <= -1.0 { improved += 1u64 } else if delta_pct >= 1.0 { regressed += 1u64 } else { unchanged += 1u64 }
+        if speedup > 0.0 {
+            let ln_sp = std.f64.ln(speedup)
+            total_ln_sum += ln_sp
+            geomean_n += 1u64
+            if !sub_order.contains(c.subsystem) { sub_order.push(c.subsystem.clone()) }
+            sub_ln_sum.insert(c.subsystem.clone(), (sub_ln_sum.lookup(c.subsystem) ?? 0.0) + ln_sp)
+            sub_count.insert(c.subsystem.clone(), (sub_count.lookup(c.subsystem) ?? 0u64) + 1u64)
         }
+        rows.push(BenchDiffRow {
+            subsystem: c.subsystem.clone(), name: c.name.clone(),
+            base_median_ns: b.median_ns, cur_median_ns: c.median_ns, delta_pct, speedup,
+        })
     }
 
     let missing_benches: u64 = 0
     for b in baseline {
-        if !seen_cur.contains(b.name) {
-            missing_benches += 1u64
-        }
+        if !seen_cur.contains(b.name) { missing_benches += 1u64 }
     }
-
-    let geomean_speedup = if geomean_n > 0u64 {
-        std.f64.exp(total_ln_sum / geomean_n.to_f64())
-    } else {
-        1.0
-    }
-    let geomean_delta_pct = if geomean_speedup > 0.0 {
-        ((1.0 / geomean_speedup) - 1.0) * 100.0
-    } else {
-        0.0
-    }
-
-    let by_subsystem: Vec<BenchSubsystemDiff> = []
-    for sub in sub_order {
-        let cnt = sub_count.lookup(sub) ?? 0u64
-        let ln_s = sub_ln_sum.lookup(sub) ?? 0.0
-        let sp = if cnt > 0u64 { std.f64.exp(ln_s / cnt.to_f64()) } else { 1.0 }
-        let dp = if sp > 0.0 { ((1.0 / sp) - 1.0) * 100.0 } else { 0.0 }
-        by_subsystem.push(BenchSubsystemDiff {
-            subsystem: sub.clone()
-            compared: cnt
-            geomean_speedup: sp
-            geomean_delta_pct: dp
-        })
-    }
-
+    let geomean_speedup = if geomean_n > 0u64 { std.f64.exp(total_ln_sum / geomean_n.to_f64()) } else { 1.0 }
+    let geomean_delta_pct = if geomean_speedup > 0.0 { ((1.0 / geomean_speedup) - 1.0) * 100.0 } else { 0.0 }
     BenchDiffSummary {
-        compared
-        improved
-        regressed
-        unchanged
-        new_benches
-        missing_benches
-        geomean_speedup
-        geomean_delta_pct
-        by_subsystem
-        rows
+        compared, improved, regressed, unchanged, new_benches, missing_benches,
+        geomean_speedup, geomean_delta_pct,
+        by_subsystem: build_subsystem_diffs(sub_order, sub_ln_sum, sub_count),
+        rows,
     }
 }
 
@@ -528,177 +476,92 @@ priv fn find_subsystem_diff(diff: BenchDiffSummary, subsystem: str) -> Option<Be
     .None
 }
 
+priv fn push_subsystem_overview_table(
+    mut out: std.bytes.Bytes,
+    subsystems: Vec<BenchSubsystemSummary>,
+    diff_opt: Option<BenchDiffSummary>,
+) {
+    out.push_str("## Subsystem Summary\n\n")
+    if diff_opt is .Some(_) {
+        out.push_str("| Subsystem   | Package        | Benchmarks |  Peak RSS | Wall Time | Geomean Speedup |   Delta |\n")
+        out.push_str("| ----------- | -------------- | ---------: | --------: | --------: | --------------: | ------: |\n")
+    } else {
+        out.push_str("| Subsystem   | Package        | Benchmarks |  Peak RSS | Wall Time |\n")
+        out.push_str("| ----------- | -------------- | ---------: | --------: | --------: |\n")
+    }
+    for s in subsystems {
+        let rss_str = if s.max_rss_mib > 0.0 { "${format_fixed_1(s.max_rss_mib)} MiB" } else { "-" }
+        out.push_str("| ${pad_right(s.subsystem, 11u64)} | ${pad_right(s.pkg_path, 14u64)} | ${pad_left("${s.count}", 10u64)} | ${pad_left(rss_str, 9u64)} | ${pad_left("${format_fixed_2(s.elapsed_s)}s", 9u64)}")
+        if diff_opt is .Some(d) {
+            let (sp_str, dp_str) = match find_subsystem_diff(d, s.subsystem) {
+                .Some(sd) => ("${format_fixed_2(sd.geomean_speedup)}x", format_signed_pct_1(sd.geomean_delta_pct))
+                .None => ("-", "-")
+            }
+            out.push_str(" | ${pad_left(sp_str, 15u64)} | ${pad_left(dp_str, 7u64)}")
+        }
+        out.push_str(" |\n")
+    }
+    out.push_str("\n")
+}
+
+priv fn push_subsystem_detail_table(
+    mut out: std.bytes.Bytes,
+    s: BenchSubsystemSummary,
+    entries: Vec<BenchEntry>,
+    diff_opt: Option<BenchDiffSummary>,
+) {
+    out.push_str("## ${s.subsystem} (`${s.pkg_path}`)\n\n")
+    let max_name: u64 = 32u64
+    for e in entries {
+        if e.subsystem == s.subsystem && e.name.len() > max_name { max_name = e.name.len() }
+    }
+    let name_hdr = pad_right("Benchmark", max_name)
+    let sep_buf = std.bytes.Bytes.with_capacity(max_name)
+    for _ in 0..max_name { sep_buf.push_byte('-') }
+    let name_sep = sep_buf.into_str_lossy()
+
+    if diff_opt is .Some(_) {
+        out.push_str("| $name_hdr |     Median |        P95 |      MB/s |  Peak RSS |   Baseline |   Delta | Speedup |\n")
+        out.push_str("| $name_sep | ---------: | ---------: | --------: | --------: | ---------: | ------: | ------: |\n")
+    } else {
+        out.push_str("| $name_hdr |     Median |        P95 |      MB/s |  Peak RSS |\n")
+        out.push_str("| $name_sep | ---------: | ---------: | --------: | --------: |\n")
+    }
+    for e in entries {
+        if e.subsystem != s.subsystem { continue }
+        let mb_str = if e.has_mb_s { format_fixed_1(e.mb_per_sec) } else { "-" }
+        let rss_str = if e.peak_rss_text.is_empty() { "-" } else { e.peak_rss_text.clone() }
+        out.push_str("| ${pad_right(e.name, max_name)} | ${pad_left(format_ns_human(e.median_ns), 10u64)} | ${pad_left(format_ns_human(e.p95_ns), 10u64)} | ${pad_left(mb_str, 9u64)} | ${pad_left(rss_str, 9u64)}")
+        if diff_opt is .Some(d) {
+            let (base_str, delta_str, sp_str) = match find_diff_row(d, e.name) {
+                .Some(dr) => (format_ns_human(dr.base_median_ns), format_signed_pct_1(dr.delta_pct), "${format_fixed_2(dr.speedup)}x")
+                .None => ("new", "-", "-")
+            }
+            out.push_str(" | ${pad_left(base_str, 10u64)} | ${pad_left(delta_str, 7u64)} | ${pad_left(sp_str, 7u64)}")
+        }
+        out.push_str(" |\n")
+    }
+    out.push_str("\n")
+}
+
 /// Render a unified full-engine Markdown + aligned terminal scorecard grouped by subsystem.
 pub fn format_bench_scorecard_md(
     report: BenchAllReport,
     diff_opt: Option<BenchDiffSummary>,
 ) -> str {
     let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("# blood-web Full-Engine Benchmark Scorecard\n\n")
-    out.push_str("- Subsystems: ")
-    out.push_u64(report.subsystems.len())
-    out.push_str(" | Benchmarks: ")
-    out.push_u64(report.entries.len())
-    out.push_str(" | Samples: ")
-    out.push_u64(report.samples)
-    out.push_str(" | Wall time: ")
-    out.push_str(format_fixed_2(report.elapsed_s))
-    out.push_str("s")
-    if !report.filter.is_empty() {
-        out.push_str(" | Filter: `")
-        out.push_str(report.filter)
-        out.push_str("`")
-    }
+    out.push_str("# Vixen Full-Engine Benchmark Scorecard\n\n")
+    out.push_str("- Subsystems: ${report.subsystems.len()} | Benchmarks: ${report.entries.len()} | Samples: ${report.samples} | Wall time: ${format_fixed_2(report.elapsed_s)}s")
+    if !report.filter.is_empty() { out.push_str(" | Filter: `${report.filter}`") }
     out.push_str("\n")
-
     if diff_opt is .Some(d) {
-        out.push_str("- Baseline Diff: ")
-        out.push_u64(d.compared)
-        out.push_str(" compared (")
-        out.push_u64(d.improved)
-        out.push_str(" faster, ")
-        out.push_u64(d.regressed)
-        out.push_str(" slower, ")
-        out.push_u64(d.unchanged)
-        out.push_str(" steady) | Overall Geomean Speedup: **")
-        out.push_str(format_fixed_2(d.geomean_speedup))
-        out.push_str("x** (")
-        out.push_str(format_signed_pct_1(d.geomean_delta_pct))
-        out.push_str(")\n")
+        out.push_str("- Baseline Diff: ${d.compared} compared (${d.improved} faster, ${d.regressed} slower, ${d.unchanged} steady) | Overall Geomean Speedup: **${format_fixed_2(d.geomean_speedup)}x** (${format_signed_pct_1(d.geomean_delta_pct)})\n")
     }
     out.push_str("\n")
-
-    // Subsystem overview table
-    out.push_str("## Subsystem Summary\n\n")
-    if diff_opt is .Some(d) {
-        out.push_str("| Subsystem   | Package        | Benchmarks |  Peak RSS | Wall Time | Geomean Speedup |   Delta |\n")
-        out.push_str("| ----------- | -------------- | ---------: | --------: | --------: | --------------: | ------: |\n")
-        for s in report.subsystems {
-            let rss_str = if s.max_rss_mib > 0.0 { "${format_fixed_1(s.max_rss_mib)} MiB" } else { "-" }
-            let sp_str = "-"
-            let dp_str = "-"
-            if find_subsystem_diff(d, s.subsystem) is .Some(sd) {
-                sp_str = "${format_fixed_2(sd.geomean_speedup)}x"
-                dp_str = format_signed_pct_1(sd.geomean_delta_pct)
-            }
-            out.push_str("| ")
-            out.push_str(pad_right(s.subsystem, 11u64))
-            out.push_str(" | ")
-            out.push_str(pad_right(s.pkg_path, 14u64))
-            out.push_str(" | ")
-            out.push_str(pad_left("${s.count}", 10u64))
-            out.push_str(" | ")
-            out.push_str(pad_left(rss_str, 9u64))
-            out.push_str(" | ")
-            out.push_str(pad_left("${format_fixed_2(s.elapsed_s)}s", 9u64))
-            out.push_str(" | ")
-            out.push_str(pad_left(sp_str, 15u64))
-            out.push_str(" | ")
-            out.push_str(pad_left(dp_str, 7u64))
-            out.push_str(" |\n")
-        }
-    } else {
-        out.push_str("| Subsystem   | Package        | Benchmarks |  Peak RSS | Wall Time |\n")
-        out.push_str("| ----------- | -------------- | ---------: | --------: | --------: |\n")
-        for s in report.subsystems {
-            let rss_str = if s.max_rss_mib > 0.0 { "${format_fixed_1(s.max_rss_mib)} MiB" } else { "-" }
-            out.push_str("| ")
-            out.push_str(pad_right(s.subsystem, 11u64))
-            out.push_str(" | ")
-            out.push_str(pad_right(s.pkg_path, 14u64))
-            out.push_str(" | ")
-            out.push_str(pad_left("${s.count}", 10u64))
-            out.push_str(" | ")
-            out.push_str(pad_left(rss_str, 9u64))
-            out.push_str(" | ")
-            out.push_str(pad_left("${format_fixed_2(s.elapsed_s)}s", 9u64))
-            out.push_str(" |\n")
-        }
-    }
-    out.push_str("\n")
-
-    // Per-subsystem detailed tables
+    push_subsystem_overview_table(mut out, report.subsystems, diff_opt)
     for s in report.subsystems {
-        out.push_str("## ")
-        out.push_str(s.subsystem)
-        out.push_str(" (`")
-        out.push_str(s.pkg_path)
-        out.push_str("`)\n\n")
-
-        let max_name: u64 = 32u64
-        for e in report.entries {
-            if e.subsystem == s.subsystem && e.name.len() > max_name {
-                max_name = e.name.len()
-            }
-        }
-
-        let name_hdr = pad_right("Benchmark", max_name)
-        let name_sep_buf = std.bytes.Bytes.with_capacity(max_name)
-        for _ in 0..max_name {
-            name_sep_buf.push_byte('-')
-        }
-        let name_sep = name_sep_buf.into_str_lossy()
-
-        if diff_opt is .Some(d) {
-            out.push_str("| $name_hdr |     Median |        P95 |      MB/s |  Peak RSS |   Baseline |   Delta | Speedup |\n")
-            out.push_str("| $name_sep | ---------: | ---------: | --------: | --------: | ---------: | ------: | ------: |\n")
-            for e in report.entries {
-                if e.subsystem != s.subsystem {
-                    continue
-                }
-                let mb_str = if e.has_mb_s { format_fixed_1(e.mb_per_sec) } else { "-" }
-                let rss_str = if e.peak_rss_text.is_empty() { "-" } else { e.peak_rss_text.clone() }
-                let base_str = "new"
-                let delta_str = "-"
-                let sp_str = "-"
-                if find_diff_row(d, e.name) is .Some(dr) {
-                    base_str = format_ns_human(dr.base_median_ns)
-                    delta_str = format_signed_pct_1(dr.delta_pct)
-                    sp_str = "${format_fixed_2(dr.speedup)}x"
-                }
-                out.push_str("| ")
-                out.push_str(pad_right(e.name, max_name))
-                out.push_str(" | ")
-                out.push_str(pad_left(format_ns_human(e.median_ns), 10u64))
-                out.push_str(" | ")
-                out.push_str(pad_left(format_ns_human(e.p95_ns), 10u64))
-                out.push_str(" | ")
-                out.push_str(pad_left(mb_str, 9u64))
-                out.push_str(" | ")
-                out.push_str(pad_left(rss_str, 9u64))
-                out.push_str(" | ")
-                out.push_str(pad_left(base_str, 10u64))
-                out.push_str(" | ")
-                out.push_str(pad_left(delta_str, 7u64))
-                out.push_str(" | ")
-                out.push_str(pad_left(sp_str, 7u64))
-                out.push_str(" |\n")
-            }
-        } else {
-            out.push_str("| $name_hdr |     Median |        P95 |      MB/s |  Peak RSS |\n")
-            out.push_str("| $name_sep | ---------: | ---------: | --------: | --------: |\n")
-            for e in report.entries {
-                if e.subsystem != s.subsystem {
-                    continue
-                }
-                let mb_str = if e.has_mb_s { format_fixed_1(e.mb_per_sec) } else { "-" }
-                let rss_str = if e.peak_rss_text.is_empty() { "-" } else { e.peak_rss_text.clone() }
-                out.push_str("| ")
-                out.push_str(pad_right(e.name, max_name))
-                out.push_str(" | ")
-                out.push_str(pad_left(format_ns_human(e.median_ns), 10u64))
-                out.push_str(" | ")
-                out.push_str(pad_left(format_ns_human(e.p95_ns), 10u64))
-                out.push_str(" | ")
-                out.push_str(pad_left(mb_str, 9u64))
-                out.push_str(" | ")
-                out.push_str(pad_left(rss_str, 9u64))
-                out.push_str(" |\n")
-            }
-        }
-        out.push_str("\n")
+        push_subsystem_detail_table(mut out, s, report.entries, diff_opt)
     }
-
     out.into_str_lossy()
 }
 
@@ -848,6 +711,60 @@ priv fn write_artifact_file(out_path: str, content: str) -> Result<str, str> nee
     .Ok(out_path.clone())
 }
 
+priv fn run_one_bench_subsystem(
+    root: str,
+    env_list: Vec<str>,
+    sub: str,
+    cfg: BenchAllConfig,
+    mut all_entries: Vec<BenchEntry>,
+) -> Result<BenchSubsystemSummary, u8> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let pkg_path = "pkg/$sub"
+    write_err("[bench-all] running $pkg_path (--samples ${cfg.samples})...")
+    let bench_args: Vec<str> = ["bench", pkg_path.clone(), "--samples", "${cfg.samples}"]
+    if !cfg.filter.is_empty() {
+        bench_args.push("-k")
+        bench_args.push(cfg.filter.clone())
+    }
+    let t0 = std.sys.Clock.now()
+    let out = match run_capture("blood", bench_args, root, env_list) {
+        .Ok(r) => r
+        .Err(e) => {
+            write_err("bench-all: failed to execute blood bench for $pkg_path: ${e.kind.message()}")
+            return .Err(1u8)
+        }
+    }
+    let dt_s = elapsed_secs(t0, std.sys.Clock.now())
+    let rc = exit_to_u8(out.status)
+    if rc != 0u8 {
+        if is_no_matching_bench_output(out.stdout, out.stderr) {
+            write_err("[bench-all] $pkg_path: 0 benchmarks (no matching bench_* functions)")
+            return .Ok(BenchSubsystemSummary { subsystem: sub.clone(), pkg_path, count: 0u64, elapsed_s: dt_s, max_rss_mib: 0.0 })
+        }
+        write_err("bench-all: blood bench failed for $pkg_path (exit $rc)")
+        if !out.stdout.trim().is_empty() { write_err(out.stdout.trim()) }
+        if !out.stderr.trim().is_empty() { write_err(out.stderr.trim()) }
+        return .Err(rc)
+    }
+    let parsed = parse_blood_bench_output(sub, pkg_path, out.stdout)
+    let max_rss = 0.0
+    for e in parsed {
+        if e.peak_rss_mib > max_rss { max_rss = e.peak_rss_mib }
+        all_entries.push(e.clone())
+    }
+    write_err("[bench-all] $pkg_path: ${parsed.len()} benchmarks (${format_fixed_2(dt_s)}s)")
+    .Ok(BenchSubsystemSummary { subsystem: sub.clone(), pkg_path, count: parsed.len(), elapsed_s: dt_s, max_rss_mib: max_rss })
+}
+
+priv fn load_bench_baseline(root: str, diff_baseline: str) -> Result<Option<Vec<BenchEntry>>, str> needs { std.sys.Fs } {
+    if diff_baseline.is_empty() { return .Ok(.None) }
+    let base_path = if diff_baseline.starts_with("/") { diff_baseline.clone() } else { std.path.join(root, diff_baseline) }
+    let raw_base = read_text_lossy(base_path) ?? return .Err("bench-all: failed to read baseline JSON: $base_path")
+    match parse_bench_report_json(raw_base) {
+        .Ok(entries) => .Ok(.Some(entries))
+        .Err(e) => .Err(e)
+    }
+}
+
 priv fn cmd_bench_all(
     root: str,
     env_list: Vec<str>,
@@ -855,147 +772,263 @@ priv fn cmd_bench_all(
 ) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let cfg = match parse_bench_all_args(args) {
         .Ok(c) => c
+        .Err(e) => { write_err(e); return 2u8 }
+    }
+    if cfg.help { write_out("${bench_all_usage_text()}\n"); return 0u8 }
+    let targets = if cfg.only.is_empty() { default_bench_subsystems() } else { cfg.only.clone() }
+    for sub in targets {
+        if !is_file(std.path.join(root, "pkg/$sub/package.blood")) {
+            write_err("bench-all: unknown subsystem '$sub' (missing pkg/$sub/package.blood)")
+            return 2u8
+        }
+    }
+    let baseline_opt = match load_bench_baseline(root, cfg.diff_baseline) {
+        .Ok(b) => b
+        .Err(e) => { write_err(e); return 1u8 }
+    }
+    let t_all_0 = std.sys.Clock.now()
+    let all_entries: Vec<BenchEntry> = []
+    let sub_summaries: Vec<BenchSubsystemSummary> = []
+    for sub in targets {
+        match run_one_bench_subsystem(root, env_list, sub, cfg, mut all_entries) {
+            .Ok(ss) => sub_summaries.push(move ss)
+            .Err(rc) => return rc
+        }
+    }
+    let report = BenchAllReport {
+        samples: cfg.samples, filter: cfg.filter,
+        elapsed_s: elapsed_secs(t_all_0, std.sys.Clock.now()),
+        subsystems: sub_summaries, entries: all_entries,
+    }
+    let diff_opt: Option<BenchDiffSummary> = match baseline_opt {
+        .Some(base_entries) => .Some(compute_bench_diff(base_entries, report.entries))
+        .None => .None
+    }
+    let md = format_bench_scorecard_md(report, diff_opt)
+    write_out(md)
+    if !cfg.json_out.is_empty() {
+        let json_str = bench_report_to_json(report, diff_opt)
+        match write_artifact_file(resolve_artifact_path(root, cfg.json_out), "$json_str\n") {
+            .Ok(p) => write_out("[bench-all] wrote JSON scorecard -> $p\n")
+            .Err(e) => { write_err(e); return 1u8 }
+        }
+    }
+    if !cfg.md_out.is_empty() {
+        match write_artifact_file(resolve_artifact_path(root, cfg.md_out), md) {
+            .Ok(p) => write_out("[bench-all] wrote Markdown scorecard -> $p\n")
+            .Err(e) => { write_err(e); return 1u8 }
+        }
+    }
+    if cfg.fail_on_regression {
+        if diff_opt is .Some(d) && has_bench_regression(d, cfg.max_regression_pct) {
+            write_err("[bench-all] REGRESSION GATE FAILED: benchmark regressed beyond +${format_fixed_1(cfg.max_regression_pct)}%")
+            return 1u8
+        }
+    }
+    0u8
+}
+
+
+// ---------------------------------------------------------------------------
+// Native Blood Benchmark Save/Compare Regression Diffing (`dev bench-compare`)
+// ---------------------------------------------------------------------------
+
+pub struct BenchCompareConfig {
+    pub targets: Vec<str>
+    pub filter: str
+    pub samples: u64
+    pub warmup_ms: str
+    pub min_ms: str
+    pub save: str
+    pub compare: str
+    pub hw: bool
+    pub json: bool
+    pub help: bool
+}
+
+priv fn bench_compare_usage_text() -> str {
+    r#"Usage: dev bench-compare [TARGET...] [options]
+
+Wrap `blood bench --save` and `blood bench --compare` for deterministic
+statistical regression diffing (propagates Blood's exit code 2 on instruction,
+allocation, buffer-copy, wall-time CI, or RSS regressions).
+
+Options:
+  --save PATH|NAME       Save benchmark baseline via `blood bench --save`
+  --compare REF          Compare against saved baseline via `blood bench --compare`
+  --samples N            Samples per benchmark (default: 5)
+  --warmup-ms MS         Forward `--warmup-ms` to `blood bench`
+  --min-ms MS            Forward `--min-ms` to `blood bench`
+  --hw                   Enable hardware perf counters (`--hw`)
+  -k, --filter SUBSTR    Filter `bench_*` functions by substring
+  --json                 Emit machine-readable `blood bench --json` output
+  -h, --help             Show this help text"#
+}
+
+pub fn default_bench_compare_targets() -> Vec<str> {
+    ["pkg/browser_ipc", "pkg/web_cap"]
+}
+
+priv fn parse_bench_compare_step(
+    args: Vec<str>,
+    mut i: u64,
+    mut cfg: BenchCompareConfig,
+) -> Result<(), str> {
+    let a = args[i]
+    if a == "-h" || a == "--help" { cfg.help = true; i += 1; return .Ok(()) }
+    if a == "--hw" { cfg.hw = true; i += 1; return .Ok(()) }
+    if a == "--json" { cfg.json = true; i += 1; return .Ok(()) }
+    if match_opt(a, "--save") {
+        cfg.save = match consume_nonempty_opt(args, mut i, "--save", "bench-compare: --save value cannot be empty") {
+            .Ok(v) => v, .Err(e) => return .Err(e)
+        }
+        return .Ok(())
+    }
+    if match_opt(a, "--compare") {
+        cfg.compare = match consume_nonempty_opt(args, mut i, "--compare", "bench-compare: --compare value cannot be empty") {
+            .Ok(v) => v, .Err(e) => return .Err(e)
+        }
+        return .Ok(())
+    }
+    if match_opt(a, "--samples") {
+        let val = match consume_opt_value(args, mut i, "--samples") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let parsed = (try std.num.parse_u64(val)).ok() ?? return .Err("bench-compare: invalid --samples: $val")
+        if parsed == 0u64 { return .Err("bench-compare: --samples must be >= 1") }
+        cfg.samples = parsed
+        return .Ok(())
+    }
+    if match_opt(a, "--warmup-ms") {
+        cfg.warmup_ms = match consume_nonempty_opt(args, mut i, "--warmup-ms", "bench-compare: --warmup-ms cannot be empty") {
+            .Ok(v) => v, .Err(e) => return .Err(e)
+        }
+        return .Ok(())
+    }
+    if match_opt(a, "--min-ms") {
+        cfg.min_ms = match consume_nonempty_opt(args, mut i, "--min-ms", "bench-compare: --min-ms cannot be empty") {
+            .Ok(v) => v, .Err(e) => return .Err(e)
+        }
+        return .Ok(())
+    }
+    if a == "-k" || match_opt(a, "--filter") {
+        let flag = if a == "-k" { "-k" } else { "--filter" }
+        cfg.filter = match consume_opt_value(args, mut i, flag) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(())
+    }
+    if a.starts_with("-") { return .Err("bench-compare: unknown option: $a") }
+    cfg.targets.push(a.clone())
+    i += 1
+    .Ok(())
+}
+
+pub fn parse_bench_compare_args(args: Vec<str>) -> Result<BenchCompareConfig, str> {
+    let cfg = BenchCompareConfig {
+        targets: [], filter: "", samples: 5u64, warmup_ms: "", min_ms: "",
+        save: "", compare: "", hw: false, json: false, help: false,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        if parse_bench_compare_step(args, mut i, mut cfg) is .Err(e) { return .Err(e) }
+    }
+    if !cfg.help && cfg.save.is_empty() && cfg.compare.is_empty() {
+        return .Err("bench-compare: pass at least one of --save PATH|NAME or --compare REF")
+    }
+    .Ok(move cfg)
+}
+
+pub fn build_bench_compare_blood_args(cfg: BenchCompareConfig) -> Vec<str> {
+    let out: Vec<str> = ["bench"]
+    if cfg.json { out.push("--json") }
+    if !cfg.filter.is_empty() {
+        out.push("-k")
+        out.push(cfg.filter.clone())
+    }
+    out.push("--samples")
+    out.push("${cfg.samples}")
+    if !cfg.warmup_ms.is_empty() {
+        out.push("--warmup-ms")
+        out.push(cfg.warmup_ms.clone())
+    }
+    if !cfg.min_ms.is_empty() {
+        out.push("--min-ms")
+        out.push(cfg.min_ms.clone())
+    }
+    if cfg.hw { out.push("--hw") }
+    if !cfg.save.is_empty() {
+        out.push("--save")
+        out.push(cfg.save.clone())
+    }
+    if !cfg.compare.is_empty() {
+        out.push("--compare")
+        out.push(cfg.compare.clone())
+    }
+    let tgts = if cfg.targets.is_empty() { default_bench_compare_targets() } else { cfg.targets.clone() }
+    for t in tgts { out.push(t.clone()) }
+    out
+}
+
+priv fn ensure_save_parent_dir(root: str, save_ref: str) -> Result<(), str> needs { std.sys.Fs } {
+    if save_ref.is_empty() || (!save_ref.contains("/") && !save_ref.ends_with(".json")) {
+        return .Ok(())
+    }
+    let out_path = resolve_artifact_path(root, save_ref)
+    if (try std.path.parent(out_path)).ok() is .Some(parent) {
+        if !parent.is_empty() {
+            try { std.sys.Fs.make_dir_all(parent)? } catch {
+                std.sys.IoError { .. } => return .Err("bench-compare: failed to create parent directory $parent")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn cmd_bench_compare(
+    root: str,
+    env_list: Vec<str>,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.Log } {
+    let cfg = match parse_bench_compare_args(args) {
+        .Ok(c) => c
         .Err(e) => {
             write_err(e)
             return 2u8
         }
     }
     if cfg.help {
-        write_out("${bench_all_usage_text()}\n")
+        write_out("${bench_compare_usage_text()}\n")
         return 0u8
     }
-
-    let targets = if cfg.only.is_empty() {
-        default_bench_subsystems()
+    if ensure_save_parent_dir(root, cfg.save) is .Err(e) {
+        write_err(e)
+        return 1u8
+    }
+    let blood_args = build_bench_compare_blood_args(cfg)
+    let cmd_str = std.text.join(blood_args, " ")
+    write_err("[bench-compare] blood $cmd_str")
+    std.Log.log(.Info, "dev.bench_compare", "starting benchmark comparison", [
+        .Str("save", cfg.save),
+        .Str("compare", cfg.compare),
+        .Uint("samples", cfg.samples),
+    ])
+    let t0 = std.sys.Clock.now()
+    let rc = run_inherit("blood", blood_args, root, env_list)
+    let dt_s = elapsed_secs(t0, std.sys.Clock.now())
+    if rc == 0u8 {
+        write_err("[bench-compare] ok in ${format_fixed_2(dt_s)}s")
+        std.Log.log(.Info, "dev.bench_compare", "benchmark comparison passed", [
+            .Float("elapsed_s", dt_s),
+        ])
+    } else if rc == 2u8 {
+        write_err("[bench-compare] REGRESSION DETECTED (blood bench exited 2) in ${format_fixed_2(dt_s)}s")
+        std.Log.log(.Warn, "dev.bench_compare", "benchmark regression detected", [
+            .Uint("exit_code", 2u64),
+            .Float("elapsed_s", dt_s),
+        ])
     } else {
-        cfg.only.clone()
+        write_err("[bench-compare] blood bench exited with code $rc in ${format_fixed_2(dt_s)}s")
+        std.Log.log(.Error, "dev.bench_compare", "benchmark comparison failed", [
+            .Uint("exit_code", rc.to_u64()),
+            .Float("elapsed_s", dt_s),
+        ])
     }
-
-    for sub in targets {
-        let manifest = std.path.join(root, "pkg/$sub/package.blood")
-        if !is_file(manifest) {
-            write_err("bench-all: unknown subsystem '$sub' (missing pkg/$sub/package.blood)")
-            return 2u8
-        }
-    }
-
-    let baseline_opt: Option<Vec<BenchEntry>> = .None
-    if !cfg.diff_baseline.is_empty() {
-        let base_path = if cfg.diff_baseline.starts_with("/") {
-            cfg.diff_baseline.clone()
-        } else {
-            std.path.join(root, cfg.diff_baseline)
-        }
-        let raw_base = read_text_lossy(base_path) ?? {
-            write_err("bench-all: failed to read baseline JSON: $base_path")
-            return 1u8
-        }
-        match parse_bench_report_json(raw_base) {
-            .Ok(entries) => baseline_opt = .Some(entries)
-            .Err(e) => {
-                write_err(e)
-                return 1u8
-            }
-        }
-    }
-
-    let t_all_0 = std.sys.Clock.now()
-    let all_entries: Vec<BenchEntry> = []
-    let sub_summaries: Vec<BenchSubsystemSummary> = []
-
-    for sub in targets {
-        let pkg_path = "pkg/$sub"
-        write_err("[bench-all] running $pkg_path (--samples ${cfg.samples})...")
-        let bench_args: Vec<str> = [
-            "bench",
-            pkg_path.clone(),
-            "--samples",
-            "${cfg.samples}",
-        ]
-        if !cfg.filter.is_empty() {
-            bench_args.push("-k")
-            bench_args.push(cfg.filter.clone())
-        }
-
-        let t0 = std.sys.Clock.now()
-        let out = match run_capture("blood", bench_args, root, env_list) {
-            .Ok(r) => r
-            .Err(e) => {
-                write_err("bench-all: failed to execute blood bench for $pkg_path: ${e.kind.message()}")
-                return 1u8
-            }
-        }
-        let t1 = std.sys.Clock.now()
-        let dt_s = elapsed_secs(t0, t1)
-        let rc = exit_to_u8(out.status)
-        if rc != 0u8 {
-            write_err("bench-all: blood bench failed for $pkg_path (exit $rc)")
-            if !out.stdout.trim().is_empty() {
-                write_err(out.stdout.trim())
-            }
-            if !out.stderr.trim().is_empty() {
-                write_err(out.stderr.trim())
-            }
-            return rc
-        }
-
-        let parsed = parse_blood_bench_output(sub, pkg_path, out.stdout)
-        let max_rss = 0.0
-        for e in parsed {
-            if e.peak_rss_mib > max_rss {
-                max_rss = e.peak_rss_mib
-            }
-            all_entries.push(e.clone())
-        }
-        write_err("[bench-all] $pkg_path: ${parsed.len()} benchmarks (${format_fixed_2(dt_s)}s)")
-        sub_summaries.push(BenchSubsystemSummary {
-            subsystem: sub.clone()
-            pkg_path
-            count: parsed.len()
-            elapsed_s: dt_s
-            max_rss_mib: max_rss
-        })
-    }
-
-    let t_all_1 = std.sys.Clock.now()
-    let report = BenchAllReport {
-        samples: cfg.samples
-        filter: cfg.filter
-        elapsed_s: elapsed_secs(t_all_0, t_all_1)
-        subsystems: sub_summaries
-        entries: all_entries
-    }
-
-    let diff_opt: Option<BenchDiffSummary> = match baseline_opt {
-        .Some(base_entries) => .Some(compute_bench_diff(base_entries, report.entries))
-        .None => .None
-    }
-
-    let md = format_bench_scorecard_md(report, diff_opt)
-    write_out(md)
-
-    if !cfg.json_out.is_empty() {
-        let json_str = bench_report_to_json(report, diff_opt)
-        let json_path = resolve_artifact_path(root, cfg.json_out)
-        match write_artifact_file(json_path, "$json_str\n") {
-            .Ok(p) => write_out("[bench-all] wrote JSON scorecard -> $p\n")
-            .Err(e) => {
-                write_err(e)
-                return 1u8
-            }
-        }
-    }
-
-    if !cfg.md_out.is_empty() {
-        let md_path = resolve_artifact_path(root, cfg.md_out)
-        match write_artifact_file(md_path, md) {
-            .Ok(p) => write_out("[bench-all] wrote Markdown scorecard -> $p\n")
-            .Err(e) => {
-                write_err(e)
-                return 1u8
-            }
-        }
-    }
-
-    0u8
+    rc
 }

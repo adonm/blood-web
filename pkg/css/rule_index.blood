@@ -1,5 +1,29 @@
 namespace css
 
+priv fn css_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x76u8, 0x69u8, 0x78u8, 0x65u8, 0x6Eu8, 0x2Du8, 0x63u8, 0x73u8,
+        0x73u8, 0x2Du8, 0x6Du8, 0x61u8, 0x70u8, 0x30u8, 0x31u8, 0x21u8,
+    ])
+}
+
+/// Construct a deterministic HashDoS-hardened `std.SecureMap<str, V>` for `css` (pure `caps: []`).
+priv fn new_css_secure_map<V>() -> std.SecureMap<str, V> {
+    std.SecureMap.with_key(css_sip_key())
+}
+
+@inline
+priv fn secure_bucket_push(mut buckets: std.SecureMap<str, Vec<u32>>, key: str, eidx: u32) {
+    let slot = buckets.ensure_str(key, [])
+    buckets.push_at(slot, eidx)
+}
+
+@inline
+priv fn ri_set_bloom(mut blooms: RuleBloomEntry.SoA, slot: u64, entry: RuleBloomEntry) -> bool {
+    blooms.set(slot, entry) catch { NotFound {} => return false }
+    true
+}
+
 @derive(Copy, Eq)
 priv enum FastBucketKind {
     None
@@ -11,11 +35,21 @@ priv enum FastBucketKind {
     CheckTagSkipRightmost
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.SoA)
 priv struct BloomHi {
     w1: u64 = 0
     w2: u64 = 0
     w3: u64 = 0
+}
+
+/// Cache-dense Structure-of-Arrays row for per-rule ancestor Bloom filtering & sheet-disabled checks
+/// so candidate rejection in `eval_index_bucket` only touches tight 8-byte `w0` / 4-byte `hi_idx`/`sheet_idx`
+/// columns without loading full `IndexedSelector` records.
+@derive(Copy, Eq, std.SoA)
+priv struct RuleBloomEntry {
+    w0: u64 = 0
+    hi_idx: u32 = 0
+    sheet_idx: u32 = 0
 }
 
 @derive(Copy)
@@ -24,8 +58,6 @@ priv struct IndexedSelector {
     rule_idx: u32
     sel_idx: u32
     order: u64
-    ancestor_bloom: u64
-    bloom_hi_idx: u32 = 0
     layer_rank: u32
     pseudo_element: PseudoElement
     spec_id: u32
@@ -104,10 +136,11 @@ priv fn rule_has_color_scheme(rule: Rule) -> bool {
 
 pub struct RuleIndex {
     priv entries: Vec<IndexedSelector>
-    priv id_buckets: Map<str, Vec<u32>>
-    priv class_buckets: Map<str, Vec<u32>>
-    priv tag_buckets: Map<str, Vec<u32>>
-    priv attr_buckets: Map<str, Vec<u32>>
+    priv rule_blooms: RuleBloomEntry.SoA
+    priv id_buckets: std.SecureMap<str, Vec<u32>>
+    priv class_buckets: std.SecureMap<str, Vec<u32>>
+    priv tag_buckets: std.SecureMap<str, Vec<u32>>
+    priv attr_buckets: std.SecureMap<str, Vec<u32>>
     priv root_bucket: Vec<u32>
     priv universal_bucket: Vec<u32>
     priv host_bucket: Vec<u32>
@@ -119,7 +152,7 @@ pub struct RuleIndex {
     priv has_ancestor_pseudo_or_sibling: bool = false
     priv has_ancestor_bloom_rules: bool = false
     priv has_ancestor_attr_bloom: bool = false
-    priv ancestor_bloom_hi: Vec<BloomHi> = []
+    priv ancestor_bloom_hi: BloomHi.SoA = BloomHi.SoA.new()
     priv has_custom_props: bool = false
     priv has_container_queries: bool = false
     priv has_color_scheme: bool = false
@@ -127,10 +160,10 @@ pub struct RuleIndex {
     priv unshareable_classes: Set<str>
     priv unshareable_attrs: Set<str>
     priv selector_attr_names: Set<str>
-    priv class_invalidations: Map<str, InvalidationSet>
-    priv id_invalidations: Map<str, InvalidationSet>
-    priv attr_invalidations: Map<str, InvalidationSet>
-    priv pseudo_invalidations: Map<str, InvalidationSet>
+    priv class_invalidations: std.SecureMap<str, InvalidationSet>
+    priv id_invalidations: std.SecureMap<str, InvalidationSet>
+    priv attr_invalidations: std.SecureMap<str, InvalidationSet>
+    priv pseudo_invalidations: std.SecureMap<str, InvalidationSet>
     priv has_splice_tables: bool = false
     priv free_slots: Vec<u32> = []
     priv entry_buckets: Vec<Vec<BucketRef>> = []
@@ -389,6 +422,95 @@ priv fn sibling_elements_style_equivalent(
     rel_a == rel_b
 }
 
+priv fn ri_is_tag_unshareable(tag: str, index: RuleIndex) -> bool {
+    if tag == "bdo" { return true }
+    if index.unshareable_tags.is_empty() { return false }
+    if !has_ascii_upper(tag) {
+        return index.unshareable_tags.contains_str(tag)
+    }
+    index.unshareable_tags.contains_str(web_html.ascii_lower(tag))
+}
+
+@overflow(wrap)
+priv fn ri_check_non_class_shareable_attr(
+    an: str,
+    val: str,
+    index: RuleIndex,
+    mut attr_xor: u64,
+    mut rel_count: u64,
+) -> bool {
+    if an == "id" || (has_ascii_upper(an) && web_html.eq_ignore_ascii_case(an, "id")) {
+        return val.is_empty() && !index.has_attr_content_func && !index.selector_attr_names.contains_str("id")
+    }
+    if an == "style" || (has_ascii_upper(an) && web_html.eq_ignore_ascii_case(an, "style")) {
+        return val.is_empty() && !index.has_attr_content_func && !index.selector_attr_names.contains_str("style")
+    }
+    if has_ascii_upper(an) { return false }
+    if an == "dir" {
+        let dv: [u8] = val
+        if bytes_eq_ascii_ci(dv, 0, dv.len(), "auto") { return false }
+    }
+    if !index.unshareable_attrs.is_empty() && index.unshareable_attrs.contains_str(an) {
+        return false
+    }
+    if is_attr_style_relevant(an, index) {
+        let pair_h: u64 = fnv1a_mix_str(0xcbf29ce484222325u64, an)
+        pair_h = (pair_h ^ 61u64) * 0x100000001b3u64
+        pair_h = fnv1a_mix_str(pair_h, val)
+        attr_xor = attr_xor ^ pair_h
+        rel_count += 1
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn ri_hash_shareable_attrs(
+    el: web_html.ElementData,
+    index: RuleIndex,
+    mut h: u64,
+) -> Option<Option<u64>> {
+    let class_attr_idx: Option<u64> = .None
+    let nattrs = el.attrs.len()
+    if nattrs == 1 && el.attrs[0].name == "class" {
+        h = (h ^ 0x1eu64) * 0x100000001b3u64
+        h = fnv1a_mix_str(h, el.attrs[0].value)
+        return .Some(.Some(0))
+    }
+    if nattrs == 0 { return .Some(.None) }
+    let attr_xor: u64 = 0
+    let rel_count: u64 = 0
+    for ai in 0..nattrs {
+        let an = el.attrs[ai].name
+        if an == "class" {
+            if class_attr_idx.is_some() { return .None }
+            class_attr_idx = .Some(ai)
+            h = (h ^ 0x1eu64) * 0x100000001b3u64
+            h = fnv1a_mix_str(h, el.attrs[ai].value)
+        } else if !ri_check_non_class_shareable_attr(an, el.attrs[ai].value, index, mut attr_xor, mut rel_count) {
+            return .None
+        }
+    }
+    if rel_count > 0 {
+        h = (h ^ attr_xor ^ (rel_count * 0x9e3779b97f4a7c15u64)) * 0x100000001b3u64
+    }
+    .Some(class_attr_idx)
+}
+
+priv fn ri_class_tokens_shareable(raw_cls: str, unshareable_classes: Set<str>) -> bool {
+    let cb: [u8] = raw_cls
+    let cn = cb.len()
+    let k: u64 = 0
+    while k < cn {
+        while k < cn && is_ws(cb[k]) { k += 1 }
+        if k >= cn { break }
+        let start = k
+        while k < cn && !is_ws(cb[k]) { k += 1 }
+        let tok: view str = raw_cls[start..k]
+        if unshareable_classes.contains_str(tok) { return false }
+    }
+    true
+}
+
 @overflow(wrap)
 priv fn check_element_shareable(
     dom: web_html.Arena,
@@ -400,14 +522,7 @@ priv fn check_element_shareable(
     if own_sr.is_some() || index.universal_blocks_sharing || is_root_element(dom, id) {
         return .None
     }
-    if el.tag == "bdo" { return .None }
-    if !index.unshareable_tags.is_empty() {
-        if !has_ascii_upper(el.tag) {
-            if index.unshareable_tags.contains_str(el.tag) { return .None }
-        } else {
-            if index.unshareable_tags.contains_str(web_html.ascii_lower(el.tag)) { return .None }
-        }
-    }
+    if ri_is_tag_unshareable(el.tag, index) { return .None }
     let h: u64 = 0xcbf29ce484222325u64
     h = fnv1a_mix_str(h, el.tag)
     h = (h ^ 0x1fu64) * 0x100000001b3u64
@@ -415,68 +530,13 @@ priv fn check_element_shareable(
         h = fnv1a_mix_str(h, el.r#namespace)
     }
 
-    let class_attr_idx: Option<u64> = .None
-    let nattrs = el.attrs.len()
-    if nattrs == 1 && el.attrs[0].name == "class" {
-        class_attr_idx = .Some(0)
-        h = (h ^ 0x1eu64) * 0x100000001b3u64
-        h = fnv1a_mix_str(h, el.attrs[0].value)
-    } else if nattrs > 0 {
-        let attr_xor: u64 = 0
-        let rel_count: u64 = 0
-        for ai in 0..nattrs {
-            let an = el.attrs[ai].name
-            if an == "class" {
-                if class_attr_idx.is_some() { return .None }
-                class_attr_idx = .Some(ai)
-                h = (h ^ 0x1eu64) * 0x100000001b3u64
-                h = fnv1a_mix_str(h, el.attrs[ai].value)
-            } else if an == "id" || (has_ascii_upper(an) && web_html.eq_ignore_ascii_case(an, "id")) {
-                if !el.attrs[ai].value.is_empty() { return .None }
-                if index.has_attr_content_func || index.selector_attr_names.contains_str("id") { return .None }
-            } else if an == "style" || (has_ascii_upper(an) && web_html.eq_ignore_ascii_case(an, "style")) {
-                if !el.attrs[ai].value.is_empty() { return .None }
-                if index.has_attr_content_func || index.selector_attr_names.contains_str("style") { return .None }
-            } else if has_ascii_upper(an) {
-                return .None
-            } else {
-                if an == "dir" {
-                    let dv: [u8] = el.attrs[ai].value
-                    if bytes_eq_ascii_ci(dv, 0, dv.len(), "auto") {
-                        return .None
-                    }
-                }
-                if !index.unshareable_attrs.is_empty() && index.unshareable_attrs.contains_str(an) {
-                    return .None
-                }
-                if is_attr_style_relevant(an, index) {
-                    let pair_h: u64 = fnv1a_mix_str(0xcbf29ce484222325u64, an)
-                    pair_h = (pair_h ^ 61u64) * 0x100000001b3u64
-                    pair_h = fnv1a_mix_str(pair_h, el.attrs[ai].value)
-                    attr_xor = attr_xor ^ pair_h
-                    rel_count += 1
-                }
-            }
-        }
-        if rel_count > 0 {
-            h = (h ^ attr_xor ^ (rel_count * 0x9e3779b97f4a7c15u64)) * 0x100000001b3u64
-        }
-    }
+    let .Some(class_attr_idx) = ri_hash_shareable_attrs(el, index, mut h) else { return .None }
     if class_attr_idx is .Some(ci) {
         if index.class_attr_blocks_sharing { return .None }
-        if !index.unshareable_classes.is_empty() {
-            let raw_cls = el.attrs[ci].value
-            let cb: [u8] = raw_cls
-            let cn = cb.len()
-            let k: u64 = 0
-            while k < cn {
-                while k < cn && is_ws(cb[k]) { k += 1 }
-                if k >= cn { break }
-                let start = k
-                while k < cn && !is_ws(cb[k]) { k += 1 }
-                let tok: view str = raw_cls[start..k]
-                if index.unshareable_classes.contains_str(tok) { return .None }
-            }
+        if !index.unshareable_classes.is_empty()
+            && !ri_class_tokens_shareable(el.attrs[ci].value, index.unshareable_classes)
+        {
+            return .None
         }
     }
     .Some((class_attr_idx, h))
@@ -601,13 +661,259 @@ priv fn compute_selector_ancestor_bloom(sel: ComplexSelector) -> (AncestorBloomM
 }
 
 @inline
-priv fn push_bloom_hi(mut hi_table: Vec<BloomHi>, mask: AncestorBloomMask) -> u32 {
+priv fn push_bloom_hi(mut hi_table: BloomHi.SoA, mask: AncestorBloomMask) -> u32 {
     if mask.is_empty() { return 0u32 }
     hi_table.push(BloomHi { w1: mask.w1, w2: mask.w2, w3: mask.w3 })
     hi_table.len().to_u32()
 }
 
+priv enum RiBucketPlan {
+    Single(FastBucketKind, BucketRef)
+    List(Vec<BucketRef>, bool)
+    Universal
+}
+
+priv fn ri_selector_list_all_concrete(list: Vec<ComplexSelector>) -> bool {
+    for cs in list {
+        if cs.fast_single is .Complex {
+            if cs.parts.is_empty() { return false }
+            let rs = cs.parts[cs.parts.len() - 1].simple
+            if rightmost_has_host_pseudo(rs) { return false }
+            if rs.ids.is_empty() && rs.classes.is_empty() && rs.tag.is_none() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn ri_concrete_branch_bucket(cs: ComplexSelector) -> Option<BucketRef> {
+    match cs.fast_single {
+        .SingleId(bi) => .Some(BucketRef { kind: .Id, key: bi.clone() })
+        .SingleClass(bc) => .Some(BucketRef { kind: .Class, key: bc.clone() })
+        .SingleTag(bt) => .Some(BucketRef { kind: .Tag, key: ascii_lower_fast(bt) })
+        .Complex => {
+            let rs = cs.parts[cs.parts.len() - 1].simple
+            if !rs.ids.is_empty() {
+                .Some(BucketRef { kind: .Id, key: rs.ids[0].clone() })
+            } else if !rs.classes.is_empty() {
+                .Some(BucketRef { kind: .Class, key: rs.classes[rs.classes.len() - 1].clone() })
+            } else if rs.tag is .Some(bt) {
+                .Some(BucketRef { kind: .Tag, key: ascii_lower_fast(bt) })
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn ri_plan_concrete_pseudo_list(pseudos: Vec<PseudoClass>) -> Option<(Vec<BucketRef>, bool)> {
+    // Bucket `:is(S1, S2, ...)` / `:where(S1, S2, ...)` into concrete id/class/tag buckets
+    // when every inner branch has a concrete rightmost key, avoiding universal-bucket scans.
+    for p in pseudos {
+        match p {
+            .Is(list) | .Where(list) => {
+                if !list.is_empty() && ri_selector_list_all_concrete(list) {
+                    let out: Vec<BucketRef> = Vec.with_capacity(list.len())
+                    for cs in list {
+                        if ri_concrete_branch_bucket(cs) is .Some(br) {
+                            out.push(move br)
+                        }
+                    }
+                    return .Some((move out, list.len() > 1))
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn ri_fast_kind_for_id(rightmost: SimpleSelector, is_single_part: bool) -> FastBucketKind {
+    if rightmost.tag.is_none()
+        && rightmost.ids.len() == 1
+        && rightmost.classes.is_empty()
+        && rightmost.attrs.is_empty()
+        && rightmost.pseudos.is_empty()
+    {
+        return if is_single_part { .Always } else { .SkipRightmost }
+    }
+    .None
+}
+
+priv fn ri_fast_kind_for_class(rightmost: SimpleSelector, is_single_part: bool) -> FastBucketKind {
+    if rightmost.classes.len() != 1 || !rightmost.attrs.is_empty() || !rightmost.pseudos.is_empty() {
+        return .None
+    }
+    if rightmost.tag.is_none() {
+        return if is_single_part { .Always } else { .SkipRightmost }
+    }
+    if is_single_part { .CheckTagOnly } else { .CheckTagSkipRightmost }
+}
+
+priv fn ri_classify_rightmost(rightmost: SimpleSelector, is_single_part: bool) -> RiBucketPlan {
+    if !rightmost.ids.is_empty() {
+        let fast = ri_fast_kind_for_id(rightmost, is_single_part)
+        return .Single(fast, BucketRef { kind: .Id, key: rightmost.ids[0].clone() })
+    }
+    if !rightmost.classes.is_empty() {
+        let fast = ri_fast_kind_for_class(rightmost, is_single_part)
+        let key_cls = rightmost.classes[rightmost.classes.len() - 1].clone()
+        return .Single(fast, BucketRef { kind: .Class, key: move key_cls })
+    }
+    if rightmost.tag is .Some(t) {
+        let fast = if rightmost.attrs.is_empty() && rightmost.pseudos.is_empty() {
+            if is_single_part { FastBucketKind.HtmlTag } else { FastBucketKind.HtmlTagSkipRightmost }
+        } else {
+            FastBucketKind.None
+        }
+        return .Single(fast, BucketRef { kind: .Tag, key: ascii_lower_fast(t) })
+    }
+    if !rightmost.attrs.is_empty() {
+        return .Single(.None, BucketRef { kind: .Attr, key: ascii_lower_fast(rightmost.attrs[0].name) })
+    }
+    if rightmost_has_root_pseudo(rightmost) {
+        return .Single(.None, BucketRef { kind: .Root })
+    }
+    if ri_plan_concrete_pseudo_list(rightmost.pseudos) is .Some((refs, multi)) {
+        return .List(move refs, multi)
+    }
+    .Universal
+}
+
+priv fn ri_push_keyed_bucket(
+    mut buckets: std.SecureMap<str, Vec<u32>>,
+    move br: BucketRef,
+    eidx: u32,
+    track_refs: bool,
+    mut refs: Vec<BucketRef>,
+) {
+    secure_bucket_push(mut buckets, br.key, eidx)
+    if track_refs {
+        refs.push(move br)
+    }
+}
+
+priv fn ri_insert_concrete_bucket_ref(
+    move br: BucketRef,
+    eidx: u32,
+    blocks_sib: bool,
+    track_refs: bool,
+    mut refs: Vec<BucketRef>,
+    mut id_buckets: std.SecureMap<str, Vec<u32>>,
+    mut class_buckets: std.SecureMap<str, Vec<u32>>,
+    mut tag_buckets: std.SecureMap<str, Vec<u32>>,
+    mut unshareable_tags: Set<str>,
+    mut unshareable_classes: Set<str>,
+) {
+    match br.kind {
+        .Id => ri_push_keyed_bucket(mut id_buckets, move br, eidx, track_refs, mut refs)
+        .Class => {
+            if blocks_sib { unshareable_classes.insert(br.key.clone()) }
+            ri_push_keyed_bucket(mut class_buckets, move br, eidx, track_refs, mut refs)
+        }
+        .Tag => {
+            if blocks_sib { unshareable_tags.insert(br.key.clone()) }
+            ri_push_keyed_bucket(mut tag_buckets, move br, eidx, track_refs, mut refs)
+        }
+        _ => {}
+    }
+}
+
+priv fn ri_apply_bucket_plan(
+    move plan: RiBucketPlan,
+    eidx: u32,
+    blocks_sib: bool,
+    track_refs: bool,
+    mut refs: Vec<BucketRef>,
+    mut id_buckets: std.SecureMap<str, Vec<u32>>,
+    mut class_buckets: std.SecureMap<str, Vec<u32>>,
+    mut tag_buckets: std.SecureMap<str, Vec<u32>>,
+    mut attr_buckets: std.SecureMap<str, Vec<u32>>,
+    mut root_bucket: Vec<u32>,
+    mut universal_bucket: Vec<u32>,
+    mut universal_blocks_sharing: bool,
+    mut class_attr_blocks_sharing: bool,
+    mut has_any_attr_selector: bool,
+    mut unshareable_tags: Set<str>,
+    mut unshareable_classes: Set<str>,
+    mut unshareable_attrs: Set<str>,
+) -> (FastBucketKind, bool) {
+    match move plan {
+        .Single(fast, br) => {
+            match br.kind {
+                .Id | .Class | .Tag => ri_insert_concrete_bucket_ref(
+                    move br, eidx, blocks_sib, track_refs, mut refs,
+                    mut id_buckets, mut class_buckets, mut tag_buckets,
+                    mut unshareable_tags, mut unshareable_classes,
+                )
+                .Attr => {
+                    has_any_attr_selector = true
+                    if blocks_sib {
+                        if br.key == "class" {
+                            class_attr_blocks_sharing = true
+                        } else {
+                            unshareable_attrs.insert(br.key.clone())
+                        }
+                    }
+                    ri_push_keyed_bucket(mut attr_buckets, move br, eidx, track_refs, mut refs)
+                }
+                .Root => {
+                    root_bucket.push(eidx)
+                    if track_refs { refs.push(BucketRef { kind: .Root }) }
+                }
+                _ => {}
+            }
+            (fast, false)
+        }
+        .List(list_refs, multi) => {
+            for br in move list_refs {
+                ri_insert_concrete_bucket_ref(
+                    move br, eidx, blocks_sib, track_refs, mut refs,
+                    mut id_buckets, mut class_buckets, mut tag_buckets,
+                    mut unshareable_tags, mut unshareable_classes,
+                )
+            }
+            (.None, multi)
+        }
+        .Universal => {
+            if blocks_sib { universal_blocks_sharing = true }
+            universal_bucket.push(eidx)
+            if track_refs { refs.push(BucketRef { kind: .Universal }) }
+            (.None, false)
+        }
+    }
+}
+
+priv fn ri_build_indexed_selector(
+    si: u32,
+    ri: u32,
+    sel_idx: u32,
+    cur_order: u64,
+    lr: u32,
+    sel: ComplexSelector,
+    fast: FastBucketKind,
+    is_multi_sel: bool,
+    rflags: u8,
+) -> IndexedSelector {
+    IndexedSelector {
+        sheet_idx: si
+        rule_idx: ri
+        sel_idx
+        order: cur_order
+        layer_rank: lr
+        pseudo_element: sel.pseudo_element
+        spec_id: sel.spec_id
+        spec_class: sel.spec_class
+        spec_tag: sel.spec_tag
+        fast
+        is_multi_sel
+        rule_flags: rflags
+    }
+}
+
 priv fn index_selector_rightmost(
+    mut idx: RuleIndex,
     si: u32,
     ri: u32,
     sel_idx: u32,
@@ -617,244 +923,84 @@ priv fn index_selector_rightmost(
     is_multi_sel: bool,
     sel: ComplexSelector,
     rightmost: SimpleSelector,
-    mut entries: Vec<IndexedSelector>,
-    mut id_buckets: Map<str, Vec<u32>>,
-    mut class_buckets: Map<str, Vec<u32>>,
-    mut tag_buckets: Map<str, Vec<u32>>,
-    mut attr_buckets: Map<str, Vec<u32>>,
-    mut root_bucket: Vec<u32>,
-    mut universal_bucket: Vec<u32>,
-    mut host_bucket: Vec<u32>,
-    mut universal_blocks_sharing: bool,
-    mut class_attr_blocks_sharing: bool,
-    mut has_any_attr_selector: bool,
-    mut has_ancestor_pseudo_or_sibling: bool,
-    mut has_ancestor_attr_bloom: bool,
-    mut ancestor_bloom_hi: Vec<BloomHi>,
-    mut unshareable_tags: Set<str>,
-    mut unshareable_classes: Set<str>,
-    mut unshareable_attrs: Set<str>,
-    mut selector_attr_names: Set<str>,
 ) {
     let can_host = rightmost_can_match_host(sel)
-    let has_host = rightmost_has_host_pseudo(rightmost)
-
-    if has_host {
+    if rightmost_has_host_pseudo(rightmost) {
         if can_host {
-            let eidx = entries.len().to_u32()
-            entries.push(IndexedSelector {
-                sheet_idx: si
-                rule_idx: ri
-                sel_idx
-                order: cur_order
-                ancestor_bloom: 0
-                layer_rank: lr
-                pseudo_element: sel.pseudo_element
-                spec_id: sel.spec_id
-                spec_class: sel.spec_class
-                spec_tag: sel.spec_tag
-                fast: .None
-                is_multi_sel
-                rule_flags: rflags
-            })
-            host_bucket.push(eidx)
+            let eidx = idx.entries.len().to_u32()
+            idx.entries.push(ri_build_indexed_selector(si, ri, sel_idx, cur_order, lr, sel, .None, is_multi_sel, rflags))
+            idx.rule_blooms.push(RuleBloomEntry { w0: 0, hi_idx: 0, sheet_idx: si })
+            idx.host_bucket.push(eidx)
         }
         return
     }
 
     let blocks_sib = selector_rightmost_blocks_sibling_share(sel)
     if selector_has_any_attr(sel) {
-        has_any_attr_selector = true
-        collect_selector_attr_names(sel, mut selector_attr_names)
+        idx.has_any_attr_selector = true
+        collect_selector_attr_names(sel, mut idx.selector_attr_names)
     }
-    if !has_ancestor_pseudo_or_sibling && selector_has_ancestor_pseudo_or_sibling(sel) {
-        has_ancestor_pseudo_or_sibling = true
+    if !idx.has_ancestor_pseudo_or_sibling && selector_has_ancestor_pseudo_or_sibling(sel) {
+        idx.has_ancestor_pseudo_or_sibling = true
     }
 
-    let is_single_part = sel.parts.len() == 1
-    let fast = FastBucketKind.None
-    let entry_multi_sel = is_multi_sel
-    let eidx = entries.len().to_u32()
+    let eidx = idx.entries.len().to_u32()
     let bloom_res = compute_selector_ancestor_bloom(sel)
     let anc_bloom = bloom_res.0
-    if bloom_res.1 { has_ancestor_attr_bloom = true }
-    let bloom_hi_idx = push_bloom_hi(mut ancestor_bloom_hi, anc_bloom)
-
-    if !rightmost.ids.is_empty() {
-        if rightmost.tag.is_none()
-            && rightmost.ids.len() == 1
-            && rightmost.classes.is_empty()
-            && rightmost.attrs.is_empty()
-            && rightmost.pseudos.is_empty()
-        {
-            fast = if is_single_part { .Always } else { .SkipRightmost }
-        }
-        id_buckets.push_entry(rightmost.ids[0].clone(), eidx)
-    } else if !rightmost.classes.is_empty() {
-        if rightmost.classes.len() == 1
-            && rightmost.attrs.is_empty()
-            && rightmost.pseudos.is_empty()
-        {
-            if rightmost.tag.is_none() {
-                fast = if is_single_part { .Always } else { .SkipRightmost }
-            } else {
-                fast = if is_single_part { .CheckTagOnly } else { .CheckTagSkipRightmost }
-            }
-        }
-        let key_cls = rightmost.classes[rightmost.classes.len() - 1].clone()
-        if blocks_sib {
-            unshareable_classes.insert(key_cls.clone())
-        }
-        class_buckets.push_entry(move key_cls, eidx)
-    } else if rightmost.tag is .Some(t) {
-        if rightmost.attrs.is_empty() && rightmost.pseudos.is_empty() {
-            fast = if is_single_part { .HtmlTag } else { .HtmlTagSkipRightmost }
-        }
-        let key_tag = ascii_lower_fast(t)
-        if blocks_sib {
-            unshareable_tags.insert(key_tag.clone())
-        }
-        tag_buckets.push_entry(move key_tag, eidx)
-    } else if !rightmost.attrs.is_empty() {
-        has_any_attr_selector = true
-        let key_attr = ascii_lower_fast(rightmost.attrs[0].name)
-        if blocks_sib {
-            if key_attr == "class" {
-                class_attr_blocks_sharing = true
-            } else {
-                unshareable_attrs.insert(key_attr.clone())
-            }
-        }
-        attr_buckets.push_entry(move key_attr, eidx)
-    } else if rightmost_has_root_pseudo(rightmost) {
-        root_bucket.push(eidx)
-    } else {
-        // Bucket `:is(S1, S2, ...)` / `:where(S1, S2, ...)` into concrete id/class/tag buckets
-        // when every inner branch has a concrete rightmost key, avoiding universal-bucket scans.
-        let bucketed_from_list = for p in rightmost.pseudos {
-            match p {
-                .Is(list) | .Where(list) => {
-                    if !list.is_empty() {
-                        let all_concrete = for cs in list {
-                            match cs.fast_single {
-                                .SingleClass(_) | .SingleId(_) | .SingleTag(_) => {}
-                                .Complex => {
-                                    if cs.parts.is_empty() { break false }
-                                    let rs = cs.parts[cs.parts.len() - 1].simple
-                                    if rightmost_has_host_pseudo(rs) { break false }
-                                    if rs.ids.is_empty() && rs.classes.is_empty() && rs.tag.is_none() {
-                                        break false
-                                    }
-                                }
-                            }
-                        } else {
-                            true
-                        }
-                        if all_concrete {
-                            for cs in list {
-                                match cs.fast_single {
-                                    .SingleId(bi) => {
-                                        id_buckets.push_entry(bi.clone(), eidx)
-                                    }
-                                    .SingleClass(bc) => {
-                                        if blocks_sib { unshareable_classes.insert(bc.clone()) }
-                                        class_buckets.push_entry(bc.clone(), eidx)
-                                    }
-                                    .SingleTag(bt) => {
-                                        let kt = ascii_lower_fast(bt)
-                                        if blocks_sib { unshareable_tags.insert(kt.clone()) }
-                                        tag_buckets.push_entry(move kt, eidx)
-                                    }
-                                    .Complex => {
-                                        let rs = cs.parts[cs.parts.len() - 1].simple
-                                        if !rs.ids.is_empty() {
-                                            id_buckets.push_entry(rs.ids[0].clone(), eidx)
-                                        } else if !rs.classes.is_empty() {
-                                            let kc = rs.classes[rs.classes.len() - 1].clone()
-                                            if blocks_sib { unshareable_classes.insert(kc.clone()) }
-                                            class_buckets.push_entry(move kc, eidx)
-                                        } else if rs.tag is .Some(bt) {
-                                            let kt = ascii_lower_fast(bt)
-                                            if blocks_sib { unshareable_tags.insert(kt.clone()) }
-                                            tag_buckets.push_entry(move kt, eidx)
-                                        }
-                                    }
-                                }
-                            }
-                            if list.len() > 1 { entry_multi_sel = true }
-                            break true
-                        }
-                    }
-                }
-                _ => {}
-            }
-        } else {
-            false
-        }
-        if !bucketed_from_list {
-            if blocks_sib {
-                universal_blocks_sharing = true
-            }
-            universal_bucket.push(eidx)
-        }
-    }
-
-    entries.push(IndexedSelector {
-        sheet_idx: si
-        rule_idx: ri
-        sel_idx
-        order: cur_order
-        ancestor_bloom: anc_bloom.w0
-        bloom_hi_idx
-        layer_rank: lr
-        pseudo_element: sel.pseudo_element
-        spec_id: sel.spec_id
-        spec_class: sel.spec_class
-        spec_tag: sel.spec_tag
-        fast
-        is_multi_sel: entry_multi_sel
-        rule_flags: rflags
-    })
-
+    if bloom_res.1 { idx.has_ancestor_attr_bloom = true }
+    let bloom_hi_idx = push_bloom_hi(mut idx.ancestor_bloom_hi, anc_bloom)
+    let plan = ri_classify_rightmost(rightmost, sel.parts.len() == 1)
+    let dummy_refs: Vec<BucketRef> = []
+    let (fast, bump_multi) = ri_apply_bucket_plan(
+        move plan, eidx, blocks_sib, false, mut dummy_refs,
+        mut idx.id_buckets, mut idx.class_buckets, mut idx.tag_buckets, mut idx.attr_buckets,
+        mut idx.root_bucket, mut idx.universal_bucket,
+        mut idx.universal_blocks_sharing, mut idx.class_attr_blocks_sharing, mut idx.has_any_attr_selector,
+        mut idx.unshareable_tags, mut idx.unshareable_classes, mut idx.unshareable_attrs,
+    )
+    idx.entries.push(ri_build_indexed_selector(
+        si, ri, sel_idx, cur_order, lr, sel, fast, is_multi_sel || bump_multi, rflags,
+    ))
+    idx.rule_blooms.push(RuleBloomEntry { w0: anc_bloom.w0, hi_idx: bloom_hi_idx, sheet_idx: si })
     if can_host {
-        host_bucket.push(eidx)
+        idx.host_bucket.push(eidx)
     }
 }
 
+priv fn ri_push_fast_single(
+    mut entries: Vec<IndexedSelector>,
+    mut rule_blooms: RuleBloomEntry.SoA,
+    mut buckets: std.SecureMap<str, Vec<u32>>,
+    key: str,
+    si: u32,
+    ri: u32,
+    sel_idx: u32,
+    cur_order: u64,
+    lr: u32,
+    sel: ComplexSelector,
+    fast: FastBucketKind,
+    is_multi_sel: bool,
+    rflags: u8,
+) {
+    let eidx = entries.len().to_u32()
+    secure_bucket_push(mut buckets, key, eidx)
+    entries.push(ri_build_indexed_selector(si, ri, sel_idx, cur_order, lr, sel, fast, is_multi_sel, rflags))
+    rule_blooms.push(RuleBloomEntry { w0: 0, hi_idx: 0, sheet_idx: si })
+}
+
 priv fn index_rule_selectors(
+    mut idx: RuleIndex,
     si: u32,
     ri: u32,
     lr: u32,
     rule: Rule,
-    mut entries: Vec<IndexedSelector>,
-    mut id_buckets: Map<str, Vec<u32>>,
-    mut class_buckets: Map<str, Vec<u32>>,
-    mut tag_buckets: Map<str, Vec<u32>>,
-    mut attr_buckets: Map<str, Vec<u32>>,
-    mut root_bucket: Vec<u32>,
-    mut universal_bucket: Vec<u32>,
-    mut host_bucket: Vec<u32>,
-    mut universal_blocks_sharing: bool,
-    mut class_attr_blocks_sharing: bool,
-    mut has_any_attr_selector: bool,
-    mut has_attr_content_func: bool,
-    mut has_ancestor_pseudo_or_sibling: bool,
-    mut has_ancestor_attr_bloom: bool,
-    mut ancestor_bloom_hi: Vec<BloomHi>,
-    mut has_custom_props: bool,
-    mut has_container_queries: bool,
-    mut has_color_scheme: bool,
-    mut unshareable_tags: Set<str>,
-    mut unshareable_classes: Set<str>,
-    mut unshareable_attrs: Set<str>,
-    mut selector_attr_names: Set<str>,
 ) {
     let rflags = pack_rule_flags(rule)
-    if (rflags & 4u8) != 0 { has_custom_props = true }
-    if (rflags & 64u8) != 0 { has_container_queries = true }
-    if !has_color_scheme && rule_has_color_scheme(rule) { has_color_scheme = true }
-    if !has_attr_content_func && rule_has_attr_content(rule) {
-        has_attr_content_func = true
+    if (rflags & 4u8) != 0 { idx.has_custom_props = true }
+    if (rflags & 64u8) != 0 { idx.has_container_queries = true }
+    if !idx.has_color_scheme && rule_has_color_scheme(rule) { idx.has_color_scheme = true }
+    if !idx.has_attr_content_func && rule_has_attr_content(rule) {
+        idx.has_attr_content_func = true
     }
     let n_sels = rule.selectors.len()
     let is_multi_sel = n_sels > 1
@@ -863,63 +1009,16 @@ priv fn index_rule_selectors(
         let sel = rule.selectors[sel_idx]
         match sel.fast_single {
             .SingleClass(cls) => {
-                let eidx = entries.len().to_u32()
-                class_buckets.push_entry(cls.clone(), eidx)
-                entries.push(IndexedSelector {
-                    sheet_idx: si
-                    rule_idx: ri
-                    sel_idx: sel_idx.to_u32()
-                    order: cur_order
-                    ancestor_bloom: 0
-                    layer_rank: lr
-                    pseudo_element: sel.pseudo_element
-                    spec_id: sel.spec_id
-                    spec_class: sel.spec_class
-                    spec_tag: sel.spec_tag
-                    fast: .Always
-                    is_multi_sel
-                    rule_flags: rflags
-                })
+                ri_push_fast_single(mut idx.entries, mut idx.rule_blooms, mut idx.class_buckets, cls, si, ri, sel_idx.to_u32(), cur_order, lr, sel, .Always, is_multi_sel, rflags)
                 continue
             }
             .SingleId(wid) => {
-                let eidx = entries.len().to_u32()
-                id_buckets.push_entry(wid.clone(), eidx)
-                entries.push(IndexedSelector {
-                    sheet_idx: si
-                    rule_idx: ri
-                    sel_idx: sel_idx.to_u32()
-                    order: cur_order
-                    ancestor_bloom: 0
-                    layer_rank: lr
-                    pseudo_element: sel.pseudo_element
-                    spec_id: sel.spec_id
-                    spec_class: sel.spec_class
-                    spec_tag: sel.spec_tag
-                    fast: .Always
-                    is_multi_sel
-                    rule_flags: rflags
-                })
+                ri_push_fast_single(mut idx.entries, mut idx.rule_blooms, mut idx.id_buckets, wid, si, ri, sel_idx.to_u32(), cur_order, lr, sel, .Always, is_multi_sel, rflags)
                 continue
             }
             .SingleTag(t) => {
-                let eidx = entries.len().to_u32()
-                tag_buckets.push_entry(ascii_lower_fast(t), eidx)
-                entries.push(IndexedSelector {
-                    sheet_idx: si
-                    rule_idx: ri
-                    sel_idx: sel_idx.to_u32()
-                    order: cur_order
-                    ancestor_bloom: 0
-                    layer_rank: lr
-                    pseudo_element: sel.pseudo_element
-                    spec_id: sel.spec_id
-                    spec_class: sel.spec_class
-                    spec_tag: sel.spec_tag
-                    fast: .HtmlTag
-                    is_multi_sel
-                    rule_flags: rflags
-                })
+                let kt = ascii_lower_fast(t)
+                ri_push_fast_single(mut idx.entries, mut idx.rule_blooms, mut idx.tag_buckets, kt, si, ri, sel_idx.to_u32(), cur_order, lr, sel, .HtmlTag, is_multi_sel, rflags)
                 continue
             }
             .Complex => {}
@@ -928,15 +1027,8 @@ priv fn index_rule_selectors(
         if n_parts == 0 { continue }
         if selector_has_top_level_never(sel) { continue }
         index_selector_rightmost(
-            si, ri, sel_idx.to_u32(), cur_order, lr, rflags, is_multi_sel,
+            mut idx, si, ri, sel_idx.to_u32(), cur_order, lr, rflags, is_multi_sel,
             sel, sel.parts[n_parts - 1].simple,
-            mut entries, mut id_buckets, mut class_buckets, mut tag_buckets,
-            mut attr_buckets, mut root_bucket, mut universal_bucket, mut host_bucket,
-            mut universal_blocks_sharing, mut class_attr_blocks_sharing,
-            mut has_any_attr_selector, mut has_ancestor_pseudo_or_sibling,
-            mut has_ancestor_attr_bloom, mut ancestor_bloom_hi,
-            mut unshareable_tags, mut unshareable_classes, mut unshareable_attrs,
-            mut selector_attr_names,
         )
     }
 }
@@ -956,7 +1048,7 @@ priv fn push_unique_str(mut dst: Vec<str>, move val: str) {
 }
 
 priv fn merge_invalidation_into(
-    mut map: Map<str, InvalidationSet>,
+    mut map: std.SecureMap<str, InvalidationSet>,
     move key: str,
     self_hit: bool,
     desc_hit: bool,
@@ -1010,10 +1102,10 @@ priv fn record_simple_invalidations(
     sib_hit: bool,
     whole_doc: bool,
     target: InvalidationTarget,
-    mut class_inv: Map<str, InvalidationSet>,
-    mut id_inv: Map<str, InvalidationSet>,
-    mut attr_inv: Map<str, InvalidationSet>,
-    mut pseudo_inv: Map<str, InvalidationSet>,
+    mut class_inv: std.SecureMap<str, InvalidationSet>,
+    mut id_inv: std.SecureMap<str, InvalidationSet>,
+    mut attr_inv: std.SecureMap<str, InvalidationSet>,
+    mut pseudo_inv: std.SecureMap<str, InvalidationSet>,
 ) {
     for c in s.classes {
         merge_invalidation_into(mut class_inv, c.clone(), self_hit, desc_hit, sib_hit, whole_doc, target)
@@ -1107,6 +1199,9 @@ priv fn record_simple_invalidations(
             .PopoverOpen => {
                 merge_invalidation_into(mut pseudo_inv, "popover-open", self_hit, desc_hit, sib_hit, whole_doc, target)
             }
+            .TargetCurrent => {
+                merge_invalidation_into(mut pseudo_inv, "target-current", self_hit, desc_hit, sib_hit, whole_doc, target)
+            }
             .State(st_name) => {
                 merge_invalidation_into(mut pseudo_inv, "state(${st_name})", self_hit, desc_hit, sib_hit, whole_doc, target)
             }
@@ -1122,10 +1217,10 @@ priv fn record_selector_invalidations_with_base(
     base_sib: bool,
     base_whole: bool,
     base_target: InvalidationTarget,
-    mut class_inv: Map<str, InvalidationSet>,
-    mut id_inv: Map<str, InvalidationSet>,
-    mut attr_inv: Map<str, InvalidationSet>,
-    mut pseudo_inv: Map<str, InvalidationSet>,
+    mut class_inv: std.SecureMap<str, InvalidationSet>,
+    mut id_inv: std.SecureMap<str, InvalidationSet>,
+    mut attr_inv: std.SecureMap<str, InvalidationSet>,
+    mut pseudo_inv: std.SecureMap<str, InvalidationSet>,
 ) {
     match sel.fast_single {
         .SingleClass(cls) => {
@@ -1186,6 +1281,7 @@ priv fn reserve_entry_slot(mut idx: RuleIndex) -> u32 {
         let slot = idx.free_slots[last]
         idx.free_slots.truncate(last)
         idx.entry_buckets[slot.to_u64()] = []
+        let _ = ri_set_bloom(mut idx.rule_blooms, slot.to_u64(), RuleBloomEntry {})
         return slot
     }
     let slot = idx.entries.len().to_u32()
@@ -1194,7 +1290,6 @@ priv fn reserve_entry_slot(mut idx: RuleIndex) -> u32 {
         rule_idx: 0
         sel_idx: 0
         order: 0
-        ancestor_bloom: 0
         layer_rank: 0
         pseudo_element: .None
         spec_id: 0
@@ -1204,6 +1299,7 @@ priv fn reserve_entry_slot(mut idx: RuleIndex) -> u32 {
         is_multi_sel: false
         rule_flags: 0
     })
+    idx.rule_blooms.push(RuleBloomEntry {})
     idx.entry_buckets.push([])
     slot
 }
@@ -1221,31 +1317,16 @@ priv fn index_selector_rightmost_tracked(
     rightmost: SimpleSelector,
 ) -> Option<u32> {
     let can_host = rightmost_can_match_host(sel)
-    let has_host = rightmost_has_host_pseudo(rightmost)
-
-    if has_host {
-        if can_host {
-            let eidx = reserve_entry_slot(mut idx)
-            idx.entries[eidx.to_u64()] = IndexedSelector {
-                sheet_idx: si
-                rule_idx: ri
-                sel_idx
-                order: cur_order
-                ancestor_bloom: 0
-                layer_rank: lr
-                pseudo_element: sel.pseudo_element
-                spec_id: sel.spec_id
-                spec_class: sel.spec_class
-                spec_tag: sel.spec_tag
-                fast: .None
-                is_multi_sel
-                rule_flags: rflags
-            }
-            idx.host_bucket.push(eidx)
-            idx.entry_buckets[eidx.to_u64()].push(BucketRef { kind: .Host })
-            return .Some(eidx)
-        }
-        return .None
+    if rightmost_has_host_pseudo(rightmost) {
+        if !can_host { return .None }
+        let eidx = reserve_entry_slot(mut idx)
+        idx.entries[eidx.to_u64()] = ri_build_indexed_selector(
+            si, ri, sel_idx, cur_order, lr, sel, .None, is_multi_sel, rflags,
+        )
+        let _ = ri_set_bloom(mut idx.rule_blooms, eidx.to_u64(), RuleBloomEntry { w0: 0, hi_idx: 0, sheet_idx: si })
+        idx.host_bucket.push(eidx)
+        idx.entry_buckets[eidx.to_u64()].push(BucketRef { kind: .Host })
+        return .Some(eidx)
     }
 
     let blocks_sib = selector_rightmost_blocks_sibling_share(sel)
@@ -1257,173 +1338,29 @@ priv fn index_selector_rightmost_tracked(
         idx.has_ancestor_pseudo_or_sibling = true
     }
 
-    let is_single_part = sel.parts.len() == 1
-    let fast = FastBucketKind.None
-    let entry_multi_sel = is_multi_sel
     let eidx = reserve_entry_slot(mut idx)
     let bloom_res = compute_selector_ancestor_bloom(sel)
     let anc_bloom = bloom_res.0
-    if !anc_bloom.is_empty() {
-        idx.has_ancestor_bloom_rules = true
-    }
-    if bloom_res.1 {
-        idx.has_ancestor_attr_bloom = true
-    }
+    if !anc_bloom.is_empty() { idx.has_ancestor_bloom_rules = true }
+    if bloom_res.1 { idx.has_ancestor_attr_bloom = true }
     let bloom_hi_idx = push_bloom_hi(mut idx.ancestor_bloom_hi, anc_bloom)
     let refs: Vec<BucketRef> = Vec.with_capacity(1)
-
-    if !rightmost.ids.is_empty() {
-        if rightmost.tag.is_none()
-            && rightmost.ids.len() == 1
-            && rightmost.classes.is_empty()
-            && rightmost.attrs.is_empty()
-            && rightmost.pseudos.is_empty()
-        {
-            fast = if is_single_part { .Always } else { .SkipRightmost }
-        }
-        let key_id = rightmost.ids[0].clone()
-        idx.id_buckets.push_entry(key_id.clone(), eidx)
-        refs.push(BucketRef { kind: .Id, key: move key_id })
-    } else if !rightmost.classes.is_empty() {
-        if rightmost.classes.len() == 1
-            && rightmost.attrs.is_empty()
-            && rightmost.pseudos.is_empty()
-        {
-            if rightmost.tag.is_none() {
-                fast = if is_single_part { .Always } else { .SkipRightmost }
-            } else {
-                fast = if is_single_part { .CheckTagOnly } else { .CheckTagSkipRightmost }
-            }
-        }
-        let key_cls = rightmost.classes[rightmost.classes.len() - 1].clone()
-        if blocks_sib {
-            idx.unshareable_classes.insert(key_cls.clone())
-        }
-        idx.class_buckets.push_entry(key_cls.clone(), eidx)
-        refs.push(BucketRef { kind: .Class, key: move key_cls })
-    } else if rightmost.tag is .Some(t) {
-        if rightmost.attrs.is_empty() && rightmost.pseudos.is_empty() {
-            fast = if is_single_part { .HtmlTag } else { .HtmlTagSkipRightmost }
-        }
-        let key_tag = ascii_lower_fast(t)
-        if blocks_sib {
-            idx.unshareable_tags.insert(key_tag.clone())
-        }
-        idx.tag_buckets.push_entry(key_tag.clone(), eidx)
-        refs.push(BucketRef { kind: .Tag, key: move key_tag })
-    } else if !rightmost.attrs.is_empty() {
-        idx.has_any_attr_selector = true
-        let key_attr = ascii_lower_fast(rightmost.attrs[0].name)
-        if blocks_sib {
-            if key_attr == "class" {
-                idx.class_attr_blocks_sharing = true
-            } else {
-                idx.unshareable_attrs.insert(key_attr.clone())
-            }
-        }
-        idx.attr_buckets.push_entry(key_attr.clone(), eidx)
-        refs.push(BucketRef { kind: .Attr, key: move key_attr })
-    } else if rightmost_has_root_pseudo(rightmost) {
-        idx.root_bucket.push(eidx)
-        refs.push(BucketRef { kind: .Root })
-    } else {
-        let bucketed_from_list = for p in rightmost.pseudos {
-            match p {
-                .Is(list) | .Where(list) => {
-                    if !list.is_empty() {
-                        let all_concrete = for cs in list {
-                            match cs.fast_single {
-                                .SingleClass(_) | .SingleId(_) | .SingleTag(_) => {}
-                                .Complex => {
-                                    if cs.parts.is_empty() { break false }
-                                    let rs = cs.parts[cs.parts.len() - 1].simple
-                                    if rightmost_has_host_pseudo(rs) { break false }
-                                    if rs.ids.is_empty() && rs.classes.is_empty() && rs.tag.is_none() {
-                                        break false
-                                    }
-                                }
-                            }
-                        } else {
-                            true
-                        }
-                        if all_concrete {
-                            for cs in list {
-                                match cs.fast_single {
-                                    .SingleId(bi) => {
-                                        idx.id_buckets.push_entry(bi.clone(), eidx)
-                                        refs.push(BucketRef { kind: .Id, key: bi.clone() })
-                                    }
-                                    .SingleClass(bc) => {
-                                        if blocks_sib { idx.unshareable_classes.insert(bc.clone()) }
-                                        idx.class_buckets.push_entry(bc.clone(), eidx)
-                                        refs.push(BucketRef { kind: .Class, key: bc.clone() })
-                                    }
-                                    .SingleTag(bt) => {
-                                        let kt = ascii_lower_fast(bt)
-                                        if blocks_sib { idx.unshareable_tags.insert(kt.clone()) }
-                                        idx.tag_buckets.push_entry(kt.clone(), eidx)
-                                        refs.push(BucketRef { kind: .Tag, key: move kt })
-                                    }
-                                    .Complex => {
-                                        let rs = cs.parts[cs.parts.len() - 1].simple
-                                        if !rs.ids.is_empty() {
-                                            let ki = rs.ids[0].clone()
-                                            idx.id_buckets.push_entry(ki.clone(), eidx)
-                                            refs.push(BucketRef { kind: .Id, key: move ki })
-                                        } else if !rs.classes.is_empty() {
-                                            let kc = rs.classes[rs.classes.len() - 1].clone()
-                                            if blocks_sib { idx.unshareable_classes.insert(kc.clone()) }
-                                            idx.class_buckets.push_entry(kc.clone(), eidx)
-                                            refs.push(BucketRef { kind: .Class, key: move kc })
-                                        } else if rs.tag is .Some(bt) {
-                                            let kt = ascii_lower_fast(bt)
-                                            if blocks_sib { idx.unshareable_tags.insert(kt.clone()) }
-                                            idx.tag_buckets.push_entry(kt.clone(), eidx)
-                                            refs.push(BucketRef { kind: .Tag, key: move kt })
-                                        }
-                                    }
-                                }
-                            }
-                            if list.len() > 1 { entry_multi_sel = true }
-                            break true
-                        }
-                    }
-                }
-                _ => {}
-            }
-        } else {
-            false
-        }
-        if !bucketed_from_list {
-            if blocks_sib {
-                idx.universal_blocks_sharing = true
-            }
-            idx.universal_bucket.push(eidx)
-            refs.push(BucketRef { kind: .Universal })
-        }
-    }
-
+    let plan = ri_classify_rightmost(rightmost, sel.parts.len() == 1)
+    let (fast, bump_multi) = ri_apply_bucket_plan(
+        move plan, eidx, blocks_sib, true, mut refs,
+        mut idx.id_buckets, mut idx.class_buckets, mut idx.tag_buckets, mut idx.attr_buckets,
+        mut idx.root_bucket, mut idx.universal_bucket,
+        mut idx.universal_blocks_sharing, mut idx.class_attr_blocks_sharing, mut idx.has_any_attr_selector,
+        mut idx.unshareable_tags, mut idx.unshareable_classes, mut idx.unshareable_attrs,
+    )
     if can_host {
         idx.host_bucket.push(eidx)
         refs.push(BucketRef { kind: .Host })
     }
-
-    idx.entries[eidx.to_u64()] = IndexedSelector {
-        sheet_idx: si
-        rule_idx: ri
-        sel_idx
-        order: cur_order
-        ancestor_bloom: anc_bloom.w0
-        bloom_hi_idx
-        layer_rank: lr
-        pseudo_element: sel.pseudo_element
-        spec_id: sel.spec_id
-        spec_class: sel.spec_class
-        spec_tag: sel.spec_tag
-        fast
-        is_multi_sel: entry_multi_sel
-        rule_flags: rflags
-    }
+    idx.entries[eidx.to_u64()] = ri_build_indexed_selector(
+        si, ri, sel_idx, cur_order, lr, sel, fast, is_multi_sel || bump_multi, rflags,
+    )
+    let _ = ri_set_bloom(mut idx.rule_blooms, eidx.to_u64(), RuleBloomEntry { w0: anc_bloom.w0, hi_idx: bloom_hi_idx, sheet_idx: si })
     idx.entry_buckets[eidx.to_u64()] = move refs
     .Some(eidx)
 }
@@ -1459,44 +1396,22 @@ priv fn index_rule_into_index_mut(
         match sel.fast_single {
             .SingleClass(cls) => {
                 let eidx = reserve_entry_slot(mut idx)
-                idx.class_buckets.push_entry(cls.clone(), eidx)
-                idx.entries[eidx.to_u64()] = IndexedSelector {
-                    sheet_idx: si
-                    rule_idx: ri
-                    sel_idx: sel_idx.to_u32()
-                    order: cur_order
-                    ancestor_bloom: 0
-                    layer_rank: lr
-                    pseudo_element: sel.pseudo_element
-                    spec_id: sel.spec_id
-                    spec_class: sel.spec_class
-                    spec_tag: sel.spec_tag
-                    fast: .Always
-                    is_multi_sel
-                    rule_flags: rflags
-                }
+                secure_bucket_push(mut idx.class_buckets, cls, eidx)
+                idx.entries[eidx.to_u64()] = ri_build_indexed_selector(
+                    si, ri, sel_idx.to_u32(), cur_order, lr, sel, .Always, is_multi_sel, rflags,
+                )
+                let _ = ri_set_bloom(mut idx.rule_blooms, eidx.to_u64(), RuleBloomEntry { w0: 0, hi_idx: 0, sheet_idx: si })
                 idx.entry_buckets[eidx.to_u64()] = [BucketRef { kind: .Class, key: cls.clone() }]
                 created.push(eidx)
                 continue
             }
             .SingleId(wid) => {
                 let eidx = reserve_entry_slot(mut idx)
-                idx.id_buckets.push_entry(wid.clone(), eidx)
-                idx.entries[eidx.to_u64()] = IndexedSelector {
-                    sheet_idx: si
-                    rule_idx: ri
-                    sel_idx: sel_idx.to_u32()
-                    order: cur_order
-                    ancestor_bloom: 0
-                    layer_rank: lr
-                    pseudo_element: sel.pseudo_element
-                    spec_id: sel.spec_id
-                    spec_class: sel.spec_class
-                    spec_tag: sel.spec_tag
-                    fast: .Always
-                    is_multi_sel
-                    rule_flags: rflags
-                }
+                secure_bucket_push(mut idx.id_buckets, wid, eidx)
+                idx.entries[eidx.to_u64()] = ri_build_indexed_selector(
+                    si, ri, sel_idx.to_u32(), cur_order, lr, sel, .Always, is_multi_sel, rflags,
+                )
+                let _ = ri_set_bloom(mut idx.rule_blooms, eidx.to_u64(), RuleBloomEntry { w0: 0, hi_idx: 0, sheet_idx: si })
                 idx.entry_buckets[eidx.to_u64()] = [BucketRef { kind: .Id, key: wid.clone() }]
                 created.push(eidx)
                 continue
@@ -1504,22 +1419,11 @@ priv fn index_rule_into_index_mut(
             .SingleTag(t) => {
                 let eidx = reserve_entry_slot(mut idx)
                 let kt = ascii_lower_fast(t)
-                idx.tag_buckets.push_entry(kt.clone(), eidx)
-                idx.entries[eidx.to_u64()] = IndexedSelector {
-                    sheet_idx: si
-                    rule_idx: ri
-                    sel_idx: sel_idx.to_u32()
-                    order: cur_order
-                    ancestor_bloom: 0
-                    layer_rank: lr
-                    pseudo_element: sel.pseudo_element
-                    spec_id: sel.spec_id
-                    spec_class: sel.spec_class
-                    spec_tag: sel.spec_tag
-                    fast: .HtmlTag
-                    is_multi_sel
-                    rule_flags: rflags
-                }
+                secure_bucket_push(mut idx.tag_buckets, kt, eidx)
+                idx.entries[eidx.to_u64()] = ri_build_indexed_selector(
+                    si, ri, sel_idx.to_u32(), cur_order, lr, sel, .HtmlTag, is_multi_sel, rflags,
+                )
+                let _ = ri_set_bloom(mut idx.rule_blooms, eidx.to_u64(), RuleBloomEntry { w0: 0, hi_idx: 0, sheet_idx: si })
                 idx.entry_buckets[eidx.to_u64()] = [BucketRef { kind: .Tag, key: move kt }]
                 created.push(eidx)
                 continue
@@ -1560,10 +1464,11 @@ priv fn build_rule_index_ex(
         }
         let idx = RuleIndex {
             entries: Vec.with_capacity(est_rules + est_rules / 2 + 4)
-            id_buckets: Map.new()
-            class_buckets: Map.new()
-            tag_buckets: Map.new()
-            attr_buckets: Map.new()
+            rule_blooms: RuleBloomEntry.SoA.with_capacity(est_rules + est_rules / 2 + 4)
+            id_buckets: new_css_secure_map()
+            class_buckets: new_css_secure_map()
+            tag_buckets: new_css_secure_map()
+            attr_buckets: new_css_secure_map()
             root_bucket: []
             universal_bucket: []
             host_bucket: []
@@ -1572,10 +1477,10 @@ priv fn build_rule_index_ex(
             unshareable_classes: Set.new()
             unshareable_attrs: Set.new()
             selector_attr_names: Set.new()
-            class_invalidations: Map.new()
-            id_invalidations: Map.new()
-            attr_invalidations: Map.new()
-            pseudo_invalidations: Map.new()
+            class_invalidations: new_css_secure_map()
+            id_invalidations: new_css_secure_map()
+            attr_invalidations: new_css_secure_map()
+            pseudo_invalidations: new_css_secure_map()
             has_splice_tables: true
             free_slots: []
             entry_buckets: Vec.with_capacity(est_rules + est_rules / 2 + 4)
@@ -1597,80 +1502,38 @@ priv fn build_rule_index_ex(
         return move idx
     }
 
-    let entries: Vec<IndexedSelector> = Vec.with_capacity(est_rules + est_rules / 2 + 4)
-    let id_buckets: Map<str, Vec<u32>> = Map.new()
-    let class_buckets: Map<str, Vec<u32>> = Map.new()
-    let tag_buckets: Map<str, Vec<u32>> = Map.new()
-    let attr_buckets: Map<str, Vec<u32>> = Map.new()
-    let root_bucket: Vec<u32> = []
-    let universal_bucket: Vec<u32> = []
-    let host_bucket: Vec<u32> = []
-    let universal_blocks_sharing = false
-    let class_attr_blocks_sharing = false
-    let has_any_attr_selector = false
-    let has_attr_content_func = false
-    let has_ancestor_pseudo_or_sibling = false
-    let has_ancestor_attr_bloom = false
-    let ancestor_bloom_hi: Vec<BloomHi> = []
-    let has_custom_props = false
-    let has_container_queries = false
-    let has_color_scheme = false
-    let unshareable_tags: Set<str> = Set.new()
-    let unshareable_classes: Set<str> = Set.new()
-    let unshareable_attrs: Set<str> = Set.new()
-    let selector_attr_names: Set<str> = Set.new()
+    let idx = RuleIndex {
+        entries: Vec.with_capacity(est_rules + est_rules / 2 + 4)
+        rule_blooms: RuleBloomEntry.SoA.with_capacity(est_rules + est_rules / 2 + 4)
+        id_buckets: new_css_secure_map()
+        class_buckets: new_css_secure_map()
+        tag_buckets: new_css_secure_map()
+        attr_buckets: new_css_secure_map()
+        root_bucket: []
+        universal_bucket: []
+        host_bucket: []
+        unlayered_rank: layer_table.unlayered_rank
+        ancestor_bloom_hi: BloomHi.SoA.new()
+        unshareable_tags: Set.new()
+        unshareable_classes: Set.new()
+        unshareable_attrs: Set.new()
+        selector_attr_names: Set.new()
+        class_invalidations: new_css_secure_map()
+        id_invalidations: new_css_secure_map()
+        attr_invalidations: new_css_secure_map()
+        pseudo_invalidations: new_css_secure_map()
+    }
 
     for si in 0..sheets.len() {
         if sheets[si].disabled { continue }
         for ri in 0..sheets[si].rules.len() {
             let lr = layer_table.rule_ranks[si][ri]
-            index_rule_selectors(
-                si.to_u32(), ri.to_u32(), lr, sheets[si].rules[ri],
-                mut entries, mut id_buckets, mut class_buckets, mut tag_buckets,
-                mut attr_buckets, mut root_bucket, mut universal_bucket, mut host_bucket,
-                mut universal_blocks_sharing, mut class_attr_blocks_sharing,
-                mut has_any_attr_selector, mut has_attr_content_func,
-                mut has_ancestor_pseudo_or_sibling, mut has_ancestor_attr_bloom, mut ancestor_bloom_hi,
-                mut has_custom_props, mut has_container_queries,
-                mut has_color_scheme,
-                mut unshareable_tags, mut unshareable_classes, mut unshareable_attrs,
-                mut selector_attr_names,
-            )
+            index_rule_selectors(mut idx, si.to_u32(), ri.to_u32(), lr, sheets[si].rules[ri])
         }
     }
 
-    let has_ancestor_bloom_rules = !ancestor_bloom_hi.is_empty()
-
-    RuleIndex {
-        entries
-        id_buckets
-        class_buckets
-        tag_buckets
-        attr_buckets
-        root_bucket
-        universal_bucket
-        host_bucket
-        unlayered_rank: layer_table.unlayered_rank
-        universal_blocks_sharing
-        class_attr_blocks_sharing
-        has_any_attr_selector
-        has_attr_content_func
-        has_ancestor_pseudo_or_sibling
-        has_ancestor_bloom_rules
-        has_ancestor_attr_bloom
-        ancestor_bloom_hi
-        has_custom_props
-        has_container_queries
-        has_color_scheme
-        unshareable_tags
-        unshareable_classes
-        unshareable_attrs
-        selector_attr_names
-        class_invalidations: Map.new()
-        id_invalidations: Map.new()
-        attr_invalidations: Map.new()
-        pseudo_invalidations: Map.new()
-    }
+    idx.has_ancestor_bloom_rules = !idx.ancestor_bloom_hi.is_empty()
+    move idx
 }
 
 priv fn build_rule_index(sheets: Vec<Stylesheet>, layer_table: LayerRankTable) -> RuleIndex {
@@ -1691,32 +1554,40 @@ pub fn RuleIndex.has_ancestor_bloom(index: RuleIndex) -> bool {
 
 /// Count of indexed selectors in `index` that carry a non-empty 256-bit ancestor Bloom hash mask.
 pub fn RuleIndex.ancestor_bloom_rule_count(index: RuleIndex) -> u64 {
+    let blooms = index.rule_blooms.view_of()
     let n: u64 = 0
-    for e in index.entries {
-        if e.ancestor_bloom != 0u64 { n += 1 }
+    for i in 0..blooms.w0.len() {
+        if blooms.w0[i] != 0u64 { n += 1 }
     }
     n
+}
+
+priv fn ri_merge_attr_invalidation(
+    mut base: InvalidationSet,
+    attr_invalidations: std.SecureMap<str, InvalidationSet>,
+    attr_key: str,
+) {
+    let .Some(attr_inv) = attr_invalidations.get_view_str(attr_key) else { return }
+    if attr_inv.affects_self { base.affects_self = true }
+    if attr_inv.affects_descendants {
+        base.affects_descendants = true
+        if attr_inv.affects_all_descendants { base.affects_all_descendants = true }
+    }
+    if attr_inv.affects_siblings {
+        base.affects_siblings = true
+        if attr_inv.affects_all_siblings { base.affects_all_siblings = true }
+    }
+    if attr_inv.affects_whole_doc { base.affects_whole_doc = true }
+    for tc in attr_inv.target_classes { push_unique_str(mut base.target_classes, tc.clone()) }
+    for tt in attr_inv.target_tags { push_unique_str(mut base.target_tags, tt.clone()) }
+    for ti in attr_inv.target_ids { push_unique_str(mut base.target_ids, ti.clone()) }
 }
 
 /// Look up the selector invalidation set for mutating a CSS class token `cls`.
 pub fn RuleIndex.invalidation_for_class(index: RuleIndex, cls: str) -> InvalidationSet {
     let base = index.class_invalidations.get_cloned_str(cls) ?? InvalidationSet {}
     // Also fold any `[class...]` attribute selector invalidation if present.
-    if index.attr_invalidations.get_view_str("class") is .Some(attr_inv) {
-        if attr_inv.affects_self { base.affects_self = true }
-        if attr_inv.affects_descendants {
-            base.affects_descendants = true
-            if attr_inv.affects_all_descendants { base.affects_all_descendants = true }
-        }
-        if attr_inv.affects_siblings {
-            base.affects_siblings = true
-            if attr_inv.affects_all_siblings { base.affects_all_siblings = true }
-        }
-        if attr_inv.affects_whole_doc { base.affects_whole_doc = true }
-        for tc in attr_inv.target_classes { push_unique_str(mut base.target_classes, tc.clone()) }
-        for tt in attr_inv.target_tags { push_unique_str(mut base.target_tags, tt.clone()) }
-        for ti in attr_inv.target_ids { push_unique_str(mut base.target_ids, ti.clone()) }
-    }
+    ri_merge_attr_invalidation(mut base, index.attr_invalidations, "class")
     base
 }
 
@@ -1741,21 +1612,7 @@ pub fn RuleIndex.invalidation_for_attr(index: RuleIndex, attr_name: str) -> Inva
 /// Look up the selector invalidation set for mutating an element's `id` value.
 pub fn RuleIndex.invalidation_for_id(index: RuleIndex, id: str) -> InvalidationSet {
     let base = index.id_invalidations.get_cloned_str(id) ?? InvalidationSet {}
-    if index.attr_invalidations.get_view_str("id") is .Some(attr_inv) {
-        if attr_inv.affects_self { base.affects_self = true }
-        if attr_inv.affects_descendants {
-            base.affects_descendants = true
-            if attr_inv.affects_all_descendants { base.affects_all_descendants = true }
-        }
-        if attr_inv.affects_siblings {
-            base.affects_siblings = true
-            if attr_inv.affects_all_siblings { base.affects_all_siblings = true }
-        }
-        if attr_inv.affects_whole_doc { base.affects_whole_doc = true }
-        for tc in attr_inv.target_classes { push_unique_str(mut base.target_classes, tc.clone()) }
-        for tt in attr_inv.target_tags { push_unique_str(mut base.target_tags, tt.clone()) }
-        for ti in attr_inv.target_ids { push_unique_str(mut base.target_ids, ti.clone()) }
-    }
+    ri_merge_attr_invalidation(mut base, index.attr_invalidations, "id")
     base
 }
 
@@ -1875,6 +1732,113 @@ priv fn push_matched_rule(
     dst.push(cand)
 }
 
+@inline
+priv fn ri_bloom_matches_soa(
+    ancestor_bloom: AncestorBloomMask,
+    w0: u64,
+    hi_idx: u32,
+    hi_view: BloomHi.SoA.View,
+) -> bool {
+    // Stage 1 (1 bitwise AND, ~1 ns): reject on tight SoA `w0` column before loading hi lanes or `IndexedSelector`.
+    if (ancestor_bloom.w0 & w0) != w0 {
+        return false
+    }
+    // Stage 2: verify remaining 192 bits (`w1..w3`) from SoA `BloomHi` columns.
+    if hi_idx > 0u32 {
+        let hi_i = (hi_idx - 1u32).to_u64()
+        let hw1 = hi_view.w1[hi_i]
+        let hw2 = hi_view.w2[hi_i]
+        let hw3 = hi_view.w3[hi_i]
+        if (((ancestor_bloom.w1 & hw1) ^ hw1)
+            | ((ancestor_bloom.w2 & hw2) ^ hw2)
+            | ((ancestor_bloom.w3 & hw3) ^ hw3)) != 0u64
+        {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+priv fn ri_check_part_tag(
+    dom: web_html.Arena,
+    id: web_html.NodeId,
+    sel: ComplexSelector,
+    part_idx: u64,
+) -> bool {
+    let .Element(el) = dom.nodes[id.index()].kind else { return false }
+    if sel.parts[part_idx].simple.tag is .Some(t) {
+        return tag_matches_element(el, t)
+    }
+    true
+}
+
+priv fn ri_eval_entry_match(
+    dom: web_html.Arena,
+    id: web_html.NodeId,
+    is_html_ns: bool,
+    sheets: Vec<Stylesheet>,
+    entry: IndexedSelector,
+    match_ctx: MatchCtx,
+    allow_fast: bool,
+) -> bool {
+    let si = entry.sheet_idx.to_u64()
+    let ri = entry.rule_idx.to_u64()
+    if !allow_fast {
+        return selector_matches_ctx(dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx)
+    }
+    match entry.fast {
+        .Always => true
+        .HtmlTag => is_html_ns || selector_matches_ctx(
+            dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx,
+        )
+        .SkipRightmost => selector_matches_skip_rightmost_ctx(
+            dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx,
+        )
+        .HtmlTagSkipRightmost => if is_html_ns {
+            selector_matches_skip_rightmost_ctx(
+                dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx,
+            )
+        } else {
+            selector_matches_ctx(dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx)
+        }
+        .CheckTagOnly => ri_check_part_tag(dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], 0)
+        .CheckTagSkipRightmost => {
+            let sel = sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()]
+            ri_check_part_tag(dom, id, sel, sel.parts.len() - 1)
+                && selector_matches_skip_rightmost_ctx(dom, id, sel, match_ctx)
+        }
+        .None => selector_matches_ctx(dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx)
+    }
+}
+
+priv fn ri_record_matched_entry(
+    entry: IndexedSelector,
+    context_rank: u8,
+    mut matched: Vec<MatchedRule>,
+    mut matched_before: Vec<MatchedRule>,
+    mut matched_after: Vec<MatchedRule>,
+    mut matched_first_line: Vec<MatchedRule>,
+) {
+    let cand = MatchedRule {
+        context_rank
+        rule_flags: entry.rule_flags
+        layer_rank: entry.layer_rank
+        spec_id: entry.spec_id
+        spec_class: entry.spec_class
+        spec_tag: entry.spec_tag
+        order: entry.order
+        sheet_idx: entry.sheet_idx
+        rule_idx: entry.rule_idx
+    }
+    match entry.pseudo_element {
+        .None => push_matched_rule(mut matched, cand, entry.is_multi_sel)
+        .Before => push_matched_rule(mut matched_before, cand, entry.is_multi_sel)
+        .After => push_matched_rule(mut matched_after, cand, entry.is_multi_sel)
+        .FirstLine => push_matched_rule(mut matched_first_line, cand, entry.is_multi_sel)
+    }
+}
+
 priv fn eval_index_bucket(
     dom: web_html.Arena,
     id: web_html.NodeId,
@@ -1893,102 +1857,31 @@ priv fn eval_index_bucket(
     mut matched_after: Vec<MatchedRule>,
     mut matched_first_line: Vec<MatchedRule>,
 ) {
+    let blooms = index.rule_blooms.view_of()
+    let hi_view = index.ancestor_bloom_hi.view_of()
     for bi in 0..bucket.len() {
-        let entry = index.entries[bucket[bi].to_u64()]
+        let ei = bucket[bi].to_u64()
+        if !ri_bloom_matches_soa(ancestor_bloom, blooms.w0[ei], blooms.hi_idx[ei], hi_view) {
+            continue
+        }
         if index.has_disabled_sheets {
-            let s_idx = entry.sheet_idx.to_u64()
+            let s_idx = blooms.sheet_idx[ei].to_u64()
             if s_idx < index.disabled_sheets.len() && index.disabled_sheets[s_idx] {
                 continue
             }
         }
-        // Stage 1 (1 bitwise AND, ~1 ns): reject on low 64-bit lane before loading hi lanes or DOM parents.
-        if (ancestor_bloom.w0 & entry.ancestor_bloom) != entry.ancestor_bloom {
-            continue
-        }
-        // Stage 2: verify remaining 192 bits (`w1..w3`) for non-zero ancestor masks.
-        if entry.bloom_hi_idx > 0u32 {
-            let hi = index.ancestor_bloom_hi[(entry.bloom_hi_idx - 1u32).to_u64()]
-            if (((ancestor_bloom.w1 & hi.w1) ^ hi.w1)
-                | ((ancestor_bloom.w2 & hi.w2) ^ hi.w2)
-                | ((ancestor_bloom.w3 & hi.w3) ^ hi.w3)) != 0u64
-            {
-                continue
-            }
-        }
+        let entry = index.entries[ei]
         let si = entry.sheet_idx.to_u64()
         let ri = entry.rule_idx.to_u64()
-        if (entry.rule_flags & 64u8) != 0 {
-            if !eval_container_queries(sheets[si].rules[ri].container_queries, containers, media) {
-                continue
-            }
+        if (entry.rule_flags & 64u8) != 0
+            && !eval_container_queries(sheets[si].rules[ri].container_queries, containers, media)
+        {
+            continue
         }
-        let is_match = if allow_fast {
-            match entry.fast {
-                .Always => true
-                .HtmlTag => if is_html_ns {
-                    true
-                } else {
-                    selector_matches_ctx(dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx)
-                }
-                .SkipRightmost => selector_matches_skip_rightmost_ctx(
-                    dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx,
-                )
-                .HtmlTagSkipRightmost => if is_html_ns {
-                    selector_matches_skip_rightmost_ctx(
-                        dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx,
-                    )
-                } else {
-                    selector_matches_ctx(dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx)
-                }
-                .CheckTagOnly => {
-                    let sel = sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()]
-                    if dom.nodes[id.index()].kind is .Element(el) {
-                        if sel.parts[0].simple.tag is .Some(t) {
-                            tag_matches_element(el, t)
-                        } else {
-                            true
-                        }
-                    } else {
-                        false
-                    }
-                }
-                .CheckTagSkipRightmost => {
-                    let sel = sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()]
-                    let last_p = sel.parts.len() - 1
-                    let tag_ok = if dom.nodes[id.index()].kind is .Element(el) {
-                        if sel.parts[last_p].simple.tag is .Some(t) {
-                            tag_matches_element(el, t)
-                        } else {
-                            true
-                        }
-                    } else {
-                        false
-                    }
-                    tag_ok && selector_matches_skip_rightmost_ctx(dom, id, sel, match_ctx)
-                }
-                .None => selector_matches_ctx(dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx)
-            }
-        } else {
-            selector_matches_ctx(dom, id, sheets[si].rules[ri].selectors[entry.sel_idx.to_u64()], match_ctx)
-        }
-        if is_match {
-            let cand = MatchedRule {
-                context_rank
-                rule_flags: entry.rule_flags
-                layer_rank: entry.layer_rank
-                spec_id: entry.spec_id
-                spec_class: entry.spec_class
-                spec_tag: entry.spec_tag
-                order: entry.order
-                sheet_idx: entry.sheet_idx
-                rule_idx: entry.rule_idx
-            }
-            match entry.pseudo_element {
-                .None => push_matched_rule(mut matched, cand, entry.is_multi_sel)
-                .Before => push_matched_rule(mut matched_before, cand, entry.is_multi_sel)
-                .After => push_matched_rule(mut matched_after, cand, entry.is_multi_sel)
-                .FirstLine => push_matched_rule(mut matched_first_line, cand, entry.is_multi_sel)
-            }
+        if ri_eval_entry_match(dom, id, is_html_ns, sheets, entry, match_ctx, allow_fast) {
+            ri_record_matched_entry(
+                entry, context_rank, mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+            )
         }
     }
 }
@@ -2015,6 +1908,159 @@ priv fn match_index_for_host(
     )
 }
 
+priv fn ri_compute_initial_self_bloom(
+    el: web_html.ElementData,
+    id_attr_idx: Option<u64>,
+    has_ancestor_attr_bloom: bool,
+) -> AncestorBloomMask {
+    let sb = bloom_mask_str('t', el.tag, true)
+    if id_attr_idx is .Some(ii) {
+        sb = sb.union(bloom_mask_str('#', el.attrs[ii].value, false))
+    }
+    if has_ancestor_attr_bloom {
+        for ai in 0..el.attrs.len() {
+            sb = sb.union(bloom_mask_str('@', el.attrs[ai].name, true))
+        }
+    }
+    sb
+}
+
+@inline
+priv fn ri_span_already_seen(cb: [u8], seen_spans: Vec<(u64, u64)>, start: u64, end: u64) -> bool {
+    let tok_len = end - start
+    for si in 0..seen_spans.len() {
+        let sp = seen_spans[si]
+        if sp.1 - sp.0 != tok_len { continue }
+        let same = for j in 0..tok_len {
+            if cb[sp.0 + j] != cb[start + j] { break false }
+        } else {
+            true
+        }
+        if same { return true }
+    }
+    false
+}
+
+priv fn ri_match_class_buckets(
+    dom: web_html.Arena,
+    id: web_html.NodeId,
+    raw_cls: str,
+    is_html_ns: bool,
+    need_bloom: bool,
+    mut self_bloom: AncestorBloomMask,
+    ancestor_bloom: AncestorBloomMask,
+    sheets: Vec<Stylesheet>,
+    index: RuleIndex,
+    context_rank: u8,
+    match_ctx: MatchCtx,
+    containers: Vec<ContainerAncestor>,
+    media: MediaContext,
+    mut seen_spans: Vec<(u64, u64)>,
+    mut matched: Vec<MatchedRule>,
+    mut matched_before: Vec<MatchedRule>,
+    mut matched_after: Vec<MatchedRule>,
+    mut matched_first_line: Vec<MatchedRule>,
+) -> AncestorBloomMask {
+    let cb: [u8] = raw_cls
+    let cn = cb.len()
+    let has_cls_buckets = !index.class_buckets.is_empty()
+    if has_cls_buckets { seen_spans.clear() }
+    let k: u64 = 0
+    while k < cn {
+        while k < cn && is_ws(cb[k]) { k += 1 }
+        if k >= cn { break }
+        let start = k
+        while k < cn && !is_ws(cb[k]) { k += 1 }
+        if need_bloom {
+            self_bloom = self_bloom.union(bloom_mask_bytes('.', cb, start, k, false))
+        }
+        if !has_cls_buckets || ri_span_already_seen(cb, seen_spans, start, k) { continue }
+        seen_spans.push((start, k))
+        let tok: view str = raw_cls[start..k]
+        if index.class_buckets.get_view_str(tok) is .Some(bucket) {
+            eval_index_bucket(
+                dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
+                containers, media, true,
+                mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+            )
+        }
+    }
+    self_bloom
+}
+
+priv fn ri_eval_lowered_map_bucket(
+    dom: web_html.Arena,
+    id: web_html.NodeId,
+    raw_key: str,
+    buckets: std.SecureMap<str, Vec<u32>>,
+    is_html_ns: bool,
+    ancestor_bloom: AncestorBloomMask,
+    sheets: Vec<Stylesheet>,
+    index: RuleIndex,
+    context_rank: u8,
+    match_ctx: MatchCtx,
+    containers: Vec<ContainerAncestor>,
+    media: MediaContext,
+    mut matched: Vec<MatchedRule>,
+    mut matched_before: Vec<MatchedRule>,
+    mut matched_after: Vec<MatchedRule>,
+    mut matched_first_line: Vec<MatchedRule>,
+) {
+    if !has_ascii_upper(raw_key) {
+        if buckets.get_view_str(raw_key) is .Some(bucket) {
+            eval_index_bucket(
+                dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
+                containers, media, true,
+                mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+            )
+        }
+    } else {
+        let lower_key = web_html.ascii_lower(raw_key)
+        if buckets.get_view_str(lower_key) is .Some(bucket) {
+            eval_index_bucket(
+                dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
+                containers, media, true,
+                mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+            )
+        }
+    }
+}
+
+priv fn ri_attr_name_seen_before(el: web_html.ElementData, ai: u64, aname: str) -> bool {
+    for prev in 0..ai {
+        if web_html.eq_ignore_ascii_case(el.attrs[prev].name, aname) { return true }
+    }
+    false
+}
+
+priv fn ri_match_attr_buckets(
+    dom: web_html.Arena,
+    id: web_html.NodeId,
+    el: web_html.ElementData,
+    is_html_ns: bool,
+    ancestor_bloom: AncestorBloomMask,
+    sheets: Vec<Stylesheet>,
+    index: RuleIndex,
+    context_rank: u8,
+    match_ctx: MatchCtx,
+    containers: Vec<ContainerAncestor>,
+    media: MediaContext,
+    mut matched: Vec<MatchedRule>,
+    mut matched_before: Vec<MatchedRule>,
+    mut matched_after: Vec<MatchedRule>,
+    mut matched_first_line: Vec<MatchedRule>,
+) {
+    for ai in 0..el.attrs.len() {
+        let aname = el.attrs[ai].name
+        if ri_attr_name_seen_before(el, ai, aname) { continue }
+        ri_eval_lowered_map_bucket(
+            dom, id, aname, index.attr_buckets, is_html_ns, ancestor_bloom, sheets, index, context_rank,
+            match_ctx, containers, media,
+            mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+        )
+    }
+}
+
 priv fn match_index_for_element(
     dom: web_html.Arena,
     id: web_html.NodeId,
@@ -2039,16 +2085,7 @@ priv fn match_index_for_element(
     }
     let need_bloom = index.has_ancestor_bloom_rules && dom.nodes[id.index()].first_child.is_some()
     let self_bloom = if need_bloom {
-        let sb = bloom_mask_str('t', el.tag, true)
-        if id_attr_idx is .Some(ii) {
-            sb = sb.union(bloom_mask_str('#', el.attrs[ii].value, false))
-        }
-        if index.has_ancestor_attr_bloom {
-            for ai in 0..el.attrs.len() {
-                sb = sb.union(bloom_mask_str('@', el.attrs[ai].name, true))
-            }
-        }
-        sb
+        ri_compute_initial_self_bloom(el, id_attr_idx, index.has_ancestor_attr_bloom)
     } else {
         AncestorBloomMask.empty()
     }
@@ -2069,99 +2106,29 @@ priv fn match_index_for_element(
 
     // 2. `.class` buckets (zero-alloc whitespace scan + duplicate-token guard + bloom bits)
     if class_attr_idx is .Some(ci) {
-        let raw_cls = el.attrs[ci].value
-        let cb: [u8] = raw_cls
-        let cn = cb.len()
-        let has_cls_buckets = !index.class_buckets.is_empty()
-        if has_cls_buckets { seen_spans.clear() }
-        let k: u64 = 0
-        while k < cn {
-            while k < cn && is_ws(cb[k]) { k += 1 }
-            if k >= cn { break }
-            let start = k
-            while k < cn && !is_ws(cb[k]) { k += 1 }
-            if need_bloom {
-                self_bloom = self_bloom.union(bloom_mask_bytes('.', cb, start, k, false))
-            }
-            if has_cls_buckets {
-                let dup = for si in 0..seen_spans.len() {
-                    let sp = seen_spans[si]
-                    if sp.1 - sp.0 == k - start {
-                        let same = for j in 0..(k - start) {
-                            if cb[sp.0 + j] != cb[start + j] { break false }
-                        } else {
-                            true
-                        }
-                        if same { break true }
-                    }
-                } else {
-                    false
-                }
-                if dup { continue }
-                seen_spans.push((start, k))
-                let tok: view str = raw_cls[start..k]
-                if index.class_buckets.get_view_str(tok) is .Some(bucket) {
-                    eval_index_bucket(
-                        dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
-                        containers, media, true,
-                        mut matched, mut matched_before, mut matched_after, mut matched_first_line,
-                    )
-                }
-            }
-        }
+        self_bloom = ri_match_class_buckets(
+            dom, id, el.attrs[ci].value, is_html_ns, need_bloom, mut self_bloom,
+            ancestor_bloom, sheets, index, context_rank, match_ctx, containers, media,
+            mut seen_spans, mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+        )
     }
 
     // 3. `tag` bucket
     if !index.tag_buckets.is_empty() {
-        if !has_ascii_upper(el.tag) {
-            if index.tag_buckets.get_view_str(el.tag) is .Some(bucket) {
-                eval_index_bucket(
-                    dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
-                    containers, media, true,
-                    mut matched, mut matched_before, mut matched_after, mut matched_first_line,
-                )
-            }
-        } else {
-            let ltag = web_html.ascii_lower(el.tag)
-            if index.tag_buckets.get_view_str(ltag) is .Some(bucket) {
-                eval_index_bucket(
-                    dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
-                    containers, media, true,
-                    mut matched, mut matched_before, mut matched_after, mut matched_first_line,
-                )
-            }
-        }
+        ri_eval_lowered_map_bucket(
+            dom, id, el.tag, index.tag_buckets, is_html_ns, ancestor_bloom, sheets, index, context_rank,
+            match_ctx, containers, media,
+            mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+        )
     }
 
     // 4. `[attr]` buckets (only scanned when stylesheet contains attr-only rules)
     if !index.attr_buckets.is_empty() && !el.attrs.is_empty() {
-        for ai in 0..el.attrs.len() {
-            let aname = el.attrs[ai].name
-            let dup = for prev in 0..ai {
-                if web_html.eq_ignore_ascii_case(el.attrs[prev].name, aname) { break true }
-            } else {
-                false
-            }
-            if dup { continue }
-            if !has_ascii_upper(aname) {
-                if index.attr_buckets.get_view_str(aname) is .Some(bucket) {
-                    eval_index_bucket(
-                        dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
-                        containers, media, true,
-                        mut matched, mut matched_before, mut matched_after, mut matched_first_line,
-                    )
-                }
-            } else {
-                let lname = web_html.ascii_lower(aname)
-                if index.attr_buckets.get_view_str(lname) is .Some(bucket) {
-                    eval_index_bucket(
-                        dom, id, is_html_ns, ancestor_bloom, sheets, index, bucket, context_rank, match_ctx,
-                        containers, media, true,
-                        mut matched, mut matched_before, mut matched_after, mut matched_first_line,
-                    )
-                }
-            }
-        }
+        ri_match_attr_buckets(
+            dom, id, el, is_html_ns, ancestor_bloom, sheets, index, context_rank,
+            match_ctx, containers, media,
+            mut matched, mut matched_before, mut matched_after, mut matched_first_line,
+        )
     }
 
     // 5. `:root` bucket
@@ -2254,39 +2221,70 @@ pub struct IndexedSelectorHit {
     pub spec_packed: u64
 }
 
-pub fn match_selector_batch_indexed(
-    dom: web_html.Arena,
+priv fn ri_compile_batch_selector_index(
     selectors: Vec<str>,
-) -> Vec<IndexedSelectorHit> {
-    if selectors.is_empty() || dom.nodes.is_empty() { return [] }
-    let out: Vec<IndexedSelectorHit> = Vec.with_capacity(64)
+) -> Option<(Vec<Stylesheet>, Vec<u64>, RuleIndex)> {
     let rules: Vec<Rule> = []
     let rule_to_input: Vec<u64> = []
     let rule_ranks_inner: Vec<u32> = []
     for si in 0..selectors.len() {
         let raw = selectors[si]
         if raw.contains("::") { continue }
-        if parse_selector_list_strict(raw) is .Ok(parsed_list) {
-            let kept: Vec<ComplexSelector> = []
-            for cs in move parsed_list {
-                if cs.pseudo_element == .None {
-                    kept.push(move cs)
-                }
-            }
-            if !kept.is_empty() {
-                rules.push(Rule { selectors: move kept, declarations: [] })
-                rule_to_input.push(si)
-                rule_ranks_inner.push(0)
+        let .Ok(parsed_list) = parse_selector_list_strict(raw) else { continue }
+        let kept: Vec<ComplexSelector> = []
+        for cs in move parsed_list {
+            if cs.pseudo_element == .None {
+                kept.push(move cs)
             }
         }
+        if !kept.is_empty() {
+            rules.push(Rule { selectors: move kept, declarations: [] })
+            rule_to_input.push(si)
+            rule_ranks_inner.push(0)
+        }
     }
-    if rules.is_empty() { return out }
+    if rules.is_empty() { return .None }
     let sheets: Vec<Stylesheet> = [Stylesheet { rules: move rules }]
     let lt = LayerRankTable { rule_ranks: [move rule_ranks_inner], unlayered_rank: 0 }
     let index = build_rule_index(sheets, lt)
-    if index.entries.is_empty() { return out }
+    if index.entries.is_empty() { return .None }
+    .Some((move sheets, move rule_to_input, move index))
+}
 
-    let root = web_html.ROOT_NODE
+priv fn ri_push_batch_hits(
+    cid: web_html.NodeId,
+    matched: Vec<MatchedRule>,
+    rule_to_input: Vec<u64>,
+    mut out: Vec<IndexedSelectorHit>,
+) {
+    for mr in matched {
+        let packed: u64 = (std.num.min(mr.spec_id.to_u64(), 65535) << 32)
+            | (std.num.min(mr.spec_class.to_u64(), 65535) << 16)
+            | std.num.min(mr.spec_tag.to_u64(), 65535)
+        out.push(IndexedSelectorHit {
+            dom_index: cid.index()
+            selector_index: rule_to_input[mr.rule_idx.to_u64()]
+            spec_packed: packed
+        })
+    }
+}
+
+pub fn match_selector_batch_indexed(
+    dom: web_html.Arena,
+    selectors: Vec<str>,
+) -> Vec<IndexedSelectorHit> {
+    match_selector_batch_indexed_in_root(dom, web_html.ROOT_NODE, selectors)
+}
+
+pub fn match_selector_batch_indexed_in_root(
+    dom: web_html.Arena,
+    root: web_html.NodeId,
+    selectors: Vec<str>,
+) -> Vec<IndexedSelectorHit> {
+    if selectors.is_empty() || dom.nodes.is_empty() || root.index() >= dom.nodes.len() { return [] }
+    let .Some((sheets, rule_to_input, index)) = ri_compile_batch_selector_index(selectors) else { return [] }
+    let out: Vec<IndexedSelectorHit> = Vec.with_capacity(64)
+
     let stack: Vec<ScopeStackItem> = []
     push_children_with_sib_indices(
         dom, root.index(), AncestorBloomMask.empty(), 0, index.has_ancestor_pseudo_or_sibling, mut stack,
@@ -2306,16 +2304,7 @@ pub fn match_selector_batch_indexed(
         let cid = item.id
         let next_bloom = item.ancestor_bloom
         if dom.nodes[cid.index()].kind is .Element(el) {
-            let id_idx: Option<u64> = .None
-            let cls_idx: Option<u64> = .None
-            for ai in 0..el.attrs.len() {
-                let an = el.attrs[ai].name
-                if id_idx.is_none() && (an == "id" || web_html.eq_ignore_ascii_case(an, "id")) {
-                    id_idx = .Some(ai)
-                } else if cls_idx.is_none() && (an == "class" || web_html.eq_ignore_ascii_case(an, "class")) {
-                    cls_idx = .Some(ai)
-                }
-            }
+            let (id_idx, cls_idx) = splice_find_id_and_class_attrs(el)
             let ctx = MatchCtx {
                 cached_sib_node: .Some(cid)
                 cached_from_start: item.from_start
@@ -2328,16 +2317,7 @@ pub fn match_selector_batch_indexed(
                 mut seen_spans, mut matched, mut dummy_b, mut dummy_a, mut dummy_f,
             )
             next_bloom = item.ancestor_bloom.union(self_bloom)
-            for mr in matched {
-                let packed: u64 = (std.num.min(mr.spec_id.to_u64(), 65535) << 32)
-                    | (std.num.min(mr.spec_class.to_u64(), 65535) << 16)
-                    | std.num.min(mr.spec_tag.to_u64(), 65535)
-                out.push(IndexedSelectorHit {
-                    dom_index: cid.index()
-                    selector_index: rule_to_input[mr.rule_idx.to_u64()]
-                    spec_packed: packed
-                })
-            }
+            ri_push_batch_hits(cid, matched, rule_to_input, mut out)
         }
         if dom.nodes[cid.index()].last_child.is_some() {
             push_children_with_sib_indices(
