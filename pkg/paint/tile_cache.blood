@@ -1068,7 +1068,7 @@ pub struct ParTileRenderResult {
     pub chunks_dispatched: u64 = 0u64
 }
 
-priv struct ParTileSlot {
+pub struct ParTileSlot {
     tid: u64
     origin_x: i32
     origin_y: i32
@@ -1076,6 +1076,16 @@ priv struct ParTileSlot {
     tile_h: i32
     rgba: Vec<u8>
     stats: ParTileWorkerStats = ParTileWorkerStats {}
+}
+
+/// Pure read-only snapshot produced by `prepare_par_tile_work` for caller-managed parallel rasterization.
+pub struct ParTileCtx {
+    pub total_tiles: u64 = 0u64
+    pub repainted: u64 = 0u64
+    use_bins: bool = false
+    resolved_ops: Vec<ResolvedDrawOp> = []
+    tile_offsets: Vec<u32> = []
+    bin_entries: Vec<u32> = []
 }
 
 priv fn collect_dirty_par_tile_slots(cache: TileCache, repainted: u64) -> Vec<std.sync.CachePadded<ParTileSlot>> {
@@ -1142,68 +1152,48 @@ priv fn rasterize_par_tile_slot(
     slot.stats.pixels_written += slot.tile_w.to_u64() * slot.tile_h.to_u64()
 }
 
-priv fn choose_par_tile_chunk_len(n_dirty: u64, chunk_size_override: u64) -> u64 needs { std.tasks.Tasks } {
-    if chunk_size_override > 0u64 {
-        return chunk_size_override
-    }
-    let w = std.tasks.Tasks.width()
-    if w <= 1u64 || n_dirty <= 1u64 {
-        return if n_dirty == 0u64 { 1u64 } else { n_dirty }
-    }
-    let target_chunks = w * 2u64
-    let step = (n_dirty + target_chunks - 1u64) / target_chunks
-    if step == 0u64 { 1u64 } else { step }
-}
-
-/// Incrementally rasterize dirty 64×64 tiles in parallel using `std.tasks.par_for_chunks_mut`
-/// and `std.sync.CachePadded` per-slot output/stats buffers (strictly pure `caps: []`).
-/// Produces 100% byte-for-byte identical RGBA output to serial `rasterize_incremental`.
-pub fn rasterize_incremental_par_with_damage(
+/// Prepare dirty tile slots and a read-only op/bin snapshot for caller-managed parallel rasterization.
+pub fn prepare_par_tile_work(
     mut cache: TileCache,
     list: DisplayList,
     damage: [DamageRect],
-    chunk_size_override: u64,
-) -> ParTileRenderResult needs { std.tasks.Tasks } {
+) -> (ParTileCtx, Vec<std.sync.CachePadded<ParTileSlot>>) {
     let (total_tiles, repainted, use_bins) = prepare_dirty_tiles(mut cache, list, damage)
-    if total_tiles == 0 || repainted == 0 {
-        return ParTileRenderResult {
-            stats: TileRenderStats {
-                total_tiles
-                tiles_reused: total_tiles
-                tiles_repainted: 0
-            }
-            damage_rects: []
-        }
+    if total_tiles == 0u64 || repainted == 0u64 {
+        return (ParTileCtx { total_tiles, repainted: 0u64 }, [])
     }
-
     let slots = collect_dirty_par_tile_slots(cache, repainted)
-    let n_dirty = slots.len()
-    let chunk_len = choose_par_tile_chunk_len(n_dirty, chunk_size_override)
-    let chunks_dispatched = if n_dirty == 0u64 { 0u64 } else { (n_dirty - 1u64) / chunk_len + 1u64 }
-
-    let resolved_snap = cache.resolved_ops.clone()
-    let offsets_snap = cache.tile_offsets.clone()
-    let bins_snap = cache.bin_entries.clone()
-    {
-        let slice: [std.sync.CachePadded<ParTileSlot>] = slots.view_of_mut()
-        std.tasks.par_for_chunks_mut<std.sync.CachePadded<ParTileSlot>>(
-            mut slice,
-            chunk_len,
-            |_: u64, mut chunk: [std.sync.CachePadded<ParTileSlot>]| -> () {
-                for j in 0..chunk.len {
-                    rasterize_par_tile_slot(
-                        mut chunk[j].value,
-                        resolved_snap,
-                        offsets_snap,
-                        bins_snap,
-                        list,
-                        use_bins,
-                    )
-                }
-            },
-        )
+    let ctx = ParTileCtx {
+        total_tiles
+        repainted
+        use_bins
+        resolved_ops: cache.resolved_ops.clone()
+        tile_offsets: cache.tile_offsets.clone()
+        bin_entries: cache.bin_entries.clone()
     }
+    (move ctx, move slots)
+}
 
+/// Rasterize one dirty tile slot against the read-only snapshot produced by `prepare_par_tile_work`.
+pub fn rasterize_par_tile_slot_with_ctx(mut slot: ParTileSlot, ctx: ParTileCtx, list: DisplayList) {
+    rasterize_par_tile_slot(
+        mut slot,
+        ctx.resolved_ops,
+        ctx.tile_offsets,
+        ctx.bin_entries,
+        list,
+        ctx.use_bins,
+    )
+}
+
+/// Commit rasterized parallel tile slots back into `cache` and return aggregate stats and damage rects.
+pub fn commit_par_tile_slots(
+    mut cache: TileCache,
+    total_tiles: u64,
+    repainted: u64,
+    chunks_dispatched: u64,
+    move slots: Vec<std.sync.CachePadded<ParTileSlot>>,
+) -> ParTileRenderResult {
     let fb_stride = cache.width.to_u64() * 4u64
     let ops_drawn: u64 = 0u64
     let pixels_written: u64 = 0u64
@@ -1217,7 +1207,6 @@ pub fn rasterize_incremental_par_with_damage(
         ops_drawn += inner.stats.ops_drawn
         pixels_written += inner.stats.pixels_written
     }
-
     let rects = cache.damage_rects()
     ParTileRenderResult {
         stats: TileRenderStats {
@@ -1230,15 +1219,6 @@ pub fn rasterize_incremental_par_with_damage(
         pixels_written
         chunks_dispatched
     }
-}
-
-/// Pure `caps: []` parallel drop-in counterpart to `rasterize_incremental` over `std.tasks.Tasks`.
-pub fn rasterize_incremental_par(
-    mut cache: TileCache,
-    list: DisplayList,
-    damage: [DamageRect],
-) -> TileRenderStats needs { std.tasks.Tasks } {
-    rasterize_incremental_par_with_damage(mut cache, list, damage, 0u64).stats
 }
 
 /// Incrementally rasterize `list` and return both tile telemetry and coalesced pixel-space
