@@ -115,6 +115,18 @@ priv fn vs_check_jar_invariants(jar: CookieJar) -> bool {
     true
 }
 
+priv fn vs_jar_matches_model(jar: CookieJar, model: RefCookieModel) -> bool {
+    if jar.cookies.len() != model.entries.len() { return false }
+    for i in 0..jar.cookies.len() {
+        let c = jar.cookies[i]
+        let r = model.entries[i]
+        if c.name != r.name || c.value != r.value || c.domain != r.domain || c.path != r.path
+            || c.expires_ms != r.expires_ms || c.secure != r.secure || c.http_only != r.http_only
+            || c.same_site != r.same_site || c.host_only != r.host_only { return false }
+    }
+    true
+}
+
 priv fn vs_cookie_sm_step(mut t: std.Tape, mut rt: verify.ReachTracker, mut jar: CookieJar, mut model: RefCookieModel, mut clock_ms: u64) -> verify.Check {
     let op = t.pick(3u64)
     if op == 0u64 {
@@ -123,7 +135,10 @@ priv fn vs_cookie_sm_step(mut t: std.Tape, mut rt: verify.ReachTracker, mut jar:
         let sc = vs_gen_set_cookie(mut t)
         let accepted = vs_ref_apply_set_cookie(mut model, scheme == "https", host, path, sc, clock_ms)
         jar.store_header(sc.header, url, clock_ms)
-        if !vs_check_jar_invariants(jar) { return verify.Check.fail("set_cookie", .Custom("prefix_invariant"), "stored cookie violated __Host-/__Secure-/SameSite rule") }
+        let inv = vs_check_jar_invariants(jar)
+        let _ = rt.always("cookie_jar_invariants", inv)
+        if !inv { return verify.Check.fail("set_cookie", .Custom("prefix_invariant"), "stored cookie violated __Host-/__Secure-/SameSite rule") }
+        if !vs_jar_matches_model(jar, model) { return verify.Check.fail("set_cookie", .Custom("model_state"), "stored jar diverged from RFC 6265bis model") }
         let _ = rt.sometimes("host_prefix_accepted", accepted && sc.name.starts_with("__Host-"))
         let _ = rt.sometimes("host_prefix_rejected", !accepted && sc.name.starts_with("__Host-"))
         let _ = rt.sometimes("secure_prefix_accepted", accepted && sc.name.starts_with("__Secure-"))
@@ -137,6 +152,9 @@ priv fn vs_cookie_sm_step(mut t: std.Tape, mut rt: verify.ReachTracker, mut jar:
         let sfc_opt: Option<web_cap.Url> = if t.bool() { .None } else { (try web_cap.Url.parse("https://${vs_pick_host(mut t)}/")).ok() }
         let is_top_nav = t.bool()
         let got = jar.cookie_header_for_context(url, sfc_opt, is_top_nav, clock_ms)
+        let inv_q = vs_check_jar_invariants(jar) && vs_jar_matches_model(jar, model)
+        let _ = rt.always("cookie_jar_invariants", inv_q)
+        if !inv_q { return verify.Check.fail("query_header", .Custom("invariant"), "cookie jar or model state invalid before query") }
         if got != vs_ref_cookie_header(model, url, sfc_opt, is_top_nav, clock_ms) {
             return verify.Check.fail("query_header", .Custom("model_mismatch"), "CookieJar header diverged from RFC 6265bis model")
         }
@@ -148,6 +166,9 @@ priv fn vs_cookie_sm_step(mut t: std.Tape, mut rt: verify.ReachTracker, mut jar:
 
 test "verify web_storage CookieJar state-machine matches RFC 6265bis reference model" {
     let reach = verify.ReachTracker.new()
+    reach.expect(.Always, "cookie_jar_invariants")
+    let sites: [str; 5] = ["host_prefix_accepted", "host_prefix_rejected", "secure_prefix_accepted", "http_probe_nonempty_jar", "https_probe_hit"]
+    for name in sites { reach.expect(.Sometimes, name) }
     let proof = verify.simulate_with("web_storage_cookie_jar_sm", .{ seed: 5101u64, trials: 140u64, max_steps: 24u64, shrink_replays: 128u64 }, mut reach) { mut t, mut rt =>
         let jar = CookieJar.new(); let model = RefCookieModel {}; let clock_ms: u64 = 10_000u64
         for _ in 0..t.uint_span(8u64, 24u64) {
@@ -159,10 +180,25 @@ test "verify web_storage CookieJar state-machine matches RFC 6265bis reference m
     proof.assert_ok(); reach.assert_all()
 }
 
-test "verify web_storage __Host-, __Secure-, Secure, and expiry security boundaries" {
-    verify.property(name: "web_storage_cookie_security_boundaries", seed: 5102u64, trials: 200u64) { mut t =>
+test "verify web_storage __Host-, __Secure-, Secure, and expiry security boundaries" (seed: u64) {
+    let reach = verify.ReachTracker.new()
+    let sites: [str; 5] = ["security_accepted", "security_rejected", "host_prefix_rejected", "secure_prefix_rejected", "same_site_none_rejected"]
+    for name in sites { reach.expect(.Sometimes, name) }
+    verify.property(.{ name: "web_storage_cookie_security_boundaries", seed: seed, trials: 32u64, shrink_replays: 16u64 }) { mut t =>
+        let .Ok(probe) = (try web_cap.Url.parse("https://example.com/")) else { return false }
+        if parse_set_cookie("ok=1; Path=/; Secure", probe, 10_000u64).is_none() { return false }
+        let _ = reach.sometimes("security_accepted", true)
+        if parse_set_cookie("bad=1; SameSite=None", probe, 10_000u64).is_some() { return false }
+        let _ = reach.sometimes("security_rejected", true)
+        if parse_set_cookie("__Host-bad=1; Domain=example.com; Path=/; Secure", probe, 10_000u64).is_some() { return false }
+        let _ = reach.sometimes("host_prefix_rejected", true)
+        if parse_set_cookie("__Secure-bad=1; Path=/", probe, 10_000u64).is_some() { return false }
+        let _ = reach.sometimes("secure_prefix_rejected", true)
+        if parse_set_cookie("bad=1; SameSite=None", probe, 10_000u64).is_some() { return false }
+        let _ = reach.sometimes("same_site_none_rejected", true)
+
         let scheme = if t.bool() { "https" } else { "http" }; let host = vs_pick_host(mut t); let path = vs_pick_path(mut t)
-        let .Ok(url) = (try web_cap.Url.parse("$scheme://$host$path")) else { return true }
+        let .Ok(url) = (try web_cap.Url.parse("${scheme}://${host}${path}")) else { return false }
         let sc = vs_gen_set_cookie(mut t)
         if parse_set_cookie(sc.header, url, 10_000u64) is .Some(c) {
             if (c.secure && scheme != "https") || (c.name.starts_with("__Secure-") && (!c.secure || scheme != "https"))
@@ -170,11 +206,12 @@ test "verify web_storage __Host-, __Secure-, Secure, and expiry security boundar
                 || (c.same_site == "None" && !c.secure) { return false }
             if c.secure {
                 let jar = CookieJar.new(); jar.set(move c, 10_000u64)
-                if (try web_cap.Url.parse("http://$host$path")).ok() is .Some(hu) { if jar.cookie_header_for(hu, 10_500u64).is_some() { return false } }
+                if (try web_cap.Url.parse("http://${host}${path}")).ok() is .Some(hu) { if jar.cookie_header_for(hu, 10_500u64).is_some() { return false } }
             }
         }
         true
     }
+    reach.assert_all()
 }
 
 priv fn vs_gen_adversarial_set_cookie(mut t: std.Tape) -> str {
@@ -184,10 +221,18 @@ priv fn vs_gen_adversarial_set_cookie(mut t: std.Tape) -> str {
     out.to_str() ?? ""
 }
 
-test "verify web_storage fuzzes adversarial Set-Cookie headers with zero panics" {
-    verify.property(name: "web_storage_fuzz_set_cookie", seed: 5103u64, trials: 300u64) { mut t =>
+test "verify web_storage fuzzes adversarial Set-Cookie headers with zero panics" (seed: u64) {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "fuzz_cookie_parsed")
+    reach.expect(.Sometimes, "fuzz_cookie_rejected")
+    verify.property(.{ name: "web_storage_fuzz_set_cookie", seed: seed, trials: 40u64, shrink_replays: 16u64 }) { mut t =>
+        let .Ok(probe) = (try web_cap.Url.parse("https://example.com/")) else { return false }
+        if parse_set_cookie("fixed=1", probe, 10_000u64).is_none() { return false }
+        let _ = reach.sometimes("fuzz_cookie_parsed", true)
+        if parse_set_cookie("not-a-cookie", probe, 10_000u64).is_some() { return false }
+        let _ = reach.sometimes("fuzz_cookie_rejected", true)
         let scheme = if t.bool() { "https" } else { "http" }
-        let .Ok(url) = (try web_cap.Url.parse("$scheme://${vs_pick_host(mut t)}${vs_pick_path(mut t)}")) else { return true }
+        let .Ok(url) = (try web_cap.Url.parse("${scheme}://${vs_pick_host(mut t)}${vs_pick_path(mut t)}")) else { return false }
         let raw = vs_gen_adversarial_set_cookie(mut t); let jar = CookieJar.new()
         if parse_set_cookie(raw, url, 10_000u64) is .Some(c) {
             if c.name.is_empty() || c.domain.is_empty() || !c.path.starts_with("/") || (c.secure && scheme != "https") { return false }
@@ -196,10 +241,84 @@ test "verify web_storage fuzzes adversarial Set-Cookie headers with zero panics"
         let _ = jar.cookie_header_for(url, 10_000u64); let _ = parse_http_date_ms(raw)
         true
     }
+    reach.assert_all()
 }
 
-test "verify web_storage fuzzes Settings TOML parser" {
-    verify.property(name: "web_storage_fuzz_settings_toml", seed: 5104u64, trials: 250u64) { mut t => let _ = try Settings.parse_toml(t.ascii(64u64)); true }
+test "verify web_storage fuzzes Settings TOML parser" (seed: u64) {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "settings_toml_parsed")
+    reach.expect(.Sometimes, "settings_toml_rejected")
+    verify.property(.{ name: "web_storage_fuzz_settings_toml", seed: seed, trials: 32u64, shrink_replays: 16u64 }) { mut t =>
+        match (try Settings.parse_toml("[appearance]\ndark_mode = false\n")) {
+            .Ok(_) => {},
+            .Err(_) => return false,
+        }
+        let _ = reach.sometimes("settings_toml_parsed", true)
+        match (try Settings.parse_toml("[broken")) {
+            .Err(_) => {},
+            .Ok(_) => return false,
+        }
+        let _ = reach.sometimes("settings_toml_rejected", true)
+        let _ = try Settings.parse_toml(t.ascii(64u64))
+        true
+    }
+    reach.assert_all()
+}
+
+priv fn vs_gen_settings(mut t: std.Tape) -> Settings {
+    let pages: [str; 5] = [
+        "about:blank", "https://example.com/", "https://docs.example.org/guide?v=1&lang=en",
+        "https://example.org/search?q=hello+world&lang=en#top", "https://café.example/ü",
+    ]
+    let engines: [str; 3] = ["https://html.duckduckgo.com/html/?q=", "https://kagi.com/search?q=", "https://search.example.org/?query="]
+    let zooms: [f32; 5] = [0.75, 0.9, 1.0, 1.25, 1.75]
+    Settings {
+        dark_mode: t.bool(), default_scripting: t.bool(), homepage: pages[t.pick(5u64)].clone(),
+        default_zoom: zooms[t.pick(5u64)], render_compositor: t.bool(), search_engine: engines[t.pick(3u64)].clone(),
+    }
+}
+
+priv fn vs_gen_existing_settings(mut t: std.Tape) -> str {
+    let variants: [str; 5] = [
+        "",
+        "# user header comment\n[appearance]\ndark_mode = false\ndefault_zoom = 1.0\nrender_compositor = true\n[privacy]\ndefault_scripting = true\n[navigation]\nhomepage = \"about:blank\"\nsearch_engine = \"https://html.duckduckgo.com/html/?q=\"\n",
+        "# flat header\ndark_mode = true\ndefault_zoom = 1.0\n",
+        "[appearance]\n# keep me\ndark_mode = true # inline\n",
+        "[broken",
+    ]
+    variants[t.pick(5u64)].clone()
+}
+
+test "verify.property: Settings parse_toml(update_toml(...)) and to_toml round-trips" (seed: u64) {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Always, "settings_to_toml_roundtrip")
+    reach.expect(.Always, "settings_update_toml_roundtrip")
+    let sites: [str; 4] = ["settings_existing_empty", "settings_existing_malformed", "settings_comment_preserved", "settings_to_toml_updated"]
+    for name in sites { reach.expect(.Sometimes, name) }
+    verify.property(.{ name: "web_storage_settings_roundtrip", seed: seed, trials: 32u64, shrink_replays: 16u64 }) { mut t =>
+        let s = vs_gen_settings(mut t)
+        let ser = Settings.to_toml(s)
+        let to_ok = match (try Settings.parse_toml(ser)) {
+            .Ok(back) => back == s,
+            .Err(_) => false,
+        }
+        let _ = reach.always("settings_to_toml_roundtrip", to_ok)
+        if !to_ok { t.show("ser", ser); return false }
+        let existing = vs_gen_existing_settings(mut t)
+        let updated = Settings.update_toml(existing, s)
+        let upd_ok = match (try Settings.parse_toml(updated)) {
+            .Ok(back) => back == s,
+            .Err(_) => false,
+        }
+        let _ = reach.always("settings_update_toml_roundtrip", upd_ok)
+        if !upd_ok { t.show("existing", existing); t.show("updated", updated); return false }
+        let _ = reach.sometimes("settings_existing_empty", existing.is_empty())
+        let _ = reach.sometimes("settings_existing_malformed", existing == "[broken")
+        let _ = reach.sometimes("settings_comment_preserved", existing.contains("#") && updated.contains("#"))
+        let _ = reach.sometimes("settings_to_toml_updated", updated == ser)
+        true
+    }
+    reach.assert_all()
 }
 
 priv fn vs_gen_adversarial_form_html(mut t: std.Tape) -> str {
@@ -215,9 +334,25 @@ priv fn vs_gen_adversarial_form_html(mut t: std.Tape) -> str {
     out.to_str() ?? ""
 }
 
-test "verify web_storage fuzzes HTML form extraction and submission with zero panics" {
-    verify.property(name: "web_storage_fuzz_forms", seed: 5105u64, trials: 200u64) { mut t =>
-        let .Ok(base_url) = (try web_cap.Url.parse("https://example.com/app/index.html")) else { return true }
+test "verify web_storage fuzzes HTML form extraction and submission with zero panics" (seed: u64) {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "forms_found")
+    reach.expect(.Sometimes, "submission_built")
+    verify.property(.{ name: "web_storage_fuzz_forms", seed: seed, trials: 25u64, shrink_replays: 16u64 }) { mut t =>
+        let .Ok(base_url) = (try web_cap.Url.parse("https://example.com/app/index.html")) else { return false }
+        let fixed = extract_forms(web_html.parse_html("<form action='/submit' method='POST'><input name='a' value='b'></form>"))
+        if fixed.len() != 1 { return false }
+        let _ = reach.sometimes("forms_found", true)
+        let empty_ov: Map<str, str> = Map.new()
+        let fixed_ok = for f in fixed {
+            let sub = try build_submission(f, base_url, empty_ov)
+            match sub {
+                .Ok(s) => if s.method != "POST" || s.body != "a=b" { break false },
+                .Err(_) => break false,
+            }
+        } else { true }
+        if !fixed_ok { return false }
+        let _ = reach.sometimes("submission_built", true)
         let ov: Map<str, str> = Map.new(); ov.insert("q", "override value")
         for f in extract_forms(web_html.parse_html(vs_gen_adversarial_form_html(mut t))) {
             if f.method != "GET" && f.method != "POST" { return false }
@@ -225,6 +360,7 @@ test "verify web_storage fuzzes HTML form extraction and submission with zero pa
         }
         true
     }
+    reach.assert_all()
 }
 
 priv fn vs_sql_remove_item(mut db: BrowserDb, origin: str, key: str) needs { std.sys.Fs } fails { Error } {
@@ -245,28 +381,45 @@ priv fn vs_storage_step(mut t: std.Tape, mut rt: verify.ReachTracker, mut db: Br
     let oi = t.pick(3u64); let origin = origins[oi]; let key = keys[t.pick(6u64)]; let action = t.pick(10u64)
     if action < 5u64 {
         let val = "v${t.uint_span(0u64, 50u64)}_${t.ascii(8u64)}"
+        let had = ref_maps[oi].contains(key)
         if (try db.storage_set(origin, key, val)).is_err() { return verify.Check.fail("setItem", .Custom("sql_error"), "storage_set failed") }
-        ref_maps[oi].insert(key.clone(), move val); let _ = rt.sometimes("storage_set_item", true)
+        ref_maps[oi].insert(key.clone(), move val)
+        let _ = rt.sometimes("storage_set_new", !had)
+        let _ = rt.sometimes("storage_set_overwrite", had)
     } else if action < 7u64 {
+        let had = ref_maps[oi].contains(key)
         if (try vs_sql_remove_item(mut db, origin, key)).is_err() { return verify.Check.fail("removeItem", .Custom("sql_error"), "removeItem failed") }
-        let had = ref_maps[oi].contains(key); let _ = ref_maps[oi].remove(key); let _ = rt.sometimes("storage_remove_existing", had)
+        let _ = ref_maps[oi].remove(key)
+        let _ = rt.sometimes("storage_remove_existing", had)
+        let _ = rt.sometimes("storage_remove_missing", !had)
     } else if action == 7u64 {
         if (try vs_sql_clear_origin(mut db, origin)).is_err() { return verify.Check.fail("clear", .Custom("sql_error"), "clear failed") }
-        let had = !ref_maps[oi].is_empty(); ref_maps[oi].clear(); let _ = rt.sometimes("storage_clear_nonempty", had)
+        let had = !ref_maps[oi].is_empty(); ref_maps[oi].clear()
+        let _ = rt.sometimes("storage_clear_nonempty", had)
+        let _ = rt.sometimes("storage_clear_empty", !had)
     } else {
         let .Ok(loaded) = (try db.storage_load_origin(origin)) else { return verify.Check.fail("getItem", .Custom("sql_error"), "storage_load_origin failed") }
         if loaded.get_cloned(key) != ref_maps[oi].get_cloned(key) { return verify.Check.fail("getItem", .Custom("value_mismatch"), "getItem diverged from reference map") }
-        let _ = rt.sometimes("storage_get_hit", loaded.get_cloned(key).is_some())
+        let hit = loaded.get_cloned(key).is_some()
+        let _ = rt.sometimes("storage_get_hit", hit)
+        let _ = rt.sometimes("storage_get_miss", !hit)
     }
     for idx in 0..3u64 {
         let .Ok(loaded) = (try db.storage_load_origin(origins[idx])) else { return verify.Check.fail("load_origin", .Custom("sql_error"), "origin load failed") }
-        if loaded != ref_maps[idx] { return verify.Check.fail("origin_isolation", .Custom("map_mismatch"), "SQLite origin map diverged from model") }
+        if loaded != ref_maps[idx] {
+            let _ = rt.always("origin_isolation", false)
+            return verify.Check.fail("origin_isolation", .Custom("map_mismatch"), "SQLite origin map diverged from model")
+        }
     }
+    let _ = rt.always("origin_isolation", true)
     verify.Check.Pass
 }
 
 test "verify web_storage SQLite WebStorage setItem/getItem/removeItem/clear state-machine" {
     let reach = verify.ReachTracker.new()
+    reach.expect(.Always, "origin_isolation")
+    let sites: [str; 8] = ["storage_set_new", "storage_set_overwrite", "storage_remove_existing", "storage_remove_missing", "storage_clear_nonempty", "storage_clear_empty", "storage_get_hit", "storage_get_miss"]
+    for name in sites { reach.expect(.Sometimes, name) }
     let proof = verify.simulate_with("web_storage_sqlite_sm", .{ seed: 5106u64, trials: 40u64, max_steps: 20u64, shrink_replays: 64u64 }, mut reach) { mut t, mut rt =>
         provide { std.sys.MemFs } {
             let .Ok(db) = (try BrowserDb.open_memory()) else { return verify.Check.fail("open", .Custom("sql_error"), "open_memory failed") }

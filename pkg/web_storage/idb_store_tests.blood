@@ -119,3 +119,108 @@ test "w4 IdbStore enforces origin isolation, range/prefix scans, delete/clear, a
         assert store.get_record(st_b.id, std.bytes.of_str("user:001").view_of())? == .Some("\"beta-only\"")
     }
 }
+
+priv fn idb_repeat_str(s: str, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * n)
+    for _ in 0..n { out.push_str(s) }
+    out.to_str() ?? ""
+}
+
+priv fn idb_quota_trial(mut t: std.Tape) -> bool needs { std.sys.Fs } fails { Error } {
+    let store = IdbStore.open_memory()?
+    defer IdbStore.close(move store)
+    let origin = "https://quota.example.test"
+    let other_origin = "https://other-quota.example.test"
+    let db = store.open_database(origin, "quota_db", 1u64)?
+    let st = store.create_store(db.id, "items", "", false)?
+    let odb = store.open_database(other_origin, "quota_db", 1u64)?
+    let ost = store.create_store(odb.id, "items", "", false)?
+    let _ = store.put_record(ost.id, std.bytes.of_str("other-key").view_of(), "\"other-value\"", false)?
+    let other_snap0 = store.export_origin_snapshot(other_origin)?
+
+    let keys: Vec<str> = []
+    let vals: Vec<str> = []
+    for i in 0..t.uint_span(1u64, 4u64) {
+        let k = "k${i}_${t.uint_span(0u64, 9u64)}"
+        let v = "\"v${i}_${t.uint_span(0u64, 99u64)}\""
+        let _ = store.put_record(st.id, std.bytes.of_str(k).view_of(), v, false)?
+        keys.push(k); vals.push(v)
+    }
+    let snap0 = store.export_origin_snapshot(origin)?
+    let usage0 = store.origin_usage_bytes(origin)?
+    if usage0 == 0u64 { return false }
+    let margin = t.uint_span(8u64, 32u64)
+    store.set_origin_quota(usage0 + margin)
+    if store.origin_quota() != usage0 + margin { return false }
+
+    // Single oversized record fails and leaves the origin snapshot untouched.
+    let single_pad = idb_repeat_str("a", margin + 16u64)
+    let single_val = "\"${single_pad}\""
+    let single_res = try store.put_record(st.id, std.bytes.of_str("oversize").view_of(), single_val, false)
+    if single_res.is_ok() { return false }
+    if store.export_origin_snapshot(origin)? != snap0 { return false }
+    if store.export_origin_snapshot(other_origin)? != other_snap0 { return false }
+    if store.origin_usage_bytes(origin)? != usage0 { return false }
+    if store.get_record(st.id, std.bytes.of_str("oversize").view_of())?.is_some() { return false }
+
+    // Batch overflow is atomic: the fitting first record must also roll back.
+    let batch_pad = idb_repeat_str("b", margin + 16u64)
+    let batch_val = "\"${batch_pad}\""
+    let batch_res = try store.put_batch(st.id, [
+        IdbRecord { key_blob: std.bytes.of_str("aa"), value_json: "\"a\"" },
+        IdbRecord { key_blob: std.bytes.of_str("bb"), value_json: batch_val.clone() },
+    ], false)
+    if batch_res.is_ok() { return false }
+    if store.export_origin_snapshot(origin)? != snap0 { return false }
+    if store.origin_usage_bytes(origin)? != usage0 { return false }
+    if store.get_record(st.id, std.bytes.of_str("aa").view_of())?.is_some() { return false }
+    if store.get_record(st.id, std.bytes.of_str("bb").view_of())?.is_some() { return false }
+
+    // Oversized overwrite of an existing key fails and preserves the old value.
+    let first_key = keys[0].clone()
+    let first_val = vals[0].clone()
+    let over_pad = idb_repeat_str("x", first_val.len() + margin + 10u64)
+    let over_val = "\"${over_pad}\""
+    let over_res = try store.put_record(st.id, std.bytes.of_str(first_key).view_of(), over_val, false)
+    if over_res.is_ok() { return false }
+    if store.get_record(st.id, std.bytes.of_str(first_key).view_of())? != .Some(first_val.clone()) { return false }
+    if store.export_origin_snapshot(origin)? != snap0 { return false }
+    if store.origin_usage_bytes(origin)? != usage0 { return false }
+
+    // Shrinking overwrite succeeds; usage drops and the new value is visible.
+    let shrink_val = "\"zz\""
+    let _ = store.put_record(st.id, std.bytes.of_str(first_key).view_of(), shrink_val, false)?
+    if store.get_record(st.id, std.bytes.of_str(first_key).view_of())? != .Some(shrink_val) { return false }
+    let usage1 = store.origin_usage_bytes(origin)?
+    if usage1 > usage0 { return false }
+
+    // Within the raised quota a fitting record succeeds and usage grows exactly by its cost.
+    store.set_origin_quota(usage1 + 64u64)
+    let new_key = "new"
+    let new_val = "\"ok\""
+    let _ = store.put_record(st.id, std.bytes.of_str(new_key).view_of(), new_val, false)?
+    let want_usage = usage1 + new_key.len() + new_val.len()
+    if store.origin_usage_bytes(origin)? != want_usage { return false }
+    if store.get_record(st.id, std.bytes.of_str(new_key).view_of())? != .Some(new_val) { return false }
+    if store.export_origin_snapshot(other_origin)? != other_snap0 { return false }
+
+    // Quota 0 disables the limit and allows a larger value.
+    store.set_origin_quota(0u64)
+    if store.origin_quota() != 0u64 { return false }
+    let big_pad = idb_repeat_str("z", 128u64)
+    let big_val = "\"${big_pad}\""
+    let _ = store.put_record(st.id, std.bytes.of_str("big").view_of(), big_val, false)?
+    if store.get_record(st.id, std.bytes.of_str("big").view_of())? != .Some(big_val.clone()) { return false }
+    store.origin_usage_bytes(origin)? == want_usage + "big".len() + big_val.len()
+}
+
+test "w4 IdbStore quota-atomicity property: overflow errors leave origin state unchanged" {
+    provide { std.sys.Host } {
+        verify.property(.{ name: "idb_quota_atomicity", seed: 5120u64, trials: 60u64, shrink_replays: 16u64 }) { mut t =>
+            match (try idb_quota_trial(mut t)) {
+                .Ok(ok) => ok,
+                .Err(_) => false,
+            }
+        }
+    }
+}
