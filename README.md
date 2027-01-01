@@ -1,10 +1,10 @@
 # blood-web
 
-Pure-Blood (**zero `unsafe`, zero FFI**) modular web-platform engine workspace for Blood `0.0.28` — 12 coupled Apache-2.0 packages covering HTML5, CSS3/4/5, Layout, Paint, DOM/CSSOM/Shadow DOM/Observers/Custom Elements/Web Animations/Streams/Fetch/Canvas2D/IndexedDB/Workers, capability-gated URL/network policy, persistent origin storage, multi-process browser IPC, embeddable headless browser engine, and CDP / WebDriver BiDi / MCP automation.
+Pure-Blood (**zero `unsafe`, zero FFI**) modular web-platform engine workspace for Blood `0.0.30` — 12 coupled Apache-2.0 packages covering HTML5, CSS3/4/5, Layout, Paint, DOM/CSSOM/Shadow DOM/Observers/Custom Elements/Web Animations/Streams/Fetch/Canvas2D/IndexedDB/Workers, capability-gated URL/network policy, persistent origin storage, multi-process browser IPC, embeddable headless browser engine, and CDP / WebDriver BiDi / MCP automation.
 
 Powers the [`adonm/vixen`](https://github.com/adonm/vixen) native GPU desktop browser and standalone `blood-headless` CLI.
 
-> **Note:** Historical tag [`v0.14.0`](https://github.com/adonm/blood-web/tree/v0.14.0) remains intact for legacy pinned references; standalone engines now live in dedicated Blood `0.0.28` repositories: [`blood-js`](https://github.com/adonm/blood-js), [`blood-webidl`](https://github.com/adonm/blood-webidl), [`blood-sandbox-ipc`](https://github.com/adonm/blood-sandbox-ipc), [`blood-http-cache`](https://github.com/adonm/blood-http-cache) (`http_cache`, `http_cache_disk`, `web_charset`, `web_encoding`), and [`blood-crypto`](https://github.com/adonm/blood-crypto) (`web_crypto`).
+> **Note:** Historical tag [`v0.14.0`](https://github.com/adonm/blood-web/tree/v0.14.0) remains intact for legacy pinned references; standalone engines now live in dedicated Blood `0.0.30` repositories: [`blood-js`](https://github.com/adonm/blood-js), [`blood-webidl`](https://github.com/adonm/blood-webidl), [`blood-sandbox-ipc`](https://github.com/adonm/blood-sandbox-ipc), [`blood-http-cache`](https://github.com/adonm/blood-http-cache) (`http_cache`, `http_cache_disk`, `web_charset`, `web_encoding`), and [`blood-crypto`](https://github.com/adonm/blood-crypto) (`web_crypto`).
 
 ## Workspace Packages
 
