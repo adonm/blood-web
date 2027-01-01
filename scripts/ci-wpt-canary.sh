@@ -82,4 +82,7 @@ for corpus, tests in groups.items():
 PY
 
 export WPT_UPSTREAM_DIR="$UP"
-blood run dev.main -- wpt --dev --smoke --testharness real --jobs "${WPT_CANARY_JOBS:-4}" --timeout 30 --json "$ROOT/.tmp/wpt-canary-real.json"
+# Build wpt-runner-dev outside `blood run` so a stale rebuild gets a build cgroup,
+# not `blood run`'s light memory cgroup (where an inner `blood build` can OOM).
+blood build --dev wpt_runner.main -o "$ROOT/.tmp/wpt-runner-dev"
+blood run dev.main -- wpt --dev --no-build --smoke --testharness real --jobs "${WPT_CANARY_JOBS:-4}" --timeout 30 --json "$ROOT/.tmp/wpt-canary-real.json"
