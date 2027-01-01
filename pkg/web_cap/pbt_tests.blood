@@ -177,3 +177,141 @@ test "pbt web_cap arbitrary garbage is handled safely by Url and CspPolicy" (see
         },
     )
 }
+
+priv fn pbt_gen_header_value(mut t: std.Tape) -> str {
+    let samples: [str; 8] = ["", "text/plain", "text/plain; charset=utf-8", "application/json", "one, two", "a b\tc", "café", "token-0123456789"]
+    if t.pick(4u64) == 0u64 {
+        let n = t.uint_span(0u64, 24u64)
+        let chars = "abcdefghijklmnopqrstuvwxyz0123456789 ,;=/+"
+        let out = std.bytes.Bytes.with_capacity(n)
+        for _ in 0..n { out.push_byte(chars.byte(t.pick(chars.len()))) }
+        return out.to_str() ?? ""
+    }
+    samples[t.pick(8u64)].clone()
+}
+
+priv fn pbt_gen_mime(mut t: std.Tape) -> (str, str) {
+    let types: [str; 5] = ["text", "application", "image", "multipart", "font"]
+    let subs: [str; 5] = ["html", "plain", "json", "png", "x-www-form-urlencoded"]
+    let ty = types[t.pick(5u64)]
+    let sub = subs[t.pick(5u64)]
+    let cs: Option<str> = match t.pick(4u64) { 0u64 => .None, 1u64 => .Some("UTF-8"), 2u64 => .Some("iso-8859-1"), _ => .Some("windows-1252") }
+    ("$ty/$sub", cs ?? "")
+}
+
+@tag("pbt")
+test "pbt web_cap typed principals Origin SiteKey HostClass HeaderList MimeType invariants" (seed: u64) {
+    let reach = verify.ReachTracker.new()
+    let sites: [str; 10] = ["origin_ok", "origin_path_rejected", "origin_userinfo", "site_key_ok", "site_scheme_diff", "host_class", "header_list_ok", "header_reject", "mime_ok", "mime_reject"]
+    for s in sites { reach.expect(.Sometimes, s) }
+    verify.property(.{ name: "web_cap_pbt_typed_principals", seed, trials: 96u64, shrink_replays: 64u64 }) { mut t =>
+        let scheme = if t.bool() { "https" } else { "http" }
+        let host_choices: [str; 6] = ["example.com", "sub.example.com", "app.example.co.uk", "127.0.0.1", "[::1]", "localhost"]
+        let host = host_choices[t.pick(6u64)]
+        let port_s = match t.pick(4u64) { 0u64 => "", 1u64 => ":443", 2u64 => ":8080", _ => ":80" }
+        let raw_origin = "$scheme://$host$port_s"
+        let .Ok(url_u) = (try Url.parse(raw_origin)) else { return false }
+        let expected_origin = url_u.origin()
+        let .Ok(origin) = (try Origin.parse(raw_origin)) else { return false }
+        if origin.as_str() != expected_origin { t.show("origin", raw_origin); t.show("got", origin.as_str()); t.show("want", expected_origin); return false }
+        let _ = reach.sometimes("origin_ok", true)
+        if (try Origin.parse("$raw_origin/path")).is_ok() { t.show("path_origin", raw_origin); return false }
+        let _ = reach.sometimes("origin_path_rejected", true)
+        if (try Origin.parse("$scheme://user@$host")).is_ok() { return false }
+        let _ = reach.sometimes("origin_userinfo", true)
+
+        let site = match (try SiteKey.parse("$scheme://$host$port_s/ignored/path")) { .Ok(s) => s, .Err(_) => return false }
+        let reg = SiteKey.registrable_domain(host)
+        let want_site = "$scheme://$reg"
+        if site.as_str() != want_site { t.show("site", want_site); t.show("got", site.as_str()); return false }
+        let _ = reach.sometimes("site_key_ok", true)
+        let other_scheme = if scheme == "https" { "http" } else { "https" }
+        let other_site = match (try SiteKey.parse("$other_scheme://$host/")) { .Ok(s) => s, .Err(_) => return false }
+        if other_site == site { return false }
+        let _ = reach.sometimes("site_scheme_diff", true)
+        let hc = match (try HostClass.parse(host)) { .Ok(c) => c, .Err(_) => return false }
+        let hc_ok = (host == "localhost" && hc is .Localhost) || (host == "127.0.0.1" && hc is .Ipv4) || (host == "[::1]" && hc is .Ipv6) || (!host.starts_with("[") && host != "localhost" && host != "127.0.0.1" && hc is .Domain)
+        if !hc_ok { return false }
+        let _ = reach.sometimes("host_class", true)
+
+        let pairs_n = t.uint_span(1u64, 5u64)
+        let names: Vec<str> = []
+        let vals: Vec<str> = []
+        let wire = std.bytes.Bytes.with_capacity(128u64)
+        for i in 0..pairs_n {
+            let bn = pbt_gen_ident(mut t, 1u64, 8u64)
+            let mix = if t.bool() { "X-${std.text.ascii_upper_str(bn)}" } else { "x-$bn" }
+            let val = pbt_gen_header_value(mut t)
+            names.push(std.text.ascii_lower_str(mix)); vals.push(val.trim().clone())
+            wire.push_str(mix); wire.push_str(": "); wire.push_str(val); wire.push_str("\r\n")
+        }
+        let wire_s = wire.to_str() ?? ""
+        let parsed_list = match (try HeaderList.parse(wire_s)) { .Ok(h) => h, .Err(_) => { t.show("wire", wire_s); return false } }
+        if parsed_list.len() != pairs_n { return false }
+        let got_pairs = parsed_list.to_pairs()
+        for i in 0..names.len() {
+            if got_pairs[i].0 != names[i] || got_pairs[i].1 != vals[i] { t.show("wire", wire_s); return false }
+        }
+        let _ = reach.sometimes("header_list_ok", true)
+        if (try HeaderList.parse("Bad Header: x")).is_ok() || (try HeaderList.parse("MissingColon")).is_ok() {
+            return false
+        }
+        let _ = reach.sometimes("header_reject", true)
+
+        let (ess_raw, cs_raw) = pbt_gen_mime(mut t)
+        let mime_raw = if cs_raw.is_empty() { "${std.text.ascii_upper_str(ess_raw)}" } else { "${std.text.ascii_upper_str(ess_raw)}; Charset=$cs_raw" }
+        let mt = match (try MimeType.parse(mime_raw)) { .Ok(m) => m, .Err(_) => { t.show("mime", mime_raw); return false } }
+        if mt.essence() != std.text.ascii_lower_str(ess_raw) { return false }
+        if !cs_raw.is_empty() && mt.charset() != .Some(std.text.ascii_lower_str(cs_raw)) { return false }
+        let _ = reach.sometimes("mime_ok", true)
+        if (try MimeType.parse("not-a-mime")).is_ok() || (try MimeType.parse("text/html; bad")).is_ok() { return false }
+        let _ = reach.sometimes("mime_reject", true)
+        true
+    }
+    reach.assert_all()
+}
+
+@derive(Copy, Eq)
+priv enum VcTypedMutant { Sound, HeaderKeepCase, OriginAcceptPath, OriginKeepCase, SiteIgnoreScheme }
+
+priv fn vc_check_typed_mutant(mutant: VcTypedMutant) -> verify.Proof<()> {
+    verify.check(.{ name: "web_cap_mut_typed_parse", seed: 6114u64, trials: 20u64, shrink_replays: 12u64 }) { mut t =>
+        let host = pbt_gen_ident(mut t, 2u64, 8u64)
+        let name_raw = "Content-Type"
+        let parsed_name = (try HeaderName.parse(name_raw)).ok()
+        let got_name = if mutant is .HeaderKeepCase { name_raw.clone() } else { match parsed_name { .Some(n) => n.as_str(), .None => "" } }
+        if got_name != std.text.ascii_lower_str(name_raw) { t.show("name", got_name); return false }
+
+        let origin_raw = "HTTPS://${std.text.ascii_upper_str(host)}.EXAMPLE.COM"
+        let want_origin = std.text.ascii_lower_str(origin_raw)
+        let origin = match (try Origin.parse(origin_raw)) { .Ok(o) => o, .Err(_) => return false }
+        let got_origin = if mutant is .OriginKeepCase { origin_raw.clone() } else { origin.as_str() }
+        if got_origin != want_origin { t.show("origin", got_origin); return false }
+
+        let path_rejected = (try Origin.parse("https://$host.example.com/path")).is_err()
+        if mutant is .OriginAcceptPath { if path_rejected { t.show("path", origin_raw); return false } }
+        else { if !path_rejected { t.show("path", origin_raw); return false } }
+
+        let s_https = (try SiteKey.parse("https://$host.example.com/")).ok()
+        let s_http = (try SiteKey.parse("http://$host.example.com/")).ok()
+        let .Some(sh) = s_https else { return false }
+        let .Some(sp) = s_http else { return false }
+        let same = if mutant is .SiteIgnoreScheme { sh.as_str() == sp.as_str() } else { sh != sp }
+        if !same { t.show("site_https", sh.as_str()); t.show("site_http", sp.as_str()); return false }
+        true
+    }
+}
+
+priv fn vc_typed_break_opts() -> verify.BreakOptions {
+    verify.BreakOptions { op: .Some("property"), kind: .Some(.Custom("falsified")) }
+}
+
+test "verify.breaks proves typed origin, site, header, and MIME parser assertions catch injected faults" {
+    vc_check_typed_mutant(.Sound).assert_ok()
+    verify.assert_all_break([
+        verify.breaks("typed_header_keep_case", vc_check_typed_mutant(.HeaderKeepCase), vc_typed_break_opts()),
+        verify.breaks("typed_origin_accept_path", vc_check_typed_mutant(.OriginAcceptPath), vc_typed_break_opts()),
+        verify.breaks("typed_origin_keep_case", vc_check_typed_mutant(.OriginKeepCase), vc_typed_break_opts()),
+        verify.breaks("typed_site_ignore_scheme", vc_check_typed_mutant(.SiteIgnoreScheme), vc_typed_break_opts()),
+    ])
+}

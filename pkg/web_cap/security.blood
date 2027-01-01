@@ -10,8 +10,19 @@ priv fn sec_parse_u64_token(s: str) -> Option<u64> {
     try { .Some(std.text.parse_u64(t)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
 }
 
+priv fn sec_header_name(name: str) -> Option<HeaderName> {
+    (try HeaderName.parse(sec_trim_ows(name))).ok()
+}
+
 priv fn sec_header_get(headers: Vec<(str, str)>, name: str) -> Option<str> {
-    for h in headers { if eq_ignore_ascii_case(h.0, name) { return .Some(h.1.clone()) } }
+    let .Some(want) = sec_header_name(name) else { return .None }
+    for h in headers {
+        let .Some(hn) = (try HeaderName.parse(h.0)).ok() else { continue }
+        if hn == want {
+            let .Some(hv) = (try HeaderValue.parse(h.1)).ok() else { continue }
+            return .Some(hv.as_str())
+        }
+    }
     .None
 }
 
@@ -62,26 +73,39 @@ priv fn is_simple_range_header(val: str) -> bool {
 }
 
 pub fn is_cors_safelisted_request_header(name: str, value: str) -> bool {
-    if value.len() > 128u64 { return false }
-    let lo = to_ascii_lower(sec_trim_ows(name))
-    if lo == "accept" { return !has_cors_unsafe_byte(value) }
+    let .Some(hn) = sec_header_name(name) else { return false }
+    let .Some(hv) = (try HeaderValue.parse(value)).ok() else { return false }
+    let norm = hv.as_str()
+    if norm.len() > 128u64 { return false }
+    let lo = hn.as_str()
+    if lo == "accept" { return !has_cors_unsafe_byte(norm) }
     if lo == "accept-language" || lo == "content-language" {
-        let bs: [u8] = value
+        let bs: [u8] = norm
         for i in 0..bs.len() { if !is_cors_lang_byte(bs[i]) { return false } }
         return true
     }
     if lo == "content-type" {
-        if has_cors_unsafe_byte(value) { return false }
-        let bs: [u8] = value
-        let semi = std.bytes.find_byte(bs, 0u64, bs.len(), ';')
-        let essence = to_ascii_lower(sec_trim_ows(slice_str_owned(value, 0u64, semi)))
+        if has_cors_unsafe_byte(norm) { return false }
+        let .Some(mt) = (try MimeType.parse(norm)).ok() else { return false }
+        let essence = mt.essence()
         return essence == "application/x-www-form-urlencoded" || essence == "multipart/form-data" || essence == "text/plain"
     }
-    lo == "range" && is_simple_range_header(value)
+    lo == "range" && is_simple_range_header(norm)
+}
+
+priv fn origins_equal(a: str, b: str) -> bool {
+    match ((try Origin.parse(a)).ok(), (try Origin.parse(b)).ok()) {
+        (.Some(x), .Some(y)) => x == y,
+        _ => a == b,
+    }
 }
 
 pub fn needs_cors_preflight(method: str, request_headers: Vec<(str, str)>, request_origin: str, target_url: Url) -> bool {
-    if request_origin != "null" && !request_origin.is_empty() && request_origin == target_url.origin() { return false }
+    let target_origin = match (try Origin.from_url(target_url)).ok() {
+        .Some(o) => o.as_str(),
+        .None => target_url.origin(),
+    }
+    if request_origin != "null" && !request_origin.is_empty() && origins_equal(request_origin, target_origin) { return false }
     if !is_cors_safelisted_method(method) { return true }
     for h in request_headers { if !is_cors_safelisted_request_header(h.0, h.1) { return true } }
     false
@@ -89,7 +113,14 @@ pub fn needs_cors_preflight(method: str, request_headers: Vec<(str, str)>, reque
 
 priv fn collect_header_values(headers: Vec<(str, str)>, name: str) -> Vec<str> {
     let out: Vec<str> = []
-    for h in headers { if eq_ignore_ascii_case(h.0, name) { out.push(sec_trim_ows(h.1)) } }
+    let .Some(want) = sec_header_name(name) else { return out }
+    for h in headers {
+        let .Some(hn) = (try HeaderName.parse(h.0)).ok() else { continue }
+        if hn == want {
+            let .Some(hv) = (try HeaderValue.parse(h.1)).ok() else { continue }
+            out.push(hv.as_str())
+        }
+    }
     out
 }
 
@@ -101,24 +132,22 @@ pub fn check_cors_response(request_origin: str, with_credentials: bool, response
     if acao.is_empty() { return .Denied("empty Access-Control-Allow-Origin header") }
     if with_credentials {
         if acao == "*" { return .Denied("Access-Control-Allow-Origin '*' is forbidden when credentials are included") }
-        if acao != request_origin { return .Denied("Access-Control-Allow-Origin '$acao' does not match request origin '$request_origin'") }
+        if !origins_equal(acao, request_origin) { return .Denied("Access-Control-Allow-Origin '$acao' does not match request origin '$request_origin'") }
         if (sec_header_get(response_headers, "access-control-allow-credentials") ?? "") != "true" {
             return .Denied("Access-Control-Allow-Credentials must be 'true' when credentials are included")
         }
         return .Allowed
     }
-    if acao == "*" || acao == request_origin { return .Allowed }
+    if acao == "*" || origins_equal(acao, request_origin) { return .Allowed }
     .Denied("Access-Control-Allow-Origin '$acao' does not match request origin '$request_origin'")
 }
 
 priv fn parse_csv_tokens(headers: Vec<(str, str)>, name: str) -> Vec<str> {
     let out: Vec<str> = []
-    for h in headers {
-        if eq_ignore_ascii_case(h.0, name) {
-            for raw in h.1.split(",") {
-                let t = sec_trim_ows(raw)
-                if !t.is_empty() { out.push(move t) }
-            }
+    for raw_val in collect_header_values(headers, name) {
+        for raw in raw_val.split(",") {
+            let t = sec_trim_ows(raw)
+            if !t.is_empty() { out.push(move t) }
         }
     }
     out
@@ -138,10 +167,18 @@ pub fn check_cors_preflight_response(
     }
     let allow_headers = parse_csv_tokens(response_headers, "access-control-allow-headers")
     let has_wild = for h in allow_headers { if h == "*" { break true } } else { false }
+    let allow_names: Vec<HeaderName> = []
+    for ah in allow_headers {
+        if (try HeaderName.parse(ah)).ok() is .Some(an) { allow_names.push(an) }
+    }
     for raw_h in request_header_names {
-        let req_h = to_ascii_lower(sec_trim_ows(raw_h))
-        if req_h.is_empty() { continue }
-        let matched = for ah in allow_headers { if eq_ignore_ascii_case(ah, req_h) { break true } } else { false }
+        let trimmed_h = sec_trim_ows(raw_h)
+        if trimmed_h.is_empty() { continue }
+        let .Some(req_name) = (try HeaderName.parse(trimmed_h)).ok() else {
+            return .Denied("request header '$trimmed_h' not allowed by Access-Control-Allow-Headers")
+        }
+        let req_h = req_name.as_str()
+        let matched = for an in allow_names { if an == req_name { break true } } else { false }
         if !matched && !(!with_credentials && has_wild && req_h != "authorization") {
             return .Denied("request header '$req_h' not allowed by Access-Control-Allow-Headers")
         }
