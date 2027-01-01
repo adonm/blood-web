@@ -1123,7 +1123,7 @@ pub fn SessionPool.tick_incremental(mut pool: SessionPool, session_id: str, now_
 // ---------------------------------------------------------------------------
 
 priv struct JsFetchBridgeState {
-    cookies: Vec<CookieItem>
+    cookies: web_storage.CookieJar
     extra_headers: Vec<(str, str)>
     traces: Vec<NetworkEventEntry>
     next_req_seq: u64
@@ -1134,7 +1134,7 @@ priv struct JsFetchBridgeState {
 priv fn make_js_fetch_bridge(pool: SessionPool, idx: u64) -> std.sync.Shared<std.sync.Mutex<Option<JsFetchBridgeState>>> {
     let page = pool.pages[idx]
     let st = JsFetchBridgeState {
-        cookies: pool.cookies.clone(), extra_headers: map_to_header_pairs(page.extra_http_headers),
+        cookies: cookie_jar_from_items(pool.cookies), extra_headers: map_to_header_pairs(page.extra_http_headers),
         traces: [], next_req_seq: page.next_request_id, session_id: page.session_id.clone(),
         record_network: pool.is_network_recording_enabled(idx),
     }
@@ -1145,7 +1145,7 @@ priv fn merge_js_fetch_bridge(mut pool: SessionPool, idx: u64, move bridge: std.
     let taken = std.sync.Shared.with_mutex<Option<JsFetchBridgeState>, Option<JsFetchBridgeState>>(bridge, { mut opt => std.mem.replace(mut opt, .None) })
     std.sync.Shared.release_mutex(move bridge)
     let .Some(st) = move taken else { return }
-    pool.cookies = move st.cookies
+    pool.cookies = cookie_items_from_jar(st.cookies)
     pool.pages[idx].next_request_id = st.next_req_seq
     for tr in move st.traces { pool.pages[idx].pending_network_events.push(move tr) }
 }
@@ -1175,7 +1175,7 @@ priv fn bridge_record_outcome(
     let _ = std.sync.Shared.with_mutex<Option<JsFetchBridgeState>, bool>(shared, { mut opt => {
         let cur = std.mem.replace(mut opt, .None)
         if move cur is .Some(st) {
-            for sc in set_cookies { store_set_cookie_into_vec(mut st.cookies, sc, final_url) }
+            for sc in set_cookies { store_header_into_jar(mut st.cookies, sc, final_url) }
             if trace_opt is .Some(tr) { st.traces.push(tr.clone()) }
             opt = .Some(move st); true
         } else { false }
@@ -1193,7 +1193,7 @@ priv layer PoolJsFetch(
             let cur = std.mem.replace(mut opt, .None)
             if move cur is .Some(st) {
                 let hdrs = st.extra_headers.clone()
-                if cookie_header_from_slice(st.cookies, resolved) is .Some(ck) { hdrs.push(("Cookie", move ck)) }
+                if st.cookies.cookie_header_for(resolved, 0u64) is .Some(ck) { hdrs.push(("Cookie", move ck)) }
                 let req_id = "${st.session_id}-req-${st.next_req_seq}"
                 st.next_req_seq += 1
                 let rec = st.record_network
@@ -1732,69 +1732,6 @@ priv fn normalize_cookie_domain(raw: str) -> (str, bool) {
     if t.starts_with(".") { (t[1..t.len()].clone(), false) } else { (t, true) }
 }
 
-priv fn cookie_host_matches(req_host: str, c: CookieItem) -> bool {
-    let host = web_cap.to_ascii_lower(req_host.trim())
-    let clean_dom = normalize_cookie_domain(c.domain).0
-    if host.is_empty() || clean_dom.is_empty() { return false }
-    host == clean_dom || (!c.host_only && host.ends_with(".$clean_dom"))
-}
-
-priv fn cookie_path_matches(req_path: str, cookie_path: str) -> bool {
-    let rp = if req_path.is_empty() { "/" } else { req_path }
-    let cp = if cookie_path.is_empty() { "/" } else { cookie_path }
-    rp == cp || (rp.starts_with(cp) && (cp.ends_with("/") || (rp.len() > cp.len() && rp.byte(cp.len()) == '/')))
-}
-
-priv fn cookie_matches_url(c: CookieItem, url: web_cap.Url) -> bool {
-    (!c.secure || web_cap.eq_ignore_ascii_case(url.scheme, "https"))
-        && cookie_host_matches(url.host, c) && cookie_path_matches(url.path, c.path)
-}
-
-priv fn cookie_header_from_slice(cookies: Vec<CookieItem>, url: web_cap.Url) -> Option<str> {
-    if cookies.is_empty() { return .None }
-    let matched: Vec<u64> = []
-    for i in 0..cookies.len() { if cookie_matches_url(cookies[i], url) { matched.push(i) } }
-    if matched.is_empty() { return .None }
-    for i in 1..matched.len() {
-        let key_idx = matched[i]; let key_plen = cookies[key_idx].path.len(); let j = i
-        while j > 0 && cookies[matched[j - 1]].path.len() < key_plen { matched[j] = matched[j - 1]; j -= 1 }
-        matched[j] = key_idx
-    }
-    let out = std.bytes.Bytes.new()
-    for i in 0..matched.len() {
-        if i > 0 { out.push_str("; ") }
-        out.push_str(cookies[matched[i]].name); out.push_byte('='); out.push_str(cookies[matched[i]].value)
-    }
-    .Some(out.to_str() ?? "")
-}
-
-priv fn upsert_cookie_into_vec(mut cookies: Vec<CookieItem>, move cookie: CookieItem) {
-    let kept: Vec<CookieItem> = Vec.with_capacity(cookies.len() + 1)
-    for e in cookies {
-        if !(e.name == cookie.name && web_cap.eq_ignore_ascii_case(e.domain, cookie.domain) && e.path == cookie.path) {
-            kept.push(e.clone())
-        }
-    }
-    kept.push(move cookie)
-    cookies = move kept
-}
-
-priv fn delete_matching_cookies_from_vec(mut cookies: Vec<CookieItem>, name: str, url_opt: Option<web_cap.Url>, domain_opt: Option<str>, path_opt: Option<str>) {
-    let kept: Vec<CookieItem> = Vec.with_capacity(cookies.len())
-    for c in cookies {
-        let dom_eq = match domain_opt {
-            .Some(d) if !d.trim().is_empty() => normalize_cookie_domain(c.domain).0 == normalize_cookie_domain(d).0
-            _ => match url_opt { .Some(u) => cookie_host_matches(u.host, c), .None => true }
-        }
-        let path_eq = match path_opt {
-            .Some(p) if !p.trim().is_empty() => c.path == p.trim()
-            _ => match url_opt { .Some(u) => cookie_path_matches(u.path, c.path), .None => true }
-        }
-        if !(c.name == name && dom_eq && path_eq) { kept.push(c.clone()) }
-    }
-    cookies = move kept
-}
-
 priv fn default_cookie_path_for_url(url: web_cap.Url) -> str {
     let p = url.path
     if p.is_empty() || !p.starts_with("/") { return "/" }
@@ -1803,58 +1740,101 @@ priv fn default_cookie_path_for_url(url: web_cap.Url) -> str {
     match last_slash { .Some(pos) if pos > 0 => p[0..pos].clone(), _ => "/" }
 }
 
-priv fn store_set_cookie_into_vec(mut cookies: Vec<CookieItem>, raw_header: str, request_url: str) {
-    let .Some(url) = (try web_cap.Url.parse(request_url)).ok() else { return }
-    let parts = raw_header.split(";")
-    if parts.is_empty() { return }
-    let first = parts[0].trim()
-    let .Some(eq) = (try first.find("=")).ok() else { return }
-    let name = first[0..eq].clone().trim()
-    if name.is_empty() { return }
-    let value = first[(eq + 1)..first.len()].clone().trim()
-    let domain = web_cap.to_ascii_lower(url.host.trim()); let host_only = true
-    let path = default_cookie_path_for_url(url)
-    let http_only = false; let secure = false; let same_site = "Lax"; let session = true; let expires = -1.0; let expired = false
-    for pi in 1..parts.len() {
-        let seg = parts[pi].trim()
-        if seg.is_empty() { continue }
-        let (ak, av) = match (try seg.find("=")).ok() {
-            .Some(aeq) => (web_cap.to_ascii_lower(seg[0..aeq].clone().trim()), seg[(aeq + 1)..seg.len()].clone().trim())
-            .None => (web_cap.to_ascii_lower(seg), "")
-        }
-        match ak {
-            "path" if av.starts_with("/") => { path = move av }
-            "domain" if !av.is_empty() => { domain = normalize_cookie_domain(av).0; host_only = false }
-            "httponly" => { http_only = true }
-            "secure" => { secure = true }
-            "samesite" => {
-                let lw = web_cap.to_ascii_lower(av)
-                same_site = if lw == "strict" { "Strict" } else if lw == "none" { "None" } else { "Lax" }
-            }
-            "max-age" => if (try std.text.parse_i64(av)).ok() is .Some(secs) {
-                if secs <= 0 { expired = true } else { session = false; expires = secs.to_f64() }
-            }
-            _ => ()
-        }
+priv fn storage_cookie_from_item(item: CookieItem) -> web_storage.Cookie {
+    let ss = web_storage.SameSite.parse(item.same_site) ?? .Lax
+    let expires_ms: Option<u64> = if item.session || !std.f64.is_finite(item.expires) || item.expires <= 0.0 {
+        .None
+    } else {
+        .Some((item.expires * 1000.0).to_u64())
     }
-    if expired { delete_matching_cookies_from_vec(mut cookies, name, .None, .Some(domain), .Some(path)); return }
-    upsert_cookie_into_vec(mut cookies, CookieItem { name, value, domain, path, expires, http_only, secure, same_site, session, host_only })
+    web_storage.Cookie {
+        name: item.name.clone(),
+        value: item.value.clone(),
+        domain: item.domain.clone(),
+        path: item.path.clone(),
+        expires_ms,
+        secure: item.secure,
+        http_only: item.http_only,
+        same_site: ss.as_str(),
+        host_only: item.host_only,
+    }
+}
+
+priv fn cookie_item_from_storage(c: web_storage.Cookie) -> CookieItem {
+    let ss = web_storage.SameSite.parse(c.same_site) ?? .Lax
+    let expires_ms = c.expires_ms
+    let expires = match expires_ms {
+        .Some(ms) => ms.to_f64() / 1000.0,
+        .None => -1.0,
+    }
+    CookieItem {
+        name: c.name.clone(),
+        value: c.value.clone(),
+        domain: c.domain.clone(),
+        path: c.path.clone(),
+        expires,
+        http_only: c.http_only,
+        secure: c.secure,
+        same_site: ss.as_str(),
+        session: expires_ms.is_none(),
+        host_only: c.host_only,
+    }
+}
+
+priv fn cookie_jar_from_items(items: Vec<CookieItem>) -> web_storage.CookieJar {
+    let jar = web_storage.CookieJar.new()
+    jar.cookies = Vec.with_capacity(items.len())
+    for item in items { jar.cookies.push(storage_cookie_from_item(item)) }
+    jar
+}
+
+priv fn cookie_items_from_jar(jar: web_storage.CookieJar) -> Vec<CookieItem> {
+    let out: Vec<CookieItem> = Vec.with_capacity(jar.cookies.len())
+    for c in jar.cookies { out.push(cookie_item_from_storage(c)) }
+    out
+}
+
+priv fn cookie_matches_url(c: CookieItem, url: web_cap.Url) -> bool {
+    storage_cookie_from_item(c).matches_url(url)
+}
+
+priv fn cookie_header_from_slice(cookies: Vec<CookieItem>, url: web_cap.Url) -> Option<str> {
+    cookie_jar_from_items(cookies).cookie_header_for(url, 0u64)
+}
+
+priv fn store_header_into_jar(mut jar: web_storage.CookieJar, raw_header: str, request_url: str) {
+    let .Some(url) = (try web_cap.Url.parse(request_url)).ok() else { return }
+    jar.store_header(raw_header, url, 0u64)
 }
 
 pub fn SessionPool.set_cookie(mut pool: SessionPool, move cookie: CookieItem) -> bool {
     if cookie.name.trim().is_empty() || cookie.domain.trim().is_empty() { return false }
     let norm = normalize_cookie_domain(cookie.domain)
-    let path = if cookie.path.trim().is_empty() { "/" } else { cookie.path.trim() }
-    upsert_cookie_into_vec(mut pool.cookies, CookieItem {
-        name: cookie.name.trim(), value: cookie.value, domain: norm.0, path, expires: cookie.expires,
-        http_only: cookie.http_only, secure: cookie.secure, same_site: cookie.same_site,
-        session: cookie.session, host_only: cookie.host_only && norm.1,
-    })
+    let path = if cookie.path.trim().is_empty() { "/" } else { cookie.path.trim().clone() }
+    let name = cookie.name.trim().clone()
+    let ss = web_storage.SameSite.parse(cookie.same_site) ?? .Lax
+    let normalized = CookieItem {
+        name,
+        value: cookie.value,
+        domain: norm.0,
+        path,
+        expires: cookie.expires,
+        http_only: cookie.http_only,
+        secure: cookie.secure,
+        same_site: ss.as_str(),
+        session: cookie.session,
+        host_only: cookie.host_only && norm.1,
+    }
+    let jar = cookie_jar_from_items(pool.cookies)
+    jar.set(storage_cookie_from_item(normalized), 0u64)
+    pool.cookies = cookie_items_from_jar(jar)
     true
 }
 
 pub fn SessionPool.store_set_cookie_header(mut pool: SessionPool, raw_header: str, request_url: str) {
-    store_set_cookie_into_vec(mut pool.cookies, raw_header, request_url)
+    let jar = cookie_jar_from_items(pool.cookies)
+    store_header_into_jar(mut jar, raw_header, request_url)
+    pool.cookies = cookie_items_from_jar(jar)
 }
 
 pub fn SessionPool.get_cookies_for_urls(pool: SessionPool, urls: Vec<str>) -> Vec<CookieItem> {
@@ -1862,9 +1842,11 @@ pub fn SessionPool.get_cookies_for_urls(pool: SessionPool, urls: Vec<str>) -> Ve
     let parsed: Vec<web_cap.Url> = []
     for raw in urls { if (try web_cap.Url.parse(raw.trim())).ok() is .Some(u) { parsed.push(move u) } }
     if parsed.is_empty() { return [] }
+    let jar = cookie_jar_from_items(pool.cookies)
     let out: Vec<CookieItem> = []
-    for c in pool.cookies {
-        for u in parsed { if cookie_matches_url(c, u) { out.push(c.clone()); break } }
+    for c in jar.cookies {
+        let matched = for u in parsed { if c.matches_url(u) { break true } } else { false }
+        if matched { out.push(cookie_item_from_storage(c)) }
     }
     out
 }
@@ -1878,7 +1860,21 @@ pub fn SessionPool.delete_cookies(mut pool: SessionPool, name: str, url_opt: Opt
         .Some(raw_u) if !raw_u.trim().is_empty() => match (try web_cap.Url.parse(raw_u.trim())).ok() { .Some(u) => .Some(move u), .None => return }
         _ => .None
     }
-    delete_matching_cookies_from_vec(mut pool.cookies, name, parsed_url, domain_opt, path_opt)
+    let jar = cookie_jar_from_items(pool.cookies)
+    let kept: Vec<web_storage.Cookie> = Vec.with_capacity(jar.cookies.len())
+    for c in jar.cookies {
+        let dom_eq = match domain_opt {
+            .Some(d) if !d.trim().is_empty() => normalize_cookie_domain(c.domain).0 == normalize_cookie_domain(d).0
+            _ => match parsed_url { .Some(u) => c.matches_host(u.host), .None => true }
+        }
+        let path_eq = match path_opt {
+            .Some(p) if !p.trim().is_empty() => c.path == p.trim()
+            _ => match parsed_url { .Some(u) => c.matches_path(u.path), .None => true }
+        }
+        if !(c.name == name && dom_eq && path_eq) { kept.push(c.clone()) }
+    }
+    jar.cookies = move kept
+    pool.cookies = cookie_items_from_jar(jar)
 }
 
 pub fn SessionPool.clear_cookies(mut pool: SessionPool) { pool.cookies.clear() }

@@ -23,9 +23,13 @@ priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error
     let ddl = """
         CREATE TABLE IF NOT EXISTS kv_storage (origin TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (origin, key));
         CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL, visited_ms INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS cookies (domain TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, expires_ms INTEGER, secure INTEGER NOT NULL, http_only INTEGER NOT NULL, same_site TEXT NOT NULL DEFAULT 'Lax', PRIMARY KEY (domain, path, name));
+        CREATE TABLE IF NOT EXISTS cookies (domain TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, expires_ms INTEGER, secure INTEGER NOT NULL, http_only INTEGER NOT NULL, same_site TEXT NOT NULL DEFAULT 'Lax', host_only INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (domain, path, name));
         """
     try { let _ = db.exec(ddl)? } catch { e => fail .Sql(e) }
+    match (try db.exec("ALTER TABLE cookies ADD COLUMN host_only INTEGER NOT NULL DEFAULT 0")) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
 }
 
 priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str fails { Error } {
@@ -61,7 +65,7 @@ priv fn u64_to_sql_i64(v: u64) -> i64 { if v > 9_223_372_036_854_775_807 { 9_223
 
 priv fn cookie_sql_params(c: Cookie) -> Vec<bsqlite.OwnedVal> {
     let exp = match c.expires_ms { .Some(ms) => bsqlite.OwnedVal.Int(u64_to_sql_i64(ms)), .None => bsqlite.OwnedVal.Null }
-    [bsqlite.OwnedVal.text(c.domain), bsqlite.OwnedVal.text(c.path), bsqlite.OwnedVal.text(c.name), bsqlite.OwnedVal.text(c.value), move exp, bsqlite.OwnedVal.bool(c.secure), bsqlite.OwnedVal.bool(c.http_only), bsqlite.OwnedVal.text(c.same_site)]
+    [bsqlite.OwnedVal.text(c.domain), bsqlite.OwnedVal.text(c.path), bsqlite.OwnedVal.text(c.name), bsqlite.OwnedVal.text(c.value), move exp, bsqlite.OwnedVal.bool(c.secure), bsqlite.OwnedVal.bool(c.http_only), bsqlite.OwnedVal.text(c.same_site), bsqlite.OwnedVal.bool(c.host_only)]
 }
 
 pub fn BrowserDb.open_memory() -> BrowserDb needs { std.sys.Fs } fails { Error } {
@@ -112,7 +116,7 @@ pub fn BrowserDb.recent_history(mut db: BrowserDb, limit: u64) -> Vec<HistoryEnt
 
 pub fn BrowserDb.save_cookie(mut db: BrowserDb, cookie: Cookie) needs { std.sys.Fs } fails { Error } {
     let params = cookie_sql_params(cookie)
-    let _ = idb_exec(mut db.inner, "INSERT INTO cookies (domain, path, name, value, expires_ms, secure, http_only, same_site) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(domain, path, name) DO UPDATE SET value = excluded.value, expires_ms = excluded.expires_ms, secure = excluded.secure, http_only = excluded.http_only, same_site = excluded.same_site", params.view_of())?
+    let _ = idb_exec(mut db.inner, "INSERT INTO cookies (domain, path, name, value, expires_ms, secure, http_only, same_site, host_only) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(domain, path, name) DO UPDATE SET value = excluded.value, expires_ms = excluded.expires_ms, secure = excluded.secure, http_only = excluded.http_only, same_site = excluded.same_site, host_only = excluded.host_only", params.view_of())?
 }
 
 pub fn BrowserDb.delete_cookie(mut db: BrowserDb, domain: str, path: str, name: str) needs { std.sys.Fs } fails { Error } {
@@ -120,13 +124,43 @@ pub fn BrowserDb.delete_cookie(mut db: BrowserDb, domain: str, path: str, name: 
     let _ = idb_exec(mut db.inner, "DELETE FROM cookies WHERE domain = ?1 AND path = ?2 AND name = ?3", params.view_of())?
 }
 
-pub fn BrowserDb.load_cookies(mut db: BrowserDb) -> Vec<Cookie> needs { std.sys.Fs } fails { Error } {
-    let rows = try { db.inner.query("SELECT domain, path, name, value, expires_ms, secure, http_only, same_site FROM cookies ORDER BY domain ASC, path ASC, name ASC")? } catch { e => fail .Sql(e) }
+priv fn decode_cookie_rows(rows: bsqlite.RowSet, has_host_only: bool) -> Vec<Cookie> fails { Error } {
     let out: Vec<Cookie> = Vec.with_capacity(rows.len())
     for i in 0..rows.len() {
-        out.push(Cookie { domain: cell_str(rows, i, 0)?, path: cell_str(rows, i, 1)?, name: cell_str(rows, i, 2)?, value: cell_str(rows, i, 3)?, expires_ms: cell_opt_u64(rows, i, 4)?, secure: cell_bool(rows, i, 5)?, http_only: cell_bool(rows, i, 6)?, same_site: cell_str(rows, i, 7)? })
+        let host_only = if has_host_only { cell_bool(rows, i, 8)? } else { false }
+        out.push(Cookie {
+            domain: cell_str(rows, i, 0)?,
+            path: cell_str(rows, i, 1)?,
+            name: cell_str(rows, i, 2)?,
+            value: cell_str(rows, i, 3)?,
+            expires_ms: cell_opt_u64(rows, i, 4)?,
+            secure: cell_bool(rows, i, 5)?,
+            http_only: cell_bool(rows, i, 6)?,
+            same_site: cell_str(rows, i, 7)?,
+            host_only,
+        })
     }
     out
+}
+
+pub fn BrowserDb.load_cookies(mut db: BrowserDb) -> Vec<Cookie> needs { std.sys.Fs } fails { Error } {
+    let new_query: Result<bsqlite.RowSet, bsqlite.Error> = try {
+        let r = db.inner.query("SELECT domain, path, name, value, expires_ms, secure, http_only, same_site, host_only FROM cookies ORDER BY domain ASC, path ASC, name ASC")?
+        .Ok(r)
+    } catch { e => .Err(e) }
+    match move new_query {
+        .Ok(rows) => decode_cookie_rows(rows, true)?,
+        .Err(_) => {
+            let old_query: Result<bsqlite.RowSet, bsqlite.Error> = try {
+                let r = db.inner.query("SELECT domain, path, name, value, expires_ms, secure, http_only, same_site FROM cookies ORDER BY domain ASC, path ASC, name ASC")?
+                .Ok(r)
+            } catch { e => .Err(e) }
+            match move old_query {
+                .Ok(rows) => decode_cookie_rows(rows, false)?,
+                .Err(e) => fail .Sql(e),
+            }
+        }
+    }
 }
 
 pub fn BrowserDb.load_cookie_jar(mut db: BrowserDb) -> CookieJar needs { std.sys.Fs } fails { Error } { CookieJar { cookies: db.load_cookies()? } }
@@ -137,7 +171,7 @@ pub fn BrowserDb.save_cookie_jar(mut db: BrowserDb, jar: CookieJar) needs { std.
             let _ = inner.exec("DELETE FROM cookies")?
             for c in jar.cookies {
                 let params = cookie_sql_params(c)
-                let _ = inner.exec_params("INSERT INTO cookies (domain, path, name, value, expires_ms, secure, http_only, same_site) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params.view_of())?
+                let _ = inner.exec_params("INSERT INTO cookies (domain, path, name, value, expires_ms, secure, http_only, same_site, host_only) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", params.view_of())?
             }
         }?
     } catch { e => fail .Sql(e) }
