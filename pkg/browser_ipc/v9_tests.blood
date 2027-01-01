@@ -373,44 +373,130 @@ test "v9 SandboxPlan attestation telemetry and ProcessTable crash/attestation co
 }
 
 @tag("pbt")
-test "pbt v9 VTB binary codec round-trips arbitrary display lists and rejects single-bit tamper or fuzz bytes" (seed: u64, mut t: std.Tape) {
-    let _ = seed
-    // 1. Round-trip random binary display list + bit-flip tamper detection
-    let dl_len = t.uint_span(1u64, 512u64)
-    let dl = Vec.with_capacity<u8>(dl_len)
-    for _ in 0..dl_len {
-        dl.push(t.pick(256u64).to_u8())
-    }
-    let resp = if t.bool() {
-        sample_v9_render_result("https://pbt.v9.test:443", dl)
-    } else {
-        sample_v9_frame_update("https://pbt.v9.test:443", dl)
-    }
-    let payload = encode_tab_resp_binary_payload(resp)?
-    assert is_tab_binary_payload(payload.view_of())
-    assert decode_tab_resp_wire(payload.view_of())? == resp
+test "pbt v9 VTB binary codec round-trips arbitrary display lists and rejects structured tamper or fuzz bytes" (seed: u64) {
+    verify.property(
+        .{ name: "v9_vtb_structured_codec", seed, trials: 80u64, shrink_replays: 64u64 },
+        |mut t| {
+            let dl_len = t.uint_span(1u64, 256u64)
+            let dl = Vec.with_capacity<u8>(dl_len)
+            for _ in 0..dl_len {
+                dl.push(t.pick(256u64).to_u8())
+            }
+            let resp = if t.bool() {
+                sample_v9_render_result("https://pbt.v9.test:443", dl)
+            } else {
+                sample_v9_frame_update("https://pbt.v9.test:443", dl)
+            }
+            let payload = match (try encode_tab_resp_binary_payload(resp)) {
+                .Ok(v) => move v
+                .Err(_) => return false
+            }
+            let rt = verify.ReachTracker.new()
+            rt.expect(.Always, "vtb_roundtrip")
+            rt.expect(.Always, "vtb_binary_marked")
+            rt.expect(.Sometimes, "vtb_truncated")
+            rt.expect(.Sometimes, "vtb_digest_bitflip")
+            rt.expect(.Sometimes, "vtb_dl_bitflip")
+            rt.expect(.Sometimes, "vtb_header_len_mismatch")
+            rt.expect(.Sometimes, "vtb_dl_len_mismatch")
+            rt.expect(.Sometimes, "vtb_trailing_bytes")
+            rt.expect(.Always, "vtb_fuzz_classified")
 
-    // Flip any byte inside the display_list + 32-byte BLAKE3 tail -> MUST fail InvalidBinary
-    let tail_span = dl_len + 32u64
-    let flip_rel = t.pick(tail_span)
-    let flip_idx = payload.len() - tail_span + flip_rel
-    let bit = (1u64 << t.pick(8u64)).to_u8()
-    let tampered = payload.clone()
-    tampered[flip_idx] = tampered[flip_idx] ^ bit
-    let tamper_res = try decode_tab_resp_wire(tampered.view_of())
-    assert tamper_res is .Err(.InvalidBinary(_))
+            let marked = is_tab_binary_payload(payload.view_of())
+            rt.always("vtb_binary_marked", marked)
+            let roundtrip_ok = match (try decode_tab_resp_wire(payload.view_of())) {
+                .Ok(got) => got == resp
+                .Err(_) => false
+            }
+            rt.always("vtb_roundtrip", roundtrip_ok)
 
-    // 2. Arbitrary fuzzed bytes (including VTB\x01-prefixed noise) never panic
-    let fuzz_len = t.uint_span(0u64, 96u64)
-    let fuzz = Vec.with_capacity<u8>(fuzz_len + 5u64)
-    if t.bool() {
-        fuzz.push(TAB_BINARY_MAGIC_0)
-        fuzz.push(TAB_BINARY_MAGIC_1)
-        fuzz.push(TAB_BINARY_MAGIC_2)
-        fuzz.push(TAB_BINARY_VERSION)
+            // Structured 1: truncate to any strict prefix preserving the VTB header magic.
+            let cut = t.uint_span(4u64, payload.len() - 1u64)
+            let truncated: Vec<u8> = Vec.with_capacity(cut)
+            for i in 0..cut { truncated.push(payload[i]) }
+            let trunc_rejected = v9_is_invalid_binary(truncated)
+            rt.sometimes("vtb_truncated", trunc_rejected)
+
+            // Structured 2: flip one bit inside the 32-byte BLAKE3 trailer.
+            let bad_digest = payload.clone()
+            let bit = (1u64 << t.pick(8u64)).to_u8()
+            let digest_idx = payload.len() - 32u64 + t.pick(32u64)
+            bad_digest[digest_idx] = bad_digest[digest_idx] ^ bit
+            let digest_rejected = v9_is_invalid_binary(bad_digest)
+            rt.sometimes("vtb_digest_bitflip", digest_rejected)
+
+            // Structured 3: flip one bit inside display_list_bin.
+            let bad_dl = payload.clone()
+            let dl_bit = (1u64 << t.pick(8u64)).to_u8()
+            let dl_off = t.pick(dl_len)
+            let dl_idx = payload.len() - 32u64 - dl_len + dl_off
+            bad_dl[dl_idx] = bad_dl[dl_idx] ^ dl_bit
+            let dl_rejected = v9_is_invalid_binary(bad_dl)
+            rt.sometimes("vtb_dl_bitflip", dl_rejected)
+
+            // Structured 4: corrupt header_len u32 BE to exceed the remaining payload.
+            let hlen = v9_read_u32_be(payload, 5u64)
+            let bad_hlen = payload.clone()
+            let oversize_hlen = (payload.len() - TAB_BINARY_MIN_BYTES + 1u64 + t.uint_span(0u64, 256u64)).to_u32()
+            v9_write_u32_be(mut bad_hlen, 5u64, oversize_hlen)
+            let hlen_rejected = v9_is_invalid_binary(bad_hlen)
+            rt.sometimes("vtb_header_len_mismatch", hlen_rejected)
+
+            // Structured 5: corrupt dl_len u32 BE by one or more bytes.
+            let dl_len_off = 9u64 + hlen
+            let bad_dlen = payload.clone()
+            let delta = 1u64 + t.uint_span(0u64, 5u64)
+            v9_write_u32_be(mut bad_dlen, dl_len_off, (dl_len + delta).to_u32())
+            let dlen_rejected = v9_is_invalid_binary(bad_dlen)
+            rt.sometimes("vtb_dl_len_mismatch", dlen_rejected)
+
+            // Structured 6: append trailing bytes after the digest trailer.
+            let trailing = payload.clone()
+            for _ in 0..t.uint_span(1u64, 4u64) {
+                trailing.push(t.uint_span(0u64, 255u64).to_u8())
+            }
+            let trailing_rejected = v9_is_invalid_binary(trailing)
+            rt.sometimes("vtb_trailing_bytes", trailing_rejected)
+
+            // Arbitrary fuzzed bytes (including VTB\x01-prefixed noise) never panic.
+            let fuzz_len = t.uint_span(0u64, 96u64)
+            let fuzz = Vec.with_capacity<u8>(fuzz_len + 5u64)
+            if t.bool() {
+                fuzz.push(TAB_BINARY_MAGIC_0)
+                fuzz.push(TAB_BINARY_MAGIC_1)
+                fuzz.push(TAB_BINARY_MAGIC_2)
+                fuzz.push(TAB_BINARY_VERSION)
+            }
+            for _ in 0..fuzz_len {
+                fuzz.push(t.pick(256u64).to_u8())
+            }
+            let fuzz_ok = match (try decode_tab_resp_wire(fuzz.view_of())) {
+                .Ok(_) => true
+                .Err(err) => !"${err}".is_empty()
+            }
+            rt.always("vtb_fuzz_classified", fuzz_ok)
+            rt.assert_all()
+            marked && roundtrip_ok && trunc_rejected && digest_rejected && dl_rejected
+                && hlen_rejected && dlen_rejected && trailing_rejected && fuzz_ok
+        },
+    )
+}
+
+priv fn v9_read_u32_be(buf: Vec<u8>, off: u64) -> u64 {
+    (buf[off].to_u64() << 24u64) | (buf[off + 1u64].to_u64() << 16u64) | (buf[off + 2u64].to_u64() << 8u64) | buf[off + 3u64].to_u64()
+}
+
+priv fn v9_write_u32_be(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v >> 24u32).to_u8()
+    buf[off + 1u64] = (v >> 16u32).to_u8()
+    buf[off + 2u64] = (v >> 8u32).to_u8()
+    buf[off + 3u64] = v.to_u8()
+}
+
+priv fn v9_is_invalid_binary(payload: Vec<u8>) -> bool {
+    match (try decode_tab_resp_wire(payload.view_of())) {
+        .Ok(_) => false
+        .Err(Error.InvalidBinary(_)) => true
+        .Err(_) => false
     }
-    for _ in 0..fuzz_len {
-        fuzz.push(t.pick(256u64).to_u8())
-    }
-    let _ = try decode_tab_resp_wire(fuzz.view_of())
 }
