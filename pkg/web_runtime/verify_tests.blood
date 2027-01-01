@@ -452,3 +452,298 @@ test "verify.breaks proves web_runtime DOM, Event, Sandbox, and TextEncoder inva
     ]
     verify.assert_all_break(checks)
 }
+
+// --- 5. Binary Blob URL Storage & Typed Boundary Adapter Tests ------------
+
+priv fn wrv_bytes_js(bytes: Vec<u8>) -> str {
+    let sb = "new Uint8Array(["
+    for i in 0..bytes.len() {
+        if i > 0u64 { sb.push(",") }
+        sb.push("${bytes[i]}")
+    }
+    sb.push("])")
+    sb
+}
+
+priv fn wrv_bytes_csv(bytes: Vec<u8>) -> str {
+    let sb = ""
+    for i in 0..bytes.len() {
+        if i > 0u64 { sb.push(",") }
+        sb.push("${bytes[i]}")
+    }
+    sb
+}
+
+priv fn wrv_lossy_csv(bytes: Vec<u8>) -> str {
+    let lossy = std.text.from_utf8_lossy(bytes)
+    wrv_bytes_csv(std.bytes.of_str(lossy))
+}
+
+priv fn wrv_blob_roundtrip_once(
+    mut rt: WebRuntime,
+    mut dom: web_html.Arena,
+    bytes: Vec<u8>,
+    mime: str,
+) -> Option<str> {
+    let js_bytes = wrv_bytes_js(bytes)
+    let mq = wrv_js_quote(mime)
+    let script = "globalThis.__wrv_blob_rt = ''; (async () => { const bytes = $js_bytes; const b = new Blob([bytes], { type: $mq }); const u = URL.createObjectURL(b); const res = await fetch(u); const ab = await res.arrayBuffer(); const out = new Uint8Array(ab); const ct = res.headers.get('Content-Type'); globalThis.__wrv_blob_rt = Array.from(out).join(',') + '|' + (ct === null ? '' : ct); })();"
+    match (try rt.eval(script, mut dom)) {
+        .Ok(_) => {},
+        .Err(_) => return .None,
+    }
+    match (try rt.drain_microtasks(mut dom, true)) {
+        .Ok(_) => {},
+        .Err(_) => return .None,
+    }
+    match (try rt.eval("globalThis.__wrv_blob_rt", mut dom)) {
+        .Ok(v) => .Some(v.to_display(rt.vm.heap)),
+        .Err(_) => .None,
+    }
+}
+
+test "regression: binary Blob URL create/fetch round-trip preserves non-UTF-8 bytes and MIME" {
+    let dom = web_html.parse_html("<!doctype html><html><body></body></html>")
+    let rt = WebRuntime.new()
+    let raw: [u8; 4] = [0x80u8, 0xFFu8, 0x00u8, 0xFEu8]
+    let bytes: Vec<u8> = []
+    for b in raw { bytes.push(b) }
+    let got = wrv_blob_roundtrip_once(mut rt, mut dom, bytes, "application/octet-stream")
+    assert got == .Some("128,255,0,254|application/octet-stream")
+}
+
+test "verify.property: binary BlobStore and Blob URL round-trip non-UTF-8 payloads" {
+    let reach = verify.ReachTracker.new()
+    let sites: [str; 5] = ["blob_store_empty", "blob_store_nonempty", "blob_bytes_high_bit", "blob_url_roundtrip", "blob_url_mime"]
+    for name in sites { reach.expect(.Sometimes, name) }
+    let dom = web_html.parse_html("<!doctype html><html><body></body></html>")
+    let rt = WebRuntime.new()
+    verify.property(.{ name: "web_runtime_blob_binary_roundtrip", seed: 5104u64, trials: 10u64, shrink_replays: 4u64 }) { mut t =>
+        let n = t.uint_span(1u64, 12u64)
+        let bytes: Vec<u8> = Vec.with_capacity(n)
+        let has_high = false
+        for i in 0..n {
+            let b = if i == 0u64 { 0x80u8 | (t.uint_span(0u64, 127u64).to_u8()) } else { t.pick(256u64).to_u8() }
+            if b >= 0x80u8 { has_high = true }
+            bytes.push(b)
+        }
+        let mime = match t.pick(3u64) {
+            0u64 => "",
+            1u64 => "application/octet-stream",
+            _ => "image/png",
+        }
+        let store = BlobStore.empty()
+        let _ = reach.sometimes("blob_store_empty", store.is_empty())
+        let url = "blob:http://localhost/prop-${t.uint_span(1u64, 999999u64)}"
+        store.put(url, bytes.clone(), mime)
+        let entry_opt = store.get(url)
+        let entry = entry_opt ?? BlobEntry {}
+        if entry.bytes != bytes || entry.mime != mime { return false }
+        let _ = reach.sometimes("blob_store_nonempty", !store.is_empty())
+        let _ = reach.sometimes("blob_bytes_high_bit", has_high)
+        store.remove(url)
+        if !store.is_empty() { return false }
+        let got = wrv_blob_roundtrip_once(mut rt, mut dom, bytes.clone(), mime.clone())
+        let expected = "${wrv_bytes_csv(bytes)}|$mime"
+        if got != .Some(expected) { t.show("got", got); return false }
+        let _ = reach.sometimes("blob_url_roundtrip", true)
+        let _ = reach.sometimes("blob_url_mime", !mime.is_empty())
+        true
+    }
+    reach.assert_all()
+}
+
+test "regression: typed boundary adapters accept valid Fetch/Crypto/IDB/Canvas inputs and reject malformed ones" {
+    let req = FetchRequest.parse("post", "https://example.org/api?x=1", [("Content-Type", "text/plain"), ("X-Trace", "abc")], [1u8, 2u8, 255u8])?
+    assert req.method() == "POST"
+    assert req.url() == "https://example.org/api?x=1"
+    assert req.header("content-type") == .Some("text/plain")
+    assert req.body_len() == 3u64
+    assert req.body()[2] == 255u8
+    assert (try FetchRequest.parse("GET", "not a url", [], [])).is_err()
+    assert (try FetchRequest.parse("BAD METHOD", "https://example.org/", [], [])).is_err()
+    assert (try FetchRequest.parse("GET", "https://example.org/", [("Bad Header", "x")], [])).is_err()
+    assert (try FetchRequest.parse("GET", "https://example.org/", [("X-Inject", "a\r\nb")], [])).is_err()
+
+    let aes = CryptoAlgorithm.parse("aes-gcm", "", "", .Some(256u64))?
+    assert aes.name() == "AES-GCM"
+    assert aes.length_bits() == .Some(256u64)
+    let hmac = CryptoAlgorithm.parse("HMAC", "sha-256", "", .Some(256u64))?
+    assert hmac.name() == "HMAC"
+    assert hmac.hash_name() == .Some("SHA-256")
+    let ec = CryptoAlgorithm.parse("ecdsa", "", "P-256", .None)?
+    assert ec.curve_name() == .Some("P-256")
+    assert (try CryptoAlgorithm.parse_name("no-such-alg")).is_err()
+    assert (try CryptoAlgorithm.parse("HMAC", "", "", .Some(128u64))).is_err()
+    assert (try CryptoAlgorithm.parse("AES-GCM", "", "", .Some(512u64))).is_err()
+    assert (try CryptoAlgorithm.parse("ECDSA", "", "", .None)).is_err()
+
+    let key = CryptoKeyData.parse("secret", true, aes, ["encrypt", "decrypt"], [1u8, 2u8], [], 256u64)?
+    assert key.kind() == CryptoKeyKind.Secret
+    assert key.extractable()
+    assert key.algorithm().name() == "AES-GCM"
+    assert key.raw().len() == 2u64
+    assert key.usages().len() == 2u64
+    assert (try CryptoKeyData.parse("bogus", true, aes, [], [], [], 0u64)).is_err()
+    assert (try CryptoKeyData.parse("secret", true, aes, ["sign", "sign"], [], [], 0u64)).is_err()
+    assert (try CryptoKeyData.parse("secret", true, aes, ["bogus"], [], [], 0u64)).is_err()
+
+    let k = IdbValidKey.parse(IdbKey.Number(42.0))?
+    assert k.is_number()
+    assert (try IdbValidKey.parse(IdbKey.Number(std.f64.NAN))).is_err()
+    assert (try IdbValidKey.parse(IdbKey.Array([IdbKey.Str("a"), IdbKey.Date(std.f64.NAN)]))).is_err()
+    let range = IdbKeyRange.parse(.Some(IdbKey.Number(10.0)), .Some(IdbKey.Number(20.0)), .Closed, .Open)?
+    let legacy = range.to_legacy()
+    assert !legacy.lower_open && legacy.upper_open
+    assert (try IdbKeyRange.parse(.Some(IdbKey.Number(20.0)), .Some(IdbKey.Number(10.0)), .Closed, .Closed)).is_err()
+    assert (try IdbKeyRange.parse(.Some(IdbKey.Number(10.0)), .Some(IdbKey.Number(10.0)), .Open, .Closed)).is_err()
+
+    let color = CanvasColor.parse("#ff0080")?
+    assert color.red() == 255u8 && color.green() == 0u8 && color.blue() == 128u8 && color.alpha() == 255u8
+    assert (try CanvasColor.parse("not-a-color")).is_err()
+    assert CanvasPaint.solid(color).solid_color() == .Some(color)
+    assert CanvasPaint.gradient().solid_color().is_none()
+    assert (try CanvasPaint.parse("pattern")).is_err()
+    let st = Canvas2DState.parse(0.5, 2.0, 1.0, 0.0, 0.0, 1.0, 10.0, 20.0, "source-over")?
+    assert st.global_alpha() == 0.5
+    assert st.transform().a() == 1.0 && st.transform().e() == 10.0
+    assert st.composite() == "source-over"
+    assert (try Canvas2DState.parse(1.5, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, "source-over")).is_err()
+    assert (try Canvas2DState.parse(1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, "source-over")).is_err()
+    assert (try Canvas2DState.parse(1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, "bogus")).is_err()
+    let typed_cmd = Canvas2DCommand.parse(CanvasCmd.FillRect { x: 1.0, y: 2.0, w: 3.0, h: 4.0, color: "#112233" })?
+    match typed_cmd {
+        .FillRect { x, y, color, .. } => {
+            assert x == 1.0 && y == 2.0
+            assert color.red() == 0x11u8 && color.green() == 0x22u8 && color.blue() == 0x33u8
+        }
+        _ => assert false,
+    }
+    assert (try Canvas2DCommand.parse(CanvasCmd.FillRect { x: std.f64.NAN.to_f32(), y: 0.0, w: 1.0, h: 1.0, color: "#000000" })).is_err()
+    assert (try Canvas2DCommand.parse(CanvasCmd.FillRect { x: 0.0, y: 0.0, w: -1.0, h: 1.0, color: "#000000" })).is_err()
+    assert (try Canvas2DCommand.parse(CanvasCmd.FillRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0, color: "nope" })).is_err()
+}
+
+test "verify.property: Fetch/Crypto/IDB/Canvas typed boundary parsers preserve invariants" {
+    let reach = verify.ReachTracker.new()
+    let sites: [str; 8] = ["fetch_ok", "fetch_reject", "crypto_ok", "crypto_reject", "idb_ok", "idb_reject", "canvas_ok", "canvas_reject"]
+    for name in sites { reach.expect(.Sometimes, name) }
+    verify.property(.{ name: "web_runtime_boundary_adapters", seed: 5105u64, trials: 40u64, shrink_replays: 8u64 }) { mut t =>
+        let token = wrv_gen_token(mut t, 6u64)
+        let n = t.int_span(0, 1000).to_f64()
+        let fetch_ok = match (try FetchRequest.parse("post", "https://example.org/$token", [("X-Token", token.clone())], [])) {
+            .Ok(r) => r.method() == "POST" && r.header("x-token") == .Some(token.clone()),
+            .Err(_) => false,
+        }
+        if !fetch_ok { return false }
+        let _ = reach.sometimes("fetch_ok", true)
+        let fetch_bad = match (try FetchRequest.parse("POST", "https://example.org/$token", [("Bad Header", token.clone())], [])) {
+            .Ok(_) => false,
+            .Err(_) => true,
+        }
+        if !fetch_bad { return false }
+        let _ = reach.sometimes("fetch_reject", true)
+
+        let bits = 128u64 + t.pick(3u64) * 64u64
+        let crypto_ok = match (try CryptoAlgorithm.parse("aes-gcm", "", "", .Some(bits))) {
+            .Ok(alg) => match (try CryptoKeyData.parse("secret", true, alg, ["encrypt"], [], [], bits)) {
+                .Ok(k) => k.kind() == CryptoKeyKind.Secret && k.bit_len() == bits && k.usages().len() == 1u64,
+                .Err(_) => false,
+            },
+            .Err(_) => false,
+        }
+        if !crypto_ok { return false }
+        let _ = reach.sometimes("crypto_ok", true)
+        let crypto_bad = match (try CryptoAlgorithm.parse("aes-gcm", "", "", .Some(bits + 8u64))) {
+            .Ok(_) => false,
+            .Err(_) => true,
+        }
+        if !crypto_bad { return false }
+        let _ = reach.sometimes("crypto_reject", true)
+
+        let lo = n * 2.0
+        let hi = lo + 1.0
+        let idb_ok = match (try IdbKeyRange.parse(.Some(IdbKey.Number(lo)), .Some(IdbKey.Number(hi)), .Closed, .Open)) {
+            .Ok(r) => !r.lower_open() && r.upper_open(),
+            .Err(_) => false,
+        }
+        if !idb_ok { return false }
+        let _ = reach.sometimes("idb_ok", true)
+        let idb_bad = match (try IdbKeyRange.parse(.Some(IdbKey.Number(hi)), .Some(IdbKey.Number(lo)), .Closed, .Closed)) {
+            .Ok(_) => false,
+            .Err(_) => true,
+        }
+        if !idb_bad { return false }
+        let _ = reach.sometimes("idb_reject", true)
+
+        let hexes: [str; 4] = ["#ff0000", "#00ff00", "#0000ff", "#112233"]
+        let want_r: [u8; 4] = [255u8, 0u8, 0u8, 17u8]
+        let want_g: [u8; 4] = [0u8, 255u8, 0u8, 34u8]
+        let idx = t.pick(4u64)
+        let canvas_ok = match (try CanvasColor.parse(hexes[idx])) {
+            .Ok(c) => c.red() == want_r[idx] && c.green() == want_g[idx] && CanvasPaint.solid(c).solid_color() == .Some(c),
+            .Err(_) => false,
+        }
+        if !canvas_ok { return false }
+        let _ = reach.sometimes("canvas_ok", true)
+        let canvas_bad = match (try Canvas2DCommand.parse(CanvasCmd.FillRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0, color: "not-a-color" })) {
+            .Ok(_) => false,
+            .Err(_) => true,
+        }
+        if !canvas_bad { return false }
+        let _ = reach.sometimes("canvas_reject", true)
+        true
+    }
+    reach.assert_all()
+}
+
+@derive(Copy, Eq)
+priv enum BoundaryMutant {
+    Sound
+    CorruptBlobByte
+    AcceptInvalidFetch
+}
+
+priv fn wrv_check_blob_binary_mutant(mutant: BoundaryMutant) -> verify.Proof<()> {
+    let dom = web_html.parse_html("<!doctype html><html><body></body></html>")
+    let rt = WebRuntime.new()
+    verify.check(.{ name: "wrv_mut_blob_binary", seed: 5114u64, trials: 4u64, shrink_replays: 2u64 }) { mut t =>
+        let bytes: Vec<u8> = [0x80u8, 0xFFu8]
+        bytes.push(t.pick(256u64).to_u8())
+        bytes.push(0xFEu8)
+        let mime = "application/octet-stream"
+        let got = wrv_blob_roundtrip_once(mut rt, mut dom, bytes.clone(), mime)
+        let expected = if mutant is .CorruptBlobByte {
+            "${wrv_lossy_csv(bytes)}|$mime"
+        } else {
+            "${wrv_bytes_csv(bytes)}|$mime"
+        }
+        got == .Some(expected)
+    }
+}
+
+priv fn wrv_check_boundary_mutant(mutant: BoundaryMutant) -> verify.Proof<()> {
+    verify.check(.{ name: "wrv_mut_boundary_parser", seed: 5115u64, trials: 6u64, shrink_replays: 2u64 }) { mut t =>
+        let token = wrv_gen_token(mut t, 4u64)
+        let rejected = match (try FetchRequest.parse("GET", "https://example.org/$token", [("Bad Header", token.clone())], [])) {
+            .Ok(_) => false,
+            .Err(_) => true,
+        }
+        let rejected_ok = if mutant is .AcceptInvalidFetch { false } else { rejected }
+        let accepted = match (try FetchRequest.parse("get", "https://example.org/$token", [("X-A", token.clone())], [])) {
+            .Ok(r) => r.method() == "GET" && r.header("x-a") == .Some(token.clone()),
+            .Err(_) => false,
+        }
+        accepted && rejected_ok
+    }
+}
+
+test "verify.breaks proves binary Blob URL and typed boundary parser invariants catch injected faults" {
+    wrv_check_blob_binary_mutant(.Sound).assert_ok()
+    wrv_check_boundary_mutant(.Sound).assert_ok()
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("wrv_corrupt_blob_byte", wrv_check_blob_binary_mutant(.CorruptBlobByte), .{}),
+        verify.breaks("wrv_accept_invalid_fetch", wrv_check_boundary_mutant(.AcceptInvalidFetch), .{}),
+    ]
+    verify.assert_all_break(checks)
+}
