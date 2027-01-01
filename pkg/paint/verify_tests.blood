@@ -270,25 +270,37 @@ priv fn vp_display_lists_equal(a: DisplayList, b: DisplayList) -> bool {
 
 // --- 1. DisplayList Binary Codec Round-Trip & Corruption Fuzzing ------------
 
-test "verify paint display_list_codec lossless round-trip across all Op variants" {
-    verify.property(name: "paint_codec_roundtrip", seed: 4101u64, trials: 180u64) { mut t =>
-        let dl = vp_gen_display_list(mut t)
-        let encoded = dl.to_binary()
-        if encoded.len() < 8u64 { return false }
-        if encoded[0u64] != DISPLAY_LIST_BINARY_MAGIC[0]
-            || encoded[1u64] != DISPLAY_LIST_BINARY_MAGIC[1]
-            || encoded[2u64] != DISPLAY_LIST_BINARY_MAGIC[2]
-            || encoded[3u64] != DISPLAY_LIST_BINARY_MAGIC[3] {
-            return false
-        }
-        let decoded = match (try DisplayList.from_binary(encoded.view_of())) {
-            .Ok(v) => move v
-            .Err(_) => return false
-        }
-        if !vp_display_lists_equal(dl, decoded) { return false }
-        let re_encoded = decoded.to_binary()
-        re_encoded == encoded
+priv fn vp_codec_roundtrip_trial(mut t: std.Tape) -> bool {
+    let dl = vp_gen_display_list(mut t)
+    let encoded = dl.to_binary()
+    if encoded.len() < 8u64 { return false }
+    if encoded[0u64] != DISPLAY_LIST_BINARY_MAGIC[0]
+        || encoded[1u64] != DISPLAY_LIST_BINARY_MAGIC[1]
+        || encoded[2u64] != DISPLAY_LIST_BINARY_MAGIC[2]
+        || encoded[3u64] != DISPLAY_LIST_BINARY_MAGIC[3] {
+        return false
     }
+    let decoded = match (try DisplayList.from_binary(encoded.view_of())) {
+        .Ok(v) => move v
+        .Err(_) => return false
+    }
+    if !vp_display_lists_equal(dl, decoded) { return false }
+    let re_encoded = decoded.to_binary()
+    re_encoded == encoded
+}
+
+test "verify paint display_list_codec lossless round-trip across all Op variants" {
+    verify.property(name: "paint_codec_roundtrip", seed: 4101u64, trials: 180u64, shrink_replays: 64u64) { mut t =>
+        vp_codec_roundtrip_trial(mut t)
+    }
+}
+
+@tag("pbt")
+test "pbt paint verify display_list codec round-trip seeded" (seed: u64) {
+    verify.property(
+        .{ name: "paint_codec_roundtrip", seed, trials: 60u64, shrink_replays: 64u64 },
+        { mut t => vp_codec_roundtrip_trial(mut t) },
+    )
 }
 
 priv fn vp_mutate_encoded(mut t: std.Tape, src: Vec<u8>) -> Vec<u8> {
@@ -522,25 +534,29 @@ priv fn vp_gen_spatial_query(mut t: std.Tape) -> SpatialQueryInput {
     SpatialQueryInput { min_x, min_y, max_x, max_y, scale, scene_ops, dl: move dl }
 }
 
+priv fn vp_cull_fast(q: SpatialQueryInput) -> Vec<u32> {
+    let idx = DisplayListSpatialIndex.new()
+    idx.rebuild(q.dl, 1u64, q.scale)
+    let got: Vec<u32> = []
+    idx.cull_ops_in_rect(q.min_x, q.min_y, q.max_x, q.max_y, mut got)
+    got.sort()
+    got
+}
+
+priv fn vp_cull_brute(q: SpatialQueryInput) -> Vec<u32> {
+    let idx = DisplayListSpatialIndex.new()
+    idx.rebuild(q.dl, 1u64, q.scale)
+    let expected = vp_brute_force_cull(idx, q.min_x, q.min_y, q.max_x, q.max_y)
+    expected.sort()
+    expected
+}
+
 test "verify paint DisplayListSpatialIndex.cull_ops_in_rect matches brute-force scan" {
     verify.compare<SpatialQueryInput, Vec<u32>>(
-        .{ name: "paint_spatial_cull_parity", seed: 4103u64, trials: 180u64 },
+        .{ name: "paint_spatial_cull_parity", seed: 4103u64, trials: 180u64, shrink_replays: 64u64 },
         { mut t => vp_gen_spatial_query(mut t) },
-        { q =>
-            let idx = DisplayListSpatialIndex.new()
-            idx.rebuild(q.dl, 1u64, q.scale)
-            let got: Vec<u32> = []
-            idx.cull_ops_in_rect(q.min_x, q.min_y, q.max_x, q.max_y, mut got)
-            got.sort()
-            got
-        },
-        { q =>
-            let idx = DisplayListSpatialIndex.new()
-            idx.rebuild(q.dl, 1u64, q.scale)
-            let expected = vp_brute_force_cull(idx, q.min_x, q.min_y, q.max_x, q.max_y)
-            expected.sort()
-            expected
-        },
+        { q => vp_cull_fast(q) },
+        { q => vp_cull_brute(q) },
     )
 }
 
@@ -641,6 +657,7 @@ priv fn vp_run_tile_cache_step(
     let damage: Vec<DamageRect> = []
     let expect_full_repaint = !warm
     let expect_zero_repaint = false
+    let resize_applied = false
 
     if action == 0u64 {
         // Steady-state unchanged render
@@ -660,10 +677,8 @@ priv fn vp_run_tile_cache_step(
         // Resize tile cache
         let nw = (t.uint_span(1u64, 3u64) * 64u64).to_u32()
         let nh = (t.uint_span(1u64, 3u64) * 64u64).to_u32()
-        if nw != cache.width || nh != cache.height {
-            expect_full_repaint = true
-            let _ = rt.sometimes("tile_cache_resize", true)
-        }
+        resize_applied = nw != cache.width || nh != cache.height
+        if resize_applied { expect_full_repaint = true }
         cache.resize(nw, nh)
         dl.viewport_width = nw.to_f32()
         dl.content_height = nh.to_f32()
@@ -671,11 +686,13 @@ priv fn vp_run_tile_cache_step(
         // Full invalidation
         cache.invalidate_all()
         expect_full_repaint = true
-        let _ = rt.sometimes("tile_cache_invalidate_all", true)
     }
+    let _ = rt.sometimes("tile_cache_resize", resize_applied)
+    let _ = rt.sometimes("tile_cache_invalidate_all", action == 4u64)
 
     let res = rasterize_incremental_with_damage(mut cache, dl, damage.view_of())
     let st = res.stats
+    let _ = rt.always("tile_cache_stats_sum", st.tiles_reused + st.tiles_repainted == st.total_tiles)
     if st.tiles_reused + st.tiles_repainted != st.total_tiles {
         return verify.Check.fail("tile_stats", .Custom("tile_count_sum"), "reused + repainted != total")
     }
@@ -689,6 +706,7 @@ priv fn vp_run_tile_cache_step(
     let _ = rt.sometimes("tile_cache_partial_repaint", st.tiles_reused > 0u64 && st.tiles_repainted > 0u64)
 
     let oracle = rasterize_display_list(dl, cache.width, cache.height)
+    let _ = rt.always("tile_cache_framebuffer_parity", cache.framebuffer.rgba == oracle.rgba)
     if cache.framebuffer.rgba != oracle.rgba {
         return verify.Check.fail("tile_pixels", .Custom("stale_tile"), "incremental framebuffer diverged from full raster")
     }
@@ -698,9 +716,15 @@ priv fn vp_run_tile_cache_step(
 
 test "verify paint TileCache state-machine resize, dirty-rect, invalidation, and zero stale tiles" {
     let reach = verify.ReachTracker.new()
+    reach.expect(.Always, "tile_cache_stats_sum")
+    reach.expect(.Always, "tile_cache_framebuffer_parity")
+    reach.expect(.Sometimes, "tile_cache_resize")
+    reach.expect(.Sometimes, "tile_cache_invalidate_all")
+    reach.expect(.Sometimes, "tile_cache_100pct_hit")
+    reach.expect(.Sometimes, "tile_cache_partial_repaint")
     let proof = verify.simulate_with(
         "paint_tile_cache_sm",
-        .{ seed: 4105u64, trials: 40u64, max_steps: 12u64, shrink_replays: 64u64 },
+        .{ seed: 4105u64, trials: 64u64, max_steps: 16u64, shrink_replays: 96u64 },
         mut reach,
     ) { mut t, mut rt =>
         let cache = TileCache.new(128u32, 128u32)
@@ -766,20 +790,25 @@ priv fn vp_run_viewport_step(
     let damage: Vec<DamageRect> = []
     let expect_zero_repaint = false
     let expect_full_repaint = !st.warm
+    let scroll_moved = false
+    let scroll_crossed_tile_row = false
+    let resize_applied = false
 
     if action == 0u64 {
         expect_zero_repaint = st.warm
     } else if action == 1u64 {
         // Scroll delta (forward or backward across tile rows)
         let dy = t.int_span(-96, 128).to_i32()
+        let prev_y = st.scroll_y
         let next_y = st.scroll_y + dy
         st.scroll_y = if next_y < 0 { 0 } else if next_y > 512 { 512 } else { next_y }
-        let _ = rt.sometimes("vp_scroll", true)
+        scroll_moved = st.scroll_y != prev_y
+        let tile = TILE_SIZE.to_i32()
+        scroll_crossed_tile_row = (st.scroll_y / tile) != (prev_y / tile)
     } else if action == 2u64 {
         // Mutate document + bump rev
         vp_mutate_scene_op(mut t, mut dl)
         st.rev += 1u64
-        let _ = rt.sometimes("vp_mutate_doc", true)
     } else if action == 3u64 {
         // Explicit doc damage rect
         damage.push(DamageRect { x: 0, y: st.scroll_y, width: 64, height: 64 })
@@ -787,22 +816,25 @@ priv fn vp_run_viewport_step(
         // Resize viewport
         let nw = (t.uint_span(1u64, 3u64) * 64u64).to_u32()
         let nh = (t.uint_span(1u64, 3u64) * 64u64).to_u32()
-        if nw != st.vp_w || nh != st.vp_h {
-            expect_full_repaint = true
-            let _ = rt.sometimes("vp_resize", true)
-        }
+        resize_applied = nw != st.vp_w || nh != st.vp_h
+        if resize_applied { expect_full_repaint = true }
         st.vp_w = nw
         st.vp_h = nh
         cache.resize(nw, nh)
     } else {
         cache.invalidate_all()
         expect_full_repaint = true
-        let _ = rt.sometimes("vp_invalidate", true)
     }
+    let _ = rt.sometimes("vp_scroll", scroll_moved)
+    let _ = rt.sometimes("vp_scroll_crosses_tile_row", scroll_crossed_tile_row)
+    let _ = rt.sometimes("vp_mutate_doc", action == 2u64)
+    let _ = rt.sometimes("vp_resize", resize_applied)
+    let _ = rt.sometimes("vp_invalidate", action == 5u64)
 
     let res = cache.render_viewport(
         dl, st.rev, st.scroll_x, st.scroll_y, st.vp_w, st.vp_h, 1.0, damage.view_of(),
     )
+    let _ = rt.always("vp_stats_sum", res.stats.tiles_reused + res.stats.tiles_repainted == res.stats.total_tiles)
     if res.stats.tiles_reused + res.stats.tiles_repainted != res.stats.total_tiles {
         return verify.Check.fail("vp_stats", .Custom("tile_sum"), "viewport reused + repainted != total")
     }
@@ -817,6 +849,7 @@ priv fn vp_run_viewport_step(
     // Oracle: fresh ViewportTileCache rendering the exact same (dl, scroll, vp)
     let fresh = ViewportTileCache.new(st.vp_w, st.vp_h)
     let _ = fresh.render_viewport(dl, st.rev, st.scroll_x, st.scroll_y, st.vp_w, st.vp_h, 1.0, [])
+    let _ = rt.always("vp_oracle_parity", cache.framebuffer.rgba == fresh.framebuffer.rgba)
     if cache.framebuffer.rgba != fresh.framebuffer.rgba {
         return verify.Check.fail("vp_pixels", .Custom("stale_viewport_tile"), "ViewportTileCache diverged from fresh render")
     }
@@ -826,9 +859,17 @@ priv fn vp_run_viewport_step(
 
 test "verify paint ViewportTileCache state-machine scroll, resize, dirty-rect, and zero stale tiles" {
     let reach = verify.ReachTracker.new()
+    reach.expect(.Always, "vp_stats_sum")
+    reach.expect(.Always, "vp_oracle_parity")
+    reach.expect(.Sometimes, "vp_scroll")
+    reach.expect(.Sometimes, "vp_scroll_crosses_tile_row")
+    reach.expect(.Sometimes, "vp_mutate_doc")
+    reach.expect(.Sometimes, "vp_resize")
+    reach.expect(.Sometimes, "vp_invalidate")
+    reach.expect(.Sometimes, "vp_100pct_hit")
     let proof = verify.simulate_with(
         "paint_viewport_tile_cache_sm",
-        .{ seed: 4106u64, trials: 35u64, max_steps: 12u64, shrink_replays: 64u64 },
+        .{ seed: 4106u64, trials: 64u64, max_steps: 18u64, shrink_replays: 96u64 },
         mut reach,
     ) { mut t, mut rt =>
         let cache = ViewportTileCache.new(128u32, 128u32)

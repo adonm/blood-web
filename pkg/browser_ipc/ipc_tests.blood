@@ -228,10 +228,21 @@ test "verify base64 decode never traps on arbitrary inputs" {
             1 => t.utf8(128)
             _ => gen_b64_like_str(mut t)
         }
-        match try decode_base64(input) {
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "base64_decode_classified")
+        rt.expect(.Sometimes, "base64_invalid_rejected")
+        let classified = match try decode_base64(input) {
             .Ok(_) | .Err(.InvalidBase64(_)) => true
             .Err(_) => false
         }
+        rt.always("base64_decode_classified", classified)
+        let invalid_rejected = match try decode_base64("not valid base64 !!!") {
+            .Err(.InvalidBase64(_)) => true
+            _ => false
+        }
+        rt.sometimes("base64_invalid_rejected", invalid_rejected)
+        rt.assert_all()
+        classified && invalid_rejected
     }
 }
 
@@ -251,12 +262,28 @@ test "verify encode_frame and FrameBuffer reassemble arbitrary frames across ran
         let decoded: Vec<Vec<u8>> = []
         let pos: u64 = 0
         let empty_chunks: u64 = 0
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "frame_payloads_exact")
+        rt.expect(.Always, "frame_buffered_drained")
+        if !wire.is_empty() { rt.expect(.Sometimes, "frame_chunk_boundary_split") }
+        rt.expect(.Sometimes, "frame_empty_chunk_pushed")
+        fb.push_bytes([])
+        let empty_len = fb.buffered_len()
+        rt.sometimes("frame_empty_chunk_pushed", empty_len == 0u64)
+        let first_chunk = true
         while pos < wire.len() {
-            let step = t.uint_span(0, 32)
-            let adv = if step == 0 && empty_chunks < 8 { empty_chunks += 1; 0u64 } else { std.num.max(step, 1u64) }
+            let adv = if first_chunk {
+                first_chunk = false
+                1u64
+            } else {
+                let step = t.uint_span(0, 32)
+                if step == 0 && empty_chunks < 8 { empty_chunks += 1; 0u64 } else { std.num.max(step, 1u64) }
+            }
             let end = std.num.min(pos + adv, wire.len())
             fb.push_bytes(wire.slice(pos, end).view_of())
             pos = end
+            let split = pos < wire.len()
+            if !wire.is_empty() { let _ = rt.sometimes("frame_chunk_boundary_split", split) }
             loop {
                 match try fb.next_frame() {
                     .Ok(.Some(frame)) => decoded.push(move frame)
@@ -265,40 +292,61 @@ test "verify encode_frame and FrameBuffer reassemble arbitrary frames across ran
                 }
             }
         }
-        fb.buffered_len() == 0 && decoded == payloads
+        let drained = fb.buffered_len() == 0
+        rt.always("frame_buffered_drained", drained)
+        let complete = decoded == payloads
+        rt.always("frame_payloads_exact", complete)
+        rt.assert_all()
+        drained && complete
     }
 }
 
 test "verify FrameBuffer never traps on arbitrary random byte chunks" {
     verify.property(name: "ipc_framebuffer_fuzz", seed: 1304, trials: 300) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "fb_fuzz_classified")
+        rt.expect(.Sometimes, "fb_oversize_rejected")
+        let oversize_probe = FrameBuffer.new()
+        oversize_probe.push_bytes([255u8, 0u8, 0u8, 0u8, 1u8])
+        let oversize_rejected = match try oversize_probe.next_frame() {
+            .Err(.FrameTooLarge(_)) => true
+            _ => false
+        }
+        rt.sometimes("fb_oversize_rejected", oversize_rejected)
         let fb = FrameBuffer.new()
-        if t.pick(2) == 0 {
+        let classified = if t.pick(2) == 0 {
+            let ok = true
             for _ in 0..t.uint_span(1, 16) {
                 fb.push_bytes(t.bytes(64).view_of())
-                if !drain_fb_allowing_oversize(mut fb) { return false }
+                if !drain_fb_allowing_oversize(mut fb) { ok = false; break }
             }
-            return true
+            ok
+        } else {
+            let stream = std.bytes.Bytes.with_capacity(128)
+            let header_len: u32 = match t.pick(6) {
+                0 => 0u32
+                1 => t.uint_span(1, 32).to_u32()
+                2 => MAX_FRAME_BYTES.to_u32()
+                3 => (MAX_FRAME_BYTES + 1).to_u32()
+                4 => 0xFFFF_FFFFu32
+                _ => t.draw<u32>()
+            }
+            stream.push_u32_be(header_len)
+            stream.push_bytes(t.bytes(64).view_of())
+            let wire = std.bytes.Bytes.into_vec(move stream)
+            let pos: u64 = 0
+            let ok = true
+            while pos < wire.len() {
+                let end = std.num.min(pos + t.uint_span(1, 16), wire.len())
+                fb.push_bytes(wire.slice(pos, end).view_of())
+                if !drain_fb_allowing_oversize(mut fb) { ok = false; break }
+                pos = end
+            }
+            ok
         }
-        let stream = std.bytes.Bytes.with_capacity(128)
-        let header_len: u32 = match t.pick(6) {
-            0 => 0u32
-            1 => t.uint_span(1, 32).to_u32()
-            2 => MAX_FRAME_BYTES.to_u32()
-            3 => (MAX_FRAME_BYTES + 1).to_u32()
-            4 => 0xFFFF_FFFFu32
-            _ => t.draw<u32>()
-        }
-        stream.push_u32_be(header_len)
-        stream.push_bytes(t.bytes(64).view_of())
-        let wire = std.bytes.Bytes.into_vec(move stream)
-        let pos: u64 = 0
-        while pos < wire.len() {
-            let end = std.num.min(pos + t.uint_span(1, 16), wire.len())
-            fb.push_bytes(wire.slice(pos, end).view_of())
-            if !drain_fb_allowing_oversize(mut fb) { return false }
-            pos = end
-        }
-        true
+        rt.always("fb_fuzz_classified", classified)
+        rt.assert_all()
+        classified && oversize_rejected
     }
 }
 
@@ -340,6 +388,30 @@ test "verify JSON IPC frame roundtrip and decode_json_payload robustness" {
     }
 }
 
+test "verify decode_tab_resp_wire never traps on arbitrary bytes" {
+    verify.property(name: "ipc_tab_resp_wire_fuzz", seed: 1307, trials: 200) { mut t =>
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "tab_resp_wire_classified")
+        let len = t.uint_span(0, 128)
+        let buf = Vec.with_capacity<u8>(len + 10)
+        if t.bool() {
+            buf.push(TAB_BINARY_MAGIC_0)
+            buf.push(TAB_BINARY_MAGIC_1)
+            buf.push(TAB_BINARY_MAGIC_2)
+            let ver = if t.pick(6) == 0 { t.uint_span(0, 255).to_u8() } else { TAB_BINARY_VERSION }
+            buf.push(ver)
+            if t.bool() { buf.push(if t.bool() { TAB_BINARY_TAG_RENDER_RESULT } else { TAB_BINARY_TAG_FRAME_UPDATE }) }
+        }
+        for _ in 0..len { buf.push(t.pick(256).to_u8()) }
+        let classified = match (try decode_tab_resp_wire(buf.view_of())) {
+            .Ok(_) => true
+            .Err(err) => !"${err}".is_empty()
+        }
+        rt.always("tab_resp_wire_classified", classified)
+        rt.assert_all()
+        classified
+    }
+}
 test "verify site_key_for_url reflexivity, symmetry, and strict origin separation" {
     verify.property(name: "ipc_site_isolation", seed: 1306, trials: 300) { mut t =>
         let scheme1 = if t.bool() { "https" } else { "http" }
