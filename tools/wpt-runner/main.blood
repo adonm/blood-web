@@ -11,7 +11,7 @@ priv fn virtual_base64_json() -> str {
 }
 
 priv fn usage_text() -> str {
-    "wpt_runner CLI:\n  --dump [text|json] [--wpt-root <dir>] [--doc-url <url>] <file>\n  --paint [--light] <file>\n  --reftest [--wpt-root <dir>] [--max-diff <n>] [--max-pixels <n>] <test> <ref> [match|mismatch]\n  --crashtest [--wpt-root <dir>] <file>\n  --stage <parse|style|layout|paint> <file>\n  --js-file <file...> [--js-prelude <path>] [--max-instructions <n>]"
+    "wpt_runner CLI:\n  --dump [text|json] [--wpt-root <dir>] [--doc-url <url>] [--http-base <url>] <file>\n  --paint [--light] <file>\n  --reftest [--wpt-root <dir>] [--max-diff <n>] [--max-pixels <n>] <test> <ref> [match|mismatch]\n  --crashtest [--wpt-root <dir>] <file>\n  --stage <parse|style|layout|paint> <file>\n  --js-file <file...> [--js-prelude <path>] [--max-instructions <n>]"
 }
 
 priv fn strip_file_scheme(raw: str) -> str {
@@ -19,7 +19,7 @@ priv fn strip_file_scheme(raw: str) -> str {
 }
 
 priv fn target_url(raw: str) -> web_cap.Url {
-    let s = if raw.starts_with("file://") { raw.clone() } else { "file://$raw" }
+    let s = if raw.starts_with("file://") || raw.starts_with("http://") || raw.starts_with("https://") || raw.starts_with("data:") || raw.starts_with("about:") { raw.clone() } else { "file://$raw" }
     (try web_cap.Url.parse(s)).ok() ?? web_cap.Url {
         scheme: "file"
         host: ""
@@ -472,6 +472,158 @@ priv fn wpt_try_handle_redirect(
     .None
 }
 
+priv struct WptRText { pub value: str }
+
+priv fn wr(raw: str) -> WptRText { WptRText { value: raw.clone() } }
+
+priv struct WptHttpReq { pub url: str, pub method: str, pub body: str }
+
+priv struct WptReplyCtx { pub raw: str, pub url: str, pub method: str }
+
+priv fn wpt_resolve_http_addr(host: WptRText, port: u16) -> Result<std.sys.SocketAddr, str> needs { std.sys.Dns } {
+    let h = host.value.clone().trim()
+    if h.is_empty() || h == "localhost" { return .Ok(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }) }
+    if (try std.sys.Ipv4Addr.parse(h.clone())).ok() is .Some(ip) { return .Ok(std.sys.SocketAddr.V4 { ip, port }) }
+    let ip_opt: Option<str> = match (try std.sys.Dns.resolve(h.clone())).ok() {
+        .Some(ips) => if ips.is_empty() { .None } else { .Some(ips[0].clone()) }
+        .None => .None
+    }
+    if ip_opt is .Some(ip_s) {
+        if (try std.sys.Ipv4Addr.parse(ip_s.clone())).ok() is .Some(ip) { return .Ok(std.sys.SocketAddr.V4 { ip, port }) }
+    }
+    .Err("http fetch: cannot resolve host '${host.value}'")
+}
+
+priv fn wpt_hex_size(raw_hex: str) -> Option<u64> {
+    let t = raw_hex.trim()
+    let end = match (try t.find(";")).ok() { .Some(semi) => semi, .None => t.len() }
+    let digits = t[0..end].clone()
+    if digits.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        let v: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+            else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_u64() }
+            else if b >= 'A' && b <= 'F' { (b - 'A' + 10u8).to_u64() }
+            else { return .None }
+        acc = acc * 16u64 + v
+    }
+    .Some(acc)
+}
+
+priv fn wpt_decode_chunked(body: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let pos: u64 = 0u64
+    while pos < body.len() {
+        let .Some(crlf) = (try body.find_from("\r\n", pos)).ok() else { break }
+        let size_opt = wpt_hex_size(body[pos..crlf].clone())
+        let .Some(size) = size_opt else { break }
+        let start = crlf + 2u64
+        if size == 0u64 { break }
+        let end = start + size
+        if end > body.len() { break }
+        out.push_str(body[start..end].clone())
+        pos = end + 2u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn wpt_parse_http_response(ctx: WptReplyCtx) -> Result<web_runtime.FetchReply, str> {
+    let raw = ctx.raw.clone()
+    let .Some(he) = (try raw.find("\r\n\r\n")).ok() else { return .Err("http fetch: malformed response (missing headers)") }
+    let head = raw[0..he].clone()
+    let body_raw = raw[(he + 4u64)..raw.len()].clone()
+    let lines = head.split("\r\n")
+    if lines.is_empty() { return .Err("http fetch: empty response") }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2u64 { return .Err("http fetch: invalid status line") }
+    let status = (try std.text.parse_u64(parts[1].clone())).ok() ?? return .Err("http fetch: invalid status code")
+    let status_text = if parts.len() >= 3u64 { parts[2].clone() } else { "" }
+    let headers: Vec<(str, str)> = []
+    for li in 1..lines.len() {
+        let line = lines[li]
+        if line.is_empty() { continue }
+        let .Some(colon) = (try line.find(":")).ok() else { continue }
+        headers.push((line[0..colon].clone().trim(), line[(colon + 1u64)..line.len()].clone().trim()))
+    }
+    let is_chunked = for pair in headers { if std.text.ascii_lower_str(pair.0.clone()) == "transfer-encoding" && std.text.ascii_lower_str(pair.1.clone()).contains("chunked") { break true } } else { false }
+    let decoded = if is_chunked { wpt_decode_chunked(body_raw) } else { body_raw }
+    let body = if std.text.ascii_lower_str(ctx.method.clone()) == "head" { "" } else { decoded }
+    .Ok(web_runtime.FetchReply { status: status.to_u16(), status_text, url: ctx.url.clone(), headers, body })
+}
+
+priv fn wpt_http_exchange(req: WptHttpReq) -> Result<web_runtime.FetchReply, str> needs { std.sys.Net, std.sys.Dns } {
+    let parsed = (try web_cap.Url.parse(req.url.clone())).ok() ?? return .Err("http fetch: invalid URL '${req.url}'")
+    if parsed.scheme != "http" { return .Err("http fetch: unsupported scheme '${parsed.scheme}'") }
+    let port = parsed.port_or_default() ?? 80u16
+    let addr = wpt_resolve_http_addr(wr(parsed.host.clone()), port)?
+    let fd = match (try std.sys.Net.connect(addr, .None)).ok() {
+        .Some(f) => move f
+        .None => return .Err("http fetch: failed to connect to ${req.url}")
+    }
+    let method_up = if req.method.is_empty() { "GET" } else { req.method.clone().trim() }
+    let path_only = if parsed.path.is_empty() { "/" } else { parsed.path.clone() }
+    let target = match parsed.query { .Some(q) => "${path_only}?${q}", .None => path_only }
+    let host_hdr = if port == 80u16 { parsed.host.clone() } else { "${parsed.host}:${port}" }
+    let wire = if req.body.is_empty() { "${method_up} ${target} HTTP/1.1\r\nHost: ${host_hdr}\r\nConnection: close\r\nAccept: */*\r\n\r\n" }
+        else { "${method_up} ${target} HTTP/1.1\r\nHost: ${host_hdr}\r\nConnection: close\r\nAccept: */*\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${req.body.len()}\r\n\r\n${req.body}" }
+    let _ = (try std.sys.Net.send(fd, std.bytes.of_str(wire).view_of())).ok()
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let keep = true
+    while keep {
+        match try std.sys.Net.recv_upto(fd, mut rx, 65536u64) {
+            .Ok(0u64) => break
+            .Ok(_) => {}
+            .Err(_) => break
+        }
+        let cur_text = rx.to_str() ?? ""
+        let is_done = if (try cur_text.find("\r\n\r\n")).ok() is .Some(he) {
+            let hdr = cur_text[0..he].clone()
+            let cl_opt: Option<u64> = for line in hdr.split("\r\n") {
+                if std.text.ascii_lower_str(line.clone()).starts_with("content-length:") {
+                    let val = line[15..line.len()].clone().trim()
+                    break (try std.text.parse_u64(val)).ok()
+                }
+            } else { .None }
+            if cl_opt is .Some(cl) { rx.len() >= he + 4u64 + cl } else { false }
+        } else { false }
+        if is_done { break }
+    }
+    std.sys.Net.close_quiet(move fd)
+    let raw_text = rx.to_str() ?? ""
+    wpt_parse_http_response(WptReplyCtx { raw: raw_text, url: req.url.clone(), method: req.method.clone() })
+}
+
+priv layer HttpFetch(base_url: web_cap.Url): web_runtime.Fetch needs { std.sys.Net, std.sys.Dns } {
+    fn fetch(url: str, method: str, body: str) -> web_runtime.FetchReply fails { web_js.Error } {
+        let resolved = try { base_url.resolve(url.trim())? } catch {
+            e => fail web_js.Error.Runtime("fetch invalid URL `$url`: ${e.message()}")
+        }
+        if resolved.scheme != "http" && resolved.scheme != "https" {
+            fail web_js.Error.Runtime("http fetch: unsupported URL `$url`")
+        }
+        let cur_url = resolved.to_string()
+        let cur_method = if method.is_empty() { "GET" } else { method.clone() }
+        let rep = match wpt_http_exchange(WptHttpReq { url: cur_url.clone(), method: cur_method.clone(), body: body.clone() }) {
+            .Ok(r) => r
+            .Err(msg) => fail web_js.Error.Runtime(msg)
+        }
+        if (rep.status >= 300u16 && rep.status < 400u16) {
+            for pair in rep.headers {
+                if std.text.ascii_lower_str(pair.0) == "location" {
+                    let next = match (try { resolved.resolve(pair.1.clone())? }).ok() { .Some(u) => u.to_string(), .None => pair.1.clone() }
+                    let rep2 = match wpt_http_exchange(WptHttpReq { url: next, method: cur_method, body: "" }) {
+                        .Ok(r2) => r2
+                        .Err(msg2) => fail web_js.Error.Runtime(msg2)
+                    }
+                    return rep2
+                }
+            }
+        }
+        rep
+    }
+}
+
 priv layer LocalFileFetch(base_url: web_cap.Url, wpt_root: str): web_runtime.Fetch needs { std.sys.Fs } {
     fn fetch(url: str, method: str, body: str) -> web_runtime.FetchReply fails { web_js.Error } {
         let norm_method = std.text.ascii_lower_str(method.trim())
@@ -548,6 +700,16 @@ priv fn eval_script_text_recording(
     }
 }
 
+priv fn wpt_load_script_code(resolved: web_cap.Url, wpt_root: WptRText) -> Option<str> needs { std.sys.Fs, web_runtime.Fetch } {
+    if resolved.scheme == "http" || resolved.scheme == "https" {
+        match (try web_runtime.Fetch.fetch(resolved.to_string(), "GET", "")).ok() {
+            .Some(rep) if rep.status >= 200u16 && rep.status < 400u16 => return .Some(rep.body)
+            _ => return .None
+        }
+    }
+    read_local_url_with_root(resolved, wpt_root.value.clone())
+}
+
 priv fn run_planned_scripts(
     mut vm: web_runtime.WebRuntime,
     mut dom: web_html.Arena,
@@ -561,7 +723,7 @@ priv fn run_planned_scripts(
         if !item.is_module && item.phase is .Immediate { continue }
         let code_opt: Option<str> = match item.src {
             .Some(raw_src) => match (try url.resolve(raw_src)).ok() {
-                .Some(resolved) => read_local_url_with_root(resolved, wpt_root)
+                .Some(resolved) => wpt_load_script_code(resolved, wr(wpt_root))
                 .None => .None
             }
             .None => .Some(item.inline_code.clone())
@@ -642,6 +804,90 @@ priv fn browser_lifecycle_js() -> str {
     "try { document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true })); } catch (e) {} try { window.dispatchEvent(new Event('load')); } catch (e) {}"
 }
 
+priv struct WptParseCtx {
+    pub clean_markup: str
+    pub fixtures_js: Option<str>
+    pub lifecycle_js: Option<str>
+    pub epilogue_js: Option<str>
+    pub url: web_cap.Url
+    pub wpt_root: str
+    pub run_browser_lifecycle: bool
+}
+
+priv struct WptDocArgs {
+    pub markup: str
+    pub charset: str
+    pub url: web_cap.Url
+    pub wpt_root: str
+    pub run_browser_lifecycle: bool
+}
+
+priv fn run_parsed_document(mut vm: web_runtime.WebRuntime, mut dom: web_html.Arena, ctx: WptParseCtx, mut js_errors: Vec<str>) needs { std.sys.Fs, web_runtime.Fetch } {
+    if ctx.fixtures_js is .Some(fcode) {
+        eval_script_text_recording(mut vm, mut dom, fcode, mut js_errors)
+    }
+    for pe in vm.parse_document_with_fetch(ctx.clean_markup, mut dom) {
+        js_errors.push(pe.clone())
+    }
+    run_planned_scripts(mut vm, mut dom, ctx.url, ctx.wpt_root, mut js_errors)
+    for de in vm.drain_event_loop_with_fetch(mut dom) {
+        js_errors.push(de.clone())
+    }
+    let _ = maybe_collect_garbage(mut vm)
+    if ctx.lifecycle_js is .Some(lcode) {
+        eval_script_text_recording(mut vm, mut dom, lcode, mut js_errors)
+        pump_post_load_timers(mut vm, mut dom, mut js_errors)
+    } else if ctx.run_browser_lifecycle {
+        eval_script_text_recording(mut vm, mut dom, browser_lifecycle_js(), mut js_errors)
+        pump_post_load_timers(mut vm, mut dom, mut js_errors)
+    }
+    if ctx.epilogue_js is .Some(ecode) {
+        eval_script_text_recording(mut vm, mut dom, ecode, mut js_errors)
+    }
+}
+
+priv fn build_doc_parse_parts(markup_arg: WptRText, charset_arg: WptRText, url: web_cap.Url) -> (web_runtime.WebRuntime, web_html.Arena, WptParseCtx) {
+    let markup = markup_arg.value.clone()
+    let charset = charset_arg.value.clone()
+    let (m1, fixtures_js) = extract_harness_script(markup, "__wpt_fixtures__")
+    let (m2, lifecycle_js) = extract_harness_script(m1, "__wpt_lifecycle__")
+    let (clean_markup, epilogue_js) = extract_harness_script(m2, "__wpt_epilogue__")
+    let dom = web_html.Arena.new()
+    let vm = boot_wpt_runtime(500_000_000u64)
+    if !charset.is_empty() { vm.set_document_charset(charset) }
+    vm.web.viewport_width = 800.0
+    vm.web.viewport_height = 600.0
+    vm.set_user_agent("Vixen/0.9 (Blood)")
+    vm.set_location(url.to_string())
+    (vm, dom, WptParseCtx { clean_markup, fixtures_js, lifecycle_js, epilogue_js, url: url.clone(), wpt_root: "", run_browser_lifecycle: false })
+}
+
+priv fn run_doc_common(args: WptDocArgs) -> RunDocResult needs { std.sys.Fs, web_runtime.Fetch } {
+    if !tab_plan.markup_may_have_scripts_or_dsd(args.markup) {
+        return RunDocResult {
+            dom: web_html.parse_html(args.markup)
+            js_insns: 0
+            js_logs: []
+            js_errors: []
+            canvas_cmds: Map.new()
+        }
+    }
+    let (vm, dom, ctx0) = build_doc_parse_parts(wr(args.markup.clone()), wr(args.charset.clone()), args.url.clone())
+    let ctx = WptParseCtx {
+        clean_markup: ctx0.clean_markup, fixtures_js: ctx0.fixtures_js, lifecycle_js: ctx0.lifecycle_js,
+        epilogue_js: ctx0.epilogue_js, url: args.url.clone(), wpt_root: args.wpt_root.clone(), run_browser_lifecycle: args.run_browser_lifecycle,
+    }
+    let js_errors: Vec<str> = []
+    run_parsed_document(mut vm, mut dom, ctx, mut js_errors)
+    RunDocResult {
+        dom: move dom
+        js_insns: vm.vm.instructions
+        js_logs: vm.vm.console_logs.clone()
+        js_errors
+        canvas_cmds: vm.web.canvas_cmds.clone()
+    }
+}
+
 priv fn parse_and_run_document_opts(
     markup: str,
     charset: str,
@@ -650,56 +896,18 @@ priv fn parse_and_run_document_opts(
     run_browser_lifecycle: bool,
 ) -> RunDocResult needs { std.sys.Fs } {
     if !tab_plan.markup_may_have_scripts_or_dsd(markup) {
-        return RunDocResult {
-            dom: web_html.parse_html(markup)
-            js_insns: 0
-            js_logs: []
-            js_errors: []
-            canvas_cmds: Map.new()
-        }
+        return RunDocResult { dom: web_html.parse_html(markup), js_insns: 0, js_logs: [], js_errors: [], canvas_cmds: Map.new() }
     }
-    let (m1, fixtures_js) = extract_harness_script(markup, "__wpt_fixtures__")
-    let (m2, lifecycle_js) = extract_harness_script(m1, "__wpt_lifecycle__")
-    let (clean_markup, epilogue_js) = extract_harness_script(m2, "__wpt_epilogue__")
+    let args = WptDocArgs { markup: markup.clone(), charset: charset.clone(), url: url.clone(), wpt_root: wpt_root.clone(), run_browser_lifecycle }
+    provide { LocalFileFetch(url, wpt_root) } { run_doc_common(args) }
+}
 
-    let dom = web_html.Arena.new()
-    let vm = boot_wpt_runtime(500_000_000u64)
-    if !charset.is_empty() { vm.set_document_charset(charset) }
-    vm.web.viewport_width = 800.0
-    vm.web.viewport_height = 600.0
-    vm.set_user_agent("Vixen/0.9 (Blood)")
-    vm.set_location(url.to_string())
-    let js_errors: Vec<str> = []
-    provide { LocalFileFetch(url, wpt_root) } {
-        if fixtures_js is .Some(fcode) {
-            eval_script_text_recording(mut vm, mut dom, fcode, mut js_errors)
-        }
-        for pe in vm.parse_document_with_fetch(clean_markup, mut dom) {
-            js_errors.push(pe.clone())
-        }
-        run_planned_scripts(mut vm, mut dom, url, wpt_root, mut js_errors)
-        for de in vm.drain_event_loop_with_fetch(mut dom) {
-            js_errors.push(de.clone())
-        }
-        let _ = maybe_collect_garbage(mut vm)
-        if lifecycle_js is .Some(lcode) {
-            eval_script_text_recording(mut vm, mut dom, lcode, mut js_errors)
-            pump_post_load_timers(mut vm, mut dom, mut js_errors)
-        } else if run_browser_lifecycle {
-            eval_script_text_recording(mut vm, mut dom, browser_lifecycle_js(), mut js_errors)
-            pump_post_load_timers(mut vm, mut dom, mut js_errors)
-        }
-        if epilogue_js is .Some(ecode) {
-            eval_script_text_recording(mut vm, mut dom, ecode, mut js_errors)
-        }
+priv fn parse_and_run_document_http(args: WptDocArgs) -> RunDocResult needs { std.sys.Fs, std.sys.Net, std.sys.Dns } {
+    if !tab_plan.markup_may_have_scripts_or_dsd(args.markup) {
+        return RunDocResult { dom: web_html.parse_html(args.markup), js_insns: 0, js_logs: [], js_errors: [], canvas_cmds: Map.new() }
     }
-    RunDocResult {
-        dom: move dom
-        js_insns: vm.vm.instructions
-        js_logs: vm.vm.console_logs.clone()
-        js_errors
-        canvas_cmds: vm.web.canvas_cmds.clone()
-    }
+    let url = args.url.clone()
+    provide { HttpFetch(url) } { run_doc_common(args) }
 }
 
 priv fn parse_and_run_document(
@@ -717,6 +925,7 @@ priv struct DumpCliOpts {
     target: str
     wpt_root: str
     doc_url: str
+    http_base: str = ""
 }
 
 priv fn read_target_text(target: str) -> Result<str, str> needs { std.sys.Fs } {
@@ -746,22 +955,53 @@ priv fn layout_styled_doc(
     (styles, doc)
 }
 
+priv struct WptDumpOut {
+    pub fmt: str, pub dom: web_html.Arena, pub js_insns: u64, pub js_logs: Vec<str>, pub js_errors: Vec<str>
+    pub url: web_cap.Url, pub wpt_root: str
+}
+
+priv fn wpt_emit_dump(out: WptDumpOut) needs { std.sys.Fs, std.sys.Stdio } {
+    let sheets = load_local_stylesheets(out.url, out.wpt_root, out.dom)
+    let (_, doc) = layout_styled_doc(out.dom, sheets, out.url, css.Palette.dark(), css.MediaContext { viewport_width: 800.0, viewport_height: 600.0, dark_mode: true })
+    if out.fmt == "json" {
+        let json = append_js_telemetry_fields(doc.dump_json(), out.js_insns, out.js_logs, out.js_errors)
+        write_stdout("$json\n")
+    } else {
+        write_stdout(doc.dump_text())
+    }
+}
+
+priv fn wpt_doc_target(opts: DumpCliOpts) -> str {
+    if !opts.doc_url.is_empty() { return opts.doc_url.clone() }
+    if !opts.http_base.is_empty() {
+        let base = opts.http_base.trim()
+        let trimmed = if base.ends_with("/") { base[0..(base.len() - 1u64)].clone() } else { base.clone() }
+        return "${trimmed}/${std.path.file_name(opts.target) ?? "index.html"}"
+    }
+    opts.target.clone()
+}
+
 priv fn run_dump_cli(opts: DumpCliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let bytes = match read_target_bytes(opts.target) {
         .Ok(b) => b
         .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
     }
     let (markup, charset) = web_runtime.decode_html_document_bytes(bytes)
-    let url = target_url(if !opts.doc_url.is_empty() { opts.doc_url } else { opts.target })
+    let url = target_url(wpt_doc_target(opts))
     let (dom, js_insns, js_logs, js_errors) = parse_and_run_document(markup, charset, url, opts.wpt_root)
-    let sheets = load_local_stylesheets(url, opts.wpt_root, dom)
-    let (_, doc) = layout_styled_doc(dom, sheets, url, css.Palette.dark(), css.MediaContext { viewport_width: 800.0, viewport_height: 600.0, dark_mode: true })
-    if opts.fmt == "json" {
-        let json = append_js_telemetry_fields(doc.dump_json(), js_insns, js_logs, js_errors)
-        write_stdout("$json\n")
-    } else {
-        write_stdout(doc.dump_text())
+    wpt_emit_dump(WptDumpOut { fmt: opts.fmt.clone(), dom: move dom, js_insns, js_logs, js_errors, url: url.clone(), wpt_root: opts.wpt_root.clone() })
+    0u8
+}
+
+priv fn run_dump_cli_http(opts: DumpCliOpts) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    let bytes = match read_target_bytes(opts.target) {
+        .Ok(b) => b
+        .Err(e) => { std.sys.Stdio.eprintln(e); return 1u8 }
     }
+    let (markup, charset) = web_runtime.decode_html_document_bytes(bytes)
+    let url = target_url(wpt_doc_target(opts))
+    let res = parse_and_run_document_http(WptDocArgs { markup: markup.clone(), charset: charset.clone(), url: url.clone(), wpt_root: opts.wpt_root.clone(), run_browser_lifecycle: false })
+    wpt_emit_dump(WptDumpOut { fmt: opts.fmt.clone(), dom: move res.dom, js_insns: res.js_insns, js_logs: res.js_logs, js_errors: res.js_errors, url: url.clone(), wpt_root: opts.wpt_root.clone() })
     0u8
 }
 
@@ -1251,11 +1491,12 @@ priv fn run_paint_args_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
     run_paint_cli(target, light)
 }
 
-priv fn run_dump_args_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn run_dump_args_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
     let fmt = "text"
     let fmt_set = false
     let wpt_root = ""
     let doc_url = ""
+    let http_base = ""
     let target = ""
     let i: u64 = 1
     while i < args.len() {
@@ -1263,6 +1504,10 @@ priv fn run_dump_args_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdi
         if a == "--wpt-root" {
             if i + 1 >= args.len() { return 2u8 }
             wpt_root = args[i + 1].clone()
+            i += 2
+        } else if a == "--http-base" {
+            if i + 1 >= args.len() { return 2u8 }
+            http_base = args[i + 1].clone()
             i += 2
         } else if a == "--doc-url" {
             if i + 1 >= args.len() { return 2u8 }
@@ -1278,11 +1523,15 @@ priv fn run_dump_args_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdi
         }
     }
     if target.is_empty() { return 2u8 }
-    run_dump_cli(DumpCliOpts { fmt, target, wpt_root, doc_url })
+    let opts = DumpCliOpts { fmt, target, wpt_root, doc_url, http_base }
+    if opts.doc_url.starts_with("http://") || opts.doc_url.starts_with("https://") || !opts.http_base.is_empty() {
+        return run_dump_cli_http(opts)
+    }
+    run_dump_cli(opts)
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Dns.Live } {
         let args = std.os.args()
         if args.is_empty() {
             write_stdout("${usage_text()}\n")
